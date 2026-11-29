@@ -131,7 +131,7 @@ static bool transition(SideState& ss, Side s, const TobLevel& lvl, uint64_t ts,
       t.active = true;
       t.price  = lvl.price;
       t.priceD = lvl.priceD;
-      t.d0     = lvl.size * 2;
+      t.d0     = lvl.size;
     }
   }
   if (ending && inWindow(*ending, ts, windowNs)) {
