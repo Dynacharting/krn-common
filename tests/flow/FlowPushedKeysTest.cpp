@@ -57,6 +57,12 @@ void driveEveryKey(Rig& r) {
   r.frame({trade(10.00, 200, Aggressor::Sell, true)});            // hidden print: absorb.bid.*
   r.frame({add(21, Side::Ask, 10.01, 40)});                       // refill.ask (after upd(4) above)
   r.frame({trade(10.01, 200, Aggressor::Buy, true)});             // hidden print: absorb.ask.*
+  // P2 (ENC-1647): a two-level buy sweep of the ask (#5 at 10.02, #10 at
+  // 10.03) at one tsNs, closed by a later-tsNs event -> every flow.sweep.* key.
+  r.frame({add(10, Side::Ask, 10.03, 100, kTs + 1000)});
+  r.frame({del(5, MutationCause::Execution, kTs + 2000)});
+  r.frame({del(10, MutationCause::Execution, kTs + 2000)});
+  r.frame({add(11, Side::Bid, 9.90, 1, kTs + 3000)});           // sweep.{levels,notional,px,side,count}
 }
 
 } // namespace
