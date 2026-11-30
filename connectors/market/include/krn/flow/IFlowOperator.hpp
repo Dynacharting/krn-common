@@ -20,6 +20,23 @@ class FlowComponent;
 
 enum class FlowEventKind : uint8_t { Add, Update, Delete, Trade };
 
+// SPEC D12: an MBO modify (update{Replace}: same id, absolute new size,
+// optional new price) classified once by FlowComponent against the order's
+// prior shadow state, so every operator reads one decision.
+//   None    not a modify of an order the shadow holds: any other event, an
+//           update with another cause, a modify of an order the shadow never
+//           saw (orderUnknown), or one it did not apply (shadowSkipped).
+//   Shrink  same price, size down: a partial cancel that keeps the order's
+//           queue place. The removed shares are the order's `cancelled`; its
+//           lifecycle continues. (A shrink to 0 — rejected by the book today —
+//           is the order's terminal cancel: `after` is empty.)
+//   Repost  size up (same price), or any price change: pull + re-post. The old
+//           order (`before`) ends as a cancel of its full remaining size; the
+//           order in `after` is a NEW order under the same id — addTsNs is this
+//           event's tsNs, addSize its size, filled/cancelled 0.
+//   NoOp    same price, same size (the book rejects it, so it is not observed).
+enum class ModifyKind : uint8_t { None, Shrink, Repost, NoOp };
+
 // One shadow order an unattributed trade consumed (review F4): the order as
 // the shadow held it before the trade, the shares the trade took from it, and
 // whether that left it at zero (it is then erased from the shadow).
@@ -50,6 +67,9 @@ struct FlowEvent {
   // new order (SPEC D11). A delete{Replace} is the old order's cancel:
   // operators treat cause Replace on a delete exactly as Cancel.
   feed::MutationCause cause = feed::MutationCause::Unknown;
+  // Update{Replace} of a known order: the D12 classification (see ModifyKind).
+  // Operators read this, never re-derive it from before/after.
+  ModifyKind modify = ModifyKind::None;
   bool unattributed = false;   // a non-bookNeutral trade that consumed the book (D3)
   bool bookNeutral  = false;   // a print that mutated nothing (pre == post)
 
@@ -67,7 +87,8 @@ struct FlowEvent {
   // set (detected from the TobChange, or a ghost of that id).
   bool duplicateAdd = false;
   // The order as the shadow holds it after this event; empty when the event
-  // removed it (or for a trade).
+  // removed it (or for a trade). For a ModifyKind::Repost it is the re-posted
+  // order: a fresh history under the same id.
   std::optional<ShadowOrder> after;
 
   // Update/Delete of an order the shadow never saw added (resting before the

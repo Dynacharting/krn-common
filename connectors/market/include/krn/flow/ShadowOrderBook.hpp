@@ -149,7 +149,9 @@ private:
   void         unlinkId_(uint64_t id, Side s, Price p);   // out of (s, p); drops an empty level
   // Ghosts (unknown orders whose queue place the shadow does know).
   void         ghostPlace_(uint64_t id, Side s, Price p, std::optional<uint64_t> size);   // back of (s, p)
-  void         ghostResize_(uint64_t id, uint64_t size);
+  // Same-price resize; a size up goes to the back (D12). `grew` gives the
+  // direction for a ghost whose size was never known (empty: keep its place).
+  void         ghostResize_(uint64_t id, uint64_t size, std::optional<bool> grew = std::nullopt);
   void         ghostErase_(uint64_t id);
 
   Map                                                        orders_;
