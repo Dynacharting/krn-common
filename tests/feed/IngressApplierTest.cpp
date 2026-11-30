@@ -793,3 +793,48 @@ TEST(IngressApplierTest, ItchTrackingCapOverflowLeavesNoOrphanOnBook) {
   EXPECT_FALSE(mgr.topOfBook("FLOW").bid.present);
   EXPECT_FALSE(mgr.topOfBook("FLOW").ask.present);
 }
+
+// ENC-1657 review: on a seq-bearing feed the eviction delete rides in the
+// frame of the add that caused it, but it is not part of that message. Its
+// victim may be on another symbol, so it must neither decide the frame's seq
+// gate (charging the add's seq to the victim's symbol) nor be dropped with
+// the frame when the add's own symbol gaps.
+TEST(IngressApplierTest, ItchEvictionCrossSymbolDoesNotTakeTheSeqGate) {
+  OrderBookManager mgr;
+  IngressApplier   applier{nullptr, &mgr};
+  ItchAdapter::Options o;
+  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+  o.maxTrackedOrders = 1;
+  ItchAdapter itch(std::move(o));
+  auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };
+
+  EXPECT_FALSE(feed(R"({"type":"add_order","stock":"AAA","orderRef":1,"side":"B","shares":100,"price":10.0,"seq":1})").dropBook);
+  auto b = feed(R"({"type":"add_order","stock":"BBB","orderRef":2,"side":"B","shares":100,"price":10.0,"seq":1})");
+  EXPECT_FALSE(b.dropBook);
+  EXPECT_EQ(b.applied, 2u);                   // eviction delete + add
+  EXPECT_FALSE(mgr.isStale("AAA"));
+  EXPECT_FALSE(mgr.isStale("BBB"));
+  EXPECT_EQ(mgr.bestBidSize("AAA"), 0u);      // evicted order left the book
+  EXPECT_EQ(mgr.bestBidSize("BBB"), 100u);
+}
+
+TEST(IngressApplierTest, ItchEvictionAppliesEvenWhenItsFrameIsDropped) {
+  OrderBookManager mgr;
+  IngressApplier   applier{nullptr, &mgr};
+  ItchAdapter::Options o;
+  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+  o.maxTrackedOrders = 2;
+  ItchAdapter itch(std::move(o));
+  auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };
+
+  feed(R"({"type":"add_order","stock":"AAA","orderRef":1,"side":"B","shares":100,"price":10.0,"seq":1})");
+  feed(R"({"type":"add_order","stock":"BBB","orderRef":2,"side":"B","shares":50,"price":10.0,"seq":1})");
+  // BBB gaps (1 -> 3): the add is dropped, but evicting AAA#1 still applies.
+  auto r = feed(R"({"type":"add_order","stock":"BBB","orderRef":3,"side":"B","shares":7,"price":10.0,"seq":3})");
+  EXPECT_TRUE(r.dropBook);
+  EXPECT_EQ(r.applied, 1u);                   // the eviction delete only
+  EXPECT_TRUE(mgr.isStale("BBB"));
+  EXPECT_FALSE(mgr.isStale("AAA"));
+  EXPECT_EQ(mgr.bestBidSize("AAA"), 0u);
+  EXPECT_EQ(mgr.bestBidSize("BBB"), 50u);
+}

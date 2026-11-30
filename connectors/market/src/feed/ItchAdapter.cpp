@@ -75,10 +75,12 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
         for (auto& evt : out) {
             std::visit([seq](auto& e) {
                 using T = std::decay_t<decltype(e)>;
-                if constexpr (std::is_same_v<T, ObAddEvent>    ||
-                              std::is_same_v<T, ObUpdateEvent> ||
-                              std::is_same_v<T, ObDeleteEvent> ||
-                              std::is_same_v<T, ObTradeEvent>) {
+                if constexpr (std::is_same_v<T, ObDeleteEvent>) {
+                    // An eviction delete belongs to no wire message (ENC-1657).
+                    if (!e.ungated) e.seq = seq;
+                } else if constexpr (std::is_same_v<T, ObAddEvent>    ||
+                                     std::is_same_v<T, ObUpdateEvent> ||
+                                     std::is_same_v<T, ObTradeEvent>) {
                     e.seq = seq;
                 }
             }, evt);
