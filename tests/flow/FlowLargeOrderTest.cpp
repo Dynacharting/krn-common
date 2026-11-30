@@ -3,6 +3,7 @@
 // OrderBookManager and FlowComponent with its default operator set.
 #include "FlowTestRig.hpp"
 
+#include "krn/flow/FleetingOperator.hpp"
 #include "krn/flow/LargeOrderOperator.hpp"
 
 #include <gtest/gtest.h>
@@ -116,37 +117,42 @@ TEST(FlowLargeOrderTest, UnknownCauseEndsWithNeitherFlag) {
       << "cause Unknown: neither end flag, the remainder is claimed by neither side";
   EXPECT_EQ(r.stored(kActive), 0);
   // An update to size 0 is rejected by OrderBookManager (malformed) and so is
-  // never observed: it cannot end a chain.
+  // never observed: it cannot end an order.
   r.frame({add(4, Side::Bid, 10.00, 6000, kTs)});
   r.frame({upd(4, 0, MutationCause::Execution, kTs)});
   EXPECT_EQ(p5(r), M{});
   EXPECT_EQ(r.stored(kActive), 1);
 }
 
-// ITCH U keeps the chain: the new id inherits largeness (even when re-posted
-// small), the lifetime runs from the origin, and the shares carry over.
-TEST(FlowLargeOrderTest, ReplaceContinuity) {
+// SPEC D11 (ENC-1671 acceptance): ITCH U is a cancel plus a new order, as
+// Databento normalizes it. A large order (6000) partially filled 1000, then
+// replaced to a new id with 3000: the old order ends as end.cancel with
+// filled 1000 + cancelled 5000 = its add size; the new id is judged on its own
+// size (3000 < 5000: not large) and is an add for P4.
+TEST(FlowLargeOrderTest, ReplaceIsACancelPlusANewOrder) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 6000, kTs)});
   r.frame({upd(1, 5000, MutationCause::Execution, kTs + 1 * kMs)});
-  r.take();
-  r.frame({del(1, MutationCause::Replace, kTs + 10 * kMs),
-           add(2, Side::Bid, 9.99, 100, kTs + 10 * kMs, 1)});
-  EXPECT_EQ(p5(r), M{}) << "a replace is not an end";
-  EXPECT_EQ(r.stored(kActive), 1) << "no flicker across the U";
-  r.frame({del(2, MutationCause::Replace, kTs + 20 * kMs),
-           add(3, Side::Bid, 9.98, 200, kTs + 20 * kMs, 2)});
   EXPECT_EQ(r.stored(kActive), 1);
   r.take();
-  r.frame({del(3, MutationCause::Cancel, kTs + 25 * kMs)});
-  EXPECT_EQ(p5(r), (M{{kFilled, 1000}, {kCanc, 200}, {kLife, 25}, {kEndC, 1}}))
-      << "replaced shares move, they are not cancelled; lifetime from the origin";
-  EXPECT_EQ(r.stored(kActive), 0);
+  r.frame({del(1, MutationCause::Replace, kTs + 10 * kMs),
+           add(2, Side::Bid, 10.00, 3000, kTs + 10 * kMs, 1)});
+  M all = r.take();
+  EXPECT_EQ(all[flow::FleetingOperator::kAdds], 1) << "the new id is a new order (P4 adds)";
+  M large;
+  for (const auto& [k, v] : all)
+    if (k.rfind("flow.large.", 0) == 0) large[k] = v;
+  EXPECT_EQ(large, (M{{kFilled, 1000}, {kCanc, 5000}, {kLife, 10}, {kEndC, 1}}))
+      << "the old order ends as a cancel of its remaining shares";
+  EXPECT_EQ(large[kFilled] + large[kCanc], 6000) << "filled + cancelled = the add size";
+  EXPECT_EQ(r.stored(kActive), 0) << "#2 (3000) is not large";
+  r.frame({del(2, MutationCause::Cancel, kTs + 20 * kMs)});
+  EXPECT_EQ(p5(r), M{}) << "#2 was never large";
 }
 
-// A replace UP past the threshold makes the chain large; its lifetime still
-// runs from the chain's origin.
-TEST(FlowLargeOrderTest, ReplacedUpPastTheThresholdBecomesLarge) {
+// A replace to a large size is a new large order, judged on its own size;
+// its lifetime runs from its own add (the U's tsNs).
+TEST(FlowLargeOrderTest, ReplaceToALargeSizeIsANewLargeOrder) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
   EXPECT_EQ(r.stored(kActive), 0);
@@ -155,30 +161,30 @@ TEST(FlowLargeOrderTest, ReplacedUpPastTheThresholdBecomesLarge) {
   EXPECT_EQ(r.stored(kActive), 1);
   r.take();
   r.frame({del(2, MutationCause::Execution, kTs + 7 * kMs)});
-  EXPECT_EQ(p5(r), (M{{kFilled, 9000}, {kLife, 7}, {kEndF, 1}}));
+  EXPECT_EQ(p5(r), (M{{kFilled, 9000}, {kLife, 2}, {kEndF, 1}}));
 }
 
-// A delete{Replace} whose add half never comes is a pull for good: ended as a
-// cancel, with its remaining shares cancelled, on the next event.
-TEST(FlowLargeOrderTest, ReplaceWithoutItsAddHalfEndsAsACancel) {
+// A delete{Replace} ends a large order at once, exactly as a delete{Cancel}:
+// there is no pending state waiting for an add half.
+TEST(FlowLargeOrderTest, DeleteReplaceEndsAtOnceAsACancel) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 6000, kTs)});
   r.frame({add(9, Side::Bid, 9.90, 10, kTs)});
   r.take();
   r.frame({del(1, MutationCause::Replace, kTs + 4 * kMs)});
-  EXPECT_EQ(p5(r), M{});
-  r.frame({del(9, MutationCause::Cancel, kTs + 9 * kMs)});
   EXPECT_EQ(p5(r), (M{{kCanc, 6000}, {kLife, 4}, {kEndC, 1}}));
   EXPECT_EQ(r.stored(kActive), 0);
+  r.frame({del(9, MutationCause::Cancel, kTs + 9 * kMs)});
+  EXPECT_EQ(p5(r), M{});
 }
 
-// Warm-up: until 1000 new-order adds are seen only minShares applies; then
-// mult x median. A replace's add half is not a sample.
+// Warm-up: until 1000 adds are seen only minShares applies; then mult x
+// median. A replace's add half is a new order, so it is a sample (D11).
 TEST(FlowLargeOrderTest, MedianWarmUp) {
   Rig r;
   uint64_t id = 1;
-  for (; id <= 999; ++id) r.frame({add(id, Side::Bid, 9.00, 1000)});
-  // A U on #1: its add half (#5000) must not count as the 1000th sample.
+  for (; id <= 998; ++id) r.frame({add(id, Side::Bid, 9.00, 1000)});
+  // A U on #1: its add half (#5000) is sample 999.
   r.frame({del(1, MutationCause::Replace), add(5000, Side::Bid, 9.00, 1000, kTs, 1)});
   EXPECT_EQ(r.stored(kActive), 0);
   r.frame({add(6000, Side::Ask, 11.00, 6000)});
@@ -203,7 +209,7 @@ TEST(FlowLargeOrderTest, MinSharesDominatesASmallMedian) {
 }
 
 // Orders resting before connect are unknown and never large; a replace of one
-// is judged on its own size, with lifetime from the add the shadow saw.
+// is a new order, judged on its own size, with lifetime from its own add.
 TEST(FlowLargeOrderTest, UnknownOrders) {
   Rig r(/*attach=*/false);
   r.frame({add(1, Side::Bid, 10.00, 9000, kTs)});
@@ -217,7 +223,7 @@ TEST(FlowLargeOrderTest, UnknownOrders) {
   EXPECT_EQ(r.stored(kActive), 1);
   r.take();
   r.frame({del(3, MutationCause::Cancel, kTs + 5 * kMs)});
-  EXPECT_EQ(p5(r), (M{{kCanc, 9000}, {kLife, 3}, {kEndC, 1}})) << "a lower bound";
+  EXPECT_EQ(p5(r), (M{{kCanc, 9000}, {kLife, 3}, {kEndC, 1}}));
 }
 
 // D3 + review F4: an unattributed trade consumes the level FIFO by
@@ -273,10 +279,11 @@ TEST(FlowLargeOrderTest, DuplicateAddOfAnUnknownOrder) {
   EXPECT_EQ(p5(r), (M{{kFilled, 7000}, {kLife, 2}, {kEndF, 1}}));
 }
 
-// ENC-1649 review: a replace whose add half arrives already terminated (its
-// terminal event was observed first, F1) must still end the inherited chain,
-// not let it vanish from `active` with no end published.
-TEST(FlowLargeOrderTest, InheritedChainWhoseAddHalfIsAlreadyTerminatedEnds) {
+// ENC-1649 review, under D11: a replace whose add half arrives already
+// terminated (its terminal event was observed first, F1). The delete half
+// ends the old large order on its own; the late add half rests nowhere and
+// starts no lifecycle.
+TEST(FlowLargeOrderTest, ReplaceWhoseAddHalfIsAlreadyTerminated) {
   Rig r(false);
   auto obs = [&](const FeedEvent& e, uint64_t seq) {
     TobChange t{};
@@ -288,8 +295,9 @@ TEST(FlowLargeOrderTest, InheritedChainWhoseAddHalfIsAlreadyTerminatedEnds) {
   r.take();
   obs(del(2, MutationCause::Cancel, kTs + 9 * kMs), 4);          // order 2's terminal, seen first
   obs(del(1, MutationCause::Replace, kTs + 5 * kMs), 2);
-  EXPECT_EQ(p5(r), M{}) << "a replace is not an end";
+  EXPECT_EQ(p5(r), (M{{kCanc, 6000}, {kLife, 5}, {kEndC, 1}})) << "the delete half ends #1";
+  EXPECT_EQ(r.stored(kActive), 0);
   obs(add(2, Side::Bid, 9.99, 6000, kTs + 5 * kMs, 1), 3);        // its add half, already terminated
-  EXPECT_EQ(p5(r), (M{{kCanc, 6000}, {kLife, 5}, {kEndC, 1}}));
+  EXPECT_EQ(p5(r), M{});
   EXPECT_EQ(r.stored(kActive), 0);
 }
