@@ -272,3 +272,24 @@ TEST(FlowLargeOrderTest, DuplicateAddOfAnUnknownOrder) {
   r.frame({del(1, MutationCause::Execution, kTs + 3 * kMs)});
   EXPECT_EQ(p5(r), (M{{kFilled, 7000}, {kLife, 2}, {kEndF, 1}}));
 }
+
+// ENC-1649 review: a replace whose add half arrives already terminated (its
+// terminal event was observed first, F1) must still end the inherited chain,
+// not let it vanish from `active` with no end published.
+TEST(FlowLargeOrderTest, InheritedChainWhoseAddHalfIsAlreadyTerminatedEnds) {
+  Rig r(false);
+  auto obs = [&](const FeedEvent& e, uint64_t seq) {
+    TobChange t{};
+    t.mutationSeq = seq;
+    r.flow->onFlowEvent(feed::FlowObservation{e, t, false});
+  };
+  obs(add(1, Side::Bid, 10.00, 6000, kTs), 1);
+  EXPECT_EQ(r.stored(kActive), 1);
+  r.take();
+  obs(del(2, MutationCause::Cancel, kTs + 9 * kMs), 4);          // order 2's terminal, seen first
+  obs(del(1, MutationCause::Replace, kTs + 5 * kMs), 2);
+  EXPECT_EQ(p5(r), M{}) << "a replace is not an end";
+  obs(add(2, Side::Bid, 9.99, 6000, kTs + 5 * kMs, 1), 3);        // its add half, already terminated
+  EXPECT_EQ(p5(r), (M{{kCanc, 6000}, {kLife, 5}, {kEndC, 1}}));
+  EXPECT_EQ(r.stored(kActive), 0);
+}
