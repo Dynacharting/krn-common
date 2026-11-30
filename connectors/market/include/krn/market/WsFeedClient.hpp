@@ -91,7 +91,7 @@ private:
   template <class... Args>
   auto guarded(void (WsFeedClient::*fn)(Args...)) {
     return [self = shared_from_this(), gen = gen_, fn](Args... args) {
-      (void)gen; // NEGCTL
+      if (gen != self->gen_) return;
       ((*self).*fn)(std::move(args)...);
     };
   }
