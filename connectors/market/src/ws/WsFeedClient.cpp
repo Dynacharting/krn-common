@@ -96,13 +96,21 @@ void WsFeedClient::start() {
     {{"host", url_.host}, {"port", url_.port},
      {"target", url_.target}, {"tls", url_.tls ? "true" : "false"}});
 
-  net::post(strand_, [self = shared_from_this()]{ self->doResolve(); });
+  net::post(strand_, [self = shared_from_this()]{
+    ++self->gen_;  // a new chain: anything still queued from an older one is ignored
+    self->doResolve();
+  });
 }
 
 void WsFeedClient::stop() {
   stopping_.store(true);
 
   net::post(strand_, [self = shared_from_this()]{
+    // Retire the current chain first: the completions the cancels below
+    // queue are dropped by guarded() instead of reaching fail(), so a stop
+    // neither logs a spurious error nor (after a start()) arms a second
+    // reconnect chain beside the new one.
+    ++self->gen_;
     self->reconnectTimer_.cancel();
     self->resolver_.cancel();
 
@@ -204,6 +212,10 @@ void WsFeedClient::onSslHandshake(beast::error_code ec) {
   if (url_.tls) {
 #ifdef KRN_HAS_SSL
     beast::get_lowest_layer(*wss_).expires_never();
+    // The TCP deadline is off from here; this gives the upgrade a 30s
+    // deadline so a peer that never answers it fails into a retry.
+    wss_->set_option(websocket::stream_base::timeout::suggested(
+        beast::role_type::client));
     wss_->set_option(websocket::stream_base::decorator(
       [](websocket::request_type& req) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
@@ -213,6 +225,10 @@ void WsFeedClient::onSslHandshake(beast::error_code ec) {
 #endif
   } else {
     beast::get_lowest_layer(*ws_).expires_never();
+    // The TCP deadline is off from here; this gives the upgrade a 30s
+    // deadline so a peer that never answers it fails into a retry.
+    ws_->set_option(websocket::stream_base::timeout::suggested(
+        beast::role_type::client));
     ws_->set_option(websocket::stream_base::decorator(
       [](websocket::request_type& req) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
@@ -240,7 +256,8 @@ void WsFeedClient::onWsHandshake(beast::error_code ec) {
   auto msg = std::make_shared<std::string>(
       adapter_->subscribeMessage(subscribeSymbols_));
 
-  auto writeCb = [self = shared_from_this(), msg](beast::error_code ec2, std::size_t) {
+  auto writeCb = [self = shared_from_this(), gen = gen_, msg](beast::error_code ec2, std::size_t) {
+    if (gen != self->gen_) return;
     if (ec2) return self->fail(ec2, "subscribe_write");
     self->doRead();
   };
@@ -324,7 +341,7 @@ void WsFeedClient::scheduleReconnect(const char* reason) {
 
   // initial * 2^prior, capped at max. Shift bounded so it cannot overflow.
   auto delay = reconnectMax_;
-  if (prior < 20) {
+  if (prior >= 0 && prior < 20) {
     delay = std::min(
         std::chrono::milliseconds(reconnectInitial_.count() * (1LL << prior)),
         reconnectMax_);
@@ -338,8 +355,8 @@ void WsFeedClient::scheduleReconnect(const char* reason) {
   KRN_METRIC_HIT("feed_ws.reconnect_attempt");
 
   reconnectTimer_.expires_after(delay);
-  reconnectTimer_.async_wait([self = shared_from_this()](beast::error_code ec) {
-    if (ec || self->stopping_.load()) return;
+  reconnectTimer_.async_wait([self = shared_from_this(), gen = gen_](beast::error_code ec) {
+    if (ec || gen != self->gen_ || self->stopping_.load()) return;
     self->doResolve();
   });
 }

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -83,14 +84,28 @@ private:
   void doRead();
   void onRead(boost::beast::error_code ec, std::size_t bytes);
 
+  // ---- Chain generation ----
+  // Every handler of the connection chain is bound through guarded(), which
+  // drops the completion if start()/stop() has begun a new generation since
+  // the op was issued. gen_ is touched only on strand_.
+  template <class... Args>
+  auto guarded(void (WsFeedClient::*fn)(Args...)) {
+    return [self = shared_from_this(), gen = gen_, fn](Args... args) {
+      if (gen != self->gen_) return;
+      ((*self).*fn)(std::move(args)...);
+    };
+  }
+  std::uint64_t gen_{0};
+
   // ---- Reconnect ----
   void scheduleReconnect(const char* reason);
   void resetStreams();
 
   // ---- Error ----
   // Logs the failure and schedules a reconnect (unless stopping). Every
-  // connection-chain failure goes through here, so no failure can end the
-  // chain without a retry.
+  // connection-chain failure goes through here, so no transient failure can
+  // end the chain without a retry. (A wss:// URL on a build without
+  // KRN_HAS_SSL is a configuration error: it logs once and does not retry.)
   void fail(boost::beast::error_code ec, const char* where);
 
   // ---- Message handling ----
