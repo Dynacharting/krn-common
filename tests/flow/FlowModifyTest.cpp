@@ -156,9 +156,8 @@ TEST(FlowModifyTest, LargeSizeUpIsAPullPlusARepost) {
       << "the old order ends as a cancel of its full size";
   EXPECT_EQ(mod[kAdds], 1) << "the re-post is one new order";
   EXPECT_EQ(mod[kFleet], 1) << "the old order, pulled 10 ms after its add, is fleeting";
-  EXPECT_EQ(only(mod, "flow.touch."),
-            (M{{TouchDepletionOperator::kBidCancelled, 6000}, {TouchDepletionOperator::kBidAdded, 7000}}))
-      << "old out, new in — never the net";
+  EXPECT_EQ(only(mod, "flow.touch."), (M{{TouchDepletionOperator::kBidCancelled, 6000}}))
+      << "the old size out; the level's only order, so the re-post opens the level (as a U)";
   EXPECT_EQ(r.stored(kActive), 1) << "the 7000 re-post is large on its own";
 
   // The re-post's history starts at the modify: its fills and lifetime only.
@@ -211,6 +210,43 @@ TEST(FlowModifyTest, TouchShrinkCountsTheDeltaOnly) {
   r.frame({upd(2, 70, MutationCause::Replace, kTs, 10.00)});
   EXPECT_EQ(only(r.take(), "flow.touch."),
             (M{{TouchDepletionOperator::kBidCancelled, 50}, {TouchDepletionOperator::kBidAdded, 70}}));
+}
+
+// P1 reads a growing or repricing modify exactly as the ITCH U of the same
+// move (cancel, then a new order's add against the touch the cancel left).
+TEST(FlowModifyTest, TouchRepostReadsAsTheEquivalentReplace) {
+  struct Move { double px; uint64_t size; };
+  const Move moves[] = {{10.00, 150}, {10.00, 130}, {9.99, 100}, {10.01, 20}, {9.98, 500}};
+  for (bool alone : {true, false}) {
+    for (const Move& mv : moves) {
+      auto build = [&](Rig& r) {
+        r.frame({add(1, Side::Bid, 10.00, 100)});
+        if (!alone) r.frame({add(2, Side::Bid, 10.00, 50)});
+        r.frame({add(3, Side::Bid, 9.99, 200)});
+        r.frame({add(4, Side::Ask, 10.02, 80)});
+        r.take();
+      };
+      Rig m, u;
+      build(m);
+      build(u);
+      m.frame({upd(1, mv.size, MutationCause::Replace, kTs, mv.px)});
+      u.frame({del(1, MutationCause::Replace), add(9, Side::Bid, mv.px, mv.size, kTs, 1)});
+      EXPECT_EQ(only(m.take(), "flow.touch."), only(u.take(), "flow.touch."))
+          << "alone=" << alone << " px=" << mv.px << " size=" << mv.size;
+    }
+  }
+}
+
+// P4: a shrink in place is no pull, so the order's later young cancel is its
+// one and only fleeting pull.
+TEST(FlowModifyTest, ShrinkThenYoungCancelIsFleetingOnce) {
+  Rig r;
+  r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
+  r.take();
+  r.frame({upd(1, 60, MutationCause::Replace, kTs + 5 * kMs, 10.00)});
+  EXPECT_EQ(only(r.take(), "flow.fleeting."), M{});
+  r.frame({del(1, MutationCause::Cancel, kTs + 20 * kMs)});
+  EXPECT_EQ(only(r.take(), "flow.fleeting."), (M{{kFleet, 1}})) << "20 ms after its add: one pull";
 }
 
 // P3: the re-post is an ordinary add — refill when it lands at the touch
