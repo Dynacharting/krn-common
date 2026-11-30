@@ -134,6 +134,12 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
         break;
       }
       const bool inherited = st.pending.has_value();   // only its own add half reaches here
+      // An inherited chain whose add half does not rest (F1: its terminal was
+      // observed first) ends here as a pull, as if the add half never came.
+      if (inherited && !rests) {
+        const ShadowOrder& o = st.pending->order;
+        publishEnd(ctx, o, o.filled, o.cancelled + o.size, st.pending->tsNs, End::Cancel);
+      }
       st.pending.reset();
       if ((inherited || qualifies) && rests) st.live.insert(addEv->orderId);
       break;
