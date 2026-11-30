@@ -83,3 +83,115 @@
 [ 66%] Built target krn_plugin_reference
 [ 67%] Linking CXX static library libkrn_host.a
 [ 67%] Built target krn_host
+[ 68%] Linking CXX static library libkrn_connector_market.a
+[ 68%] Built target krn_connector_market
+[ 69%] Building CXX object CMakeFiles/krn_server.dir/src/main.cpp.o
+[ 70%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowConfigTest.cpp.o
+[ 70%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/book/CrossedBookTest.cpp.o
+[ 71%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/book/OrderBookTest.cpp.o
+[ 72%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/feed/FeedEventDispatchTest.cpp.o
+[ 73%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/feed/IngressApplierTest.cpp.o
+[ 74%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/feed/ItchAdapterTest.cpp.o
+[ 75%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowAbsorptionTest.cpp.o
+[ 76%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowFleetingTest.cpp.o
+[ 77%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowLargeOrderTest.cpp.o
+[ 78%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowOperatorTest.cpp.o
+[ 81%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowReplaceTest.cpp.o
+[ 80%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowPushedKeysTest.cpp.o
+[ 81%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/feed/ItchSemanticTest.cpp.o
+[ 82%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowSweepTest.cpp.o
+[ 83%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowModifyTest.cpp.o
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObAddEventConstruction_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:35:68: warning: missing initializer for member ‘krn::feed::ObAddEvent::seq’ [-Wmissing-field-initializers]
+   35 |     FeedEvent evt = ObAddEvent{"MSFT", 42, Side::Bid, 350.0, 100, 5};
+      |                                                                    ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:35:68: warning: missing initializer for member ‘krn::feed::ObAddEvent::replacesOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObAddEventDefaultPriority_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:48:47: warning: missing initializer for member ‘krn::feed::ObAddEvent::seq’ [-Wmissing-field-initializers]
+   48 |     ObAddEvent add{"X", 1, Side::Ask, 10.0, 50};
+      |                                               ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:48:47: warning: missing initializer for member ‘krn::feed::ObAddEvent::replacesOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObUpdateEventOptionalFields_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:54:64: warning: missing initializer for member ‘krn::feed::ObUpdateEvent::seq’ [-Wmissing-field-initializers]
+   54 |     FeedEvent evt1 = ObUpdateEvent{"SYM", 1, 99.5, std::nullopt};
+      |                                                                ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:61:73: warning: missing initializer for member ‘krn::feed::ObUpdateEvent::seq’ [-Wmissing-field-initializers]
+   61 |     FeedEvent evt2 = ObUpdateEvent{"SYM", 2, std::nullopt, uint64_t{200}};
+      |                                                                         ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:68:66: warning: missing initializer for member ‘krn::feed::ObUpdateEvent::seq’ [-Wmissing-field-initializers]
+   68 |     FeedEvent evt3 = ObUpdateEvent{"SYM", 3, 101.0, uint64_t{300}};
+      |                                                                  ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObDeleteEventConstruction_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:75:45: warning: missing initializer for member ‘krn::feed::ObDeleteEvent::seq’ [-Wmissing-field-initializers]
+   75 |     FeedEvent evt = ObDeleteEvent{"GOOG", 99};
+      |                                             ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObTradeEventConstruction_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:84:69: warning: missing initializer for member ‘krn::feed::ObTradeEvent::seq’ [-Wmissing-field-initializers]
+   84 |     FeedEvent evt = ObTradeEvent{"TSLA", 180.0, 500, Aggressor::Sell};
+      |                                                                     ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:84:69: warning: missing initializer for member ‘krn::feed::ObTradeEvent::restingOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:84:69: warning: missing initializer for member ‘krn::feed::ObTradeEvent::matchNumber’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_ObTradeEventDefaultAggressor_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:95:32: warning: missing initializer for member ‘krn::feed::ObTradeEvent::seq’ [-Wmissing-field-initializers]
+   95 |     ObTradeEvent t{"X", 10.0, 1};
+      |                                ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:95:32: warning: missing initializer for member ‘krn::feed::ObTradeEvent::restingOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:95:32: warning: missing initializer for member ‘krn::feed::ObTradeEvent::matchNumber’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_VisitCoversAllTypes_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:129:58: warning: missing initializer for member ‘krn::feed::ObAddEvent::seq’ [-Wmissing-field-initializers]
+  129 |     events.push_back(ObAddEvent{"B", 1, Side::Bid, 1.0, 1});
+      |                                                          ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:129:58: warning: missing initializer for member ‘krn::feed::ObAddEvent::replacesOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:130:69: warning: missing initializer for member ‘krn::feed::ObUpdateEvent::seq’ [-Wmissing-field-initializers]
+  130 |     events.push_back(ObUpdateEvent{"C", 2, std::nullopt, uint64_t{1}});
+      |                                                                     ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:131:42: warning: missing initializer for member ‘krn::feed::ObDeleteEvent::seq’ [-Wmissing-field-initializers]
+  131 |     events.push_back(ObDeleteEvent{"D", 3});
+      |                                          ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:132:46: warning: missing initializer for member ‘krn::feed::ObTradeEvent::seq’ [-Wmissing-field-initializers]
+  132 |     events.push_back(ObTradeEvent{"E", 1.0, 1});
+      |                                              ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:132:46: warning: missing initializer for member ‘krn::feed::ObTradeEvent::restingOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:132:46: warning: missing initializer for member ‘krn::feed::ObTradeEvent::matchNumber’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp: In member function ‘virtual void FeedEventTest_OrderFlowFieldsDefaultToUnknown_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:184:46: warning: missing initializer for member ‘krn::feed::ObAddEvent::seq’ [-Wmissing-field-initializers]
+  184 |     ObAddEvent add{"X", 1, Side::Bid, 10.0, 5};
+      |                                              ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:184:46: warning: missing initializer for member ‘krn::feed::ObAddEvent::replacesOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:188:56: warning: missing initializer for member ‘krn::feed::ObUpdateEvent::seq’ [-Wmissing-field-initializers]
+  188 |     ObUpdateEvent upd{"X", 1, std::nullopt, uint64_t{4}};
+      |                                                        ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:192:29: warning: missing initializer for member ‘krn::feed::ObDeleteEvent::seq’ [-Wmissing-field-initializers]
+  192 |     ObDeleteEvent del{"X", 1};
+      |                             ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:196:33: warning: missing initializer for member ‘krn::feed::ObTradeEvent::seq’ [-Wmissing-field-initializers]
+  196 |     ObTradeEvent tr{"X", 10.0, 1};
+      |                                 ^
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:196:33: warning: missing initializer for member ‘krn::feed::ObTradeEvent::restingOrderId’ [-Wmissing-field-initializers]
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/feed/FeedEventDispatchTest.cpp:196:33: warning: missing initializer for member ‘krn::feed::ObTradeEvent::matchNumber’ [-Wmissing-field-initializers]
+[ 84%] Linking CXX executable krn_server
+[ 84%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/flow/FlowVocabularyTest.cpp.o
+[ 85%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/ob/ObKeyTest.cpp.o
+[ 86%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/ob/ObMaterializerTest.cpp.o
+[ 87%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/ob/ObProviderTest.cpp.o
+[ 88%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/AtomicFunctionsTest.cpp.o
+[ 89%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/AtomicKeyNamespaceMarketTest.cpp.o
+[ 90%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/BootstrapIdempotenceTest.cpp.o
+[ 90%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/ClockCoherentCorpusSweepTest.cpp.o
+[ 91%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/ConnectorLifecycleRealTest.cpp.o
+[ 91%] Built target krn_server
+[ 92%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/GapFixesTest.cpp.o
+[ 93%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/IndicatorsTest.cpp.o
+[ 94%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/IntegrationTest.cpp.o
+[ 95%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/MarketConfigTest.cpp.o
+[ 96%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/MarketFieldMapTest.cpp.o
+[ 97%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/MarketRegistrationTest.cpp.o
+[ 97%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/MarketTANumericTest.cpp.o
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/market/ClockCoherentCorpusSweepTest.cpp: In member function ‘virtual void ClockCoherentPull_NoCorpusEntryEmitsADifferentSequenceUnderLiveIngress_Test::TestBody()’:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/tests/market/ClockCoherentCorpusSweepTest.cpp:57:58: warning: variable ‘built’ set but not used [-Wunused-but-set-variable=]
+   57 |   std::size_t checked = 0, emitted = 0, timerDriven = 0, built = 0, refused = 0;
+      |                                                          ^~~~~
+[ 98%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/WsFeedClientReconnectTest.cpp.o
+[ 99%] Building CXX object CMakeFiles/krn_common_tests.dir/tests/market/test_bootstrap.cpp.o
+[100%] Linking CXX executable krn_common_tests
+[100%] Built target krn_common_tests
