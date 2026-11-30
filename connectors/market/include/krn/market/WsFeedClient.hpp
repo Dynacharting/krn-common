@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,7 +34,10 @@ namespace ws {
 /// WS message), which notifies `observers` (ENC-1645).
 ///
 /// Supports ws:// (plain) and wss:// (TLS, requires KRN_HAS_SSL).
-/// Auto-reconnects with exponential backoff on disconnection.
+/// Auto-reconnects with bounded exponential backoff on any failure of the
+/// connection chain (resolve, TCP connect, TLS/WS handshake, subscribe write,
+/// read) until a connection succeeds or stop() is called (ENC-1669). Each
+/// attempt logs `WsFeedClient.reconnect` and hits `feed_ws.reconnect_attempt`.
 class WsFeedClient : public std::enable_shared_from_this<WsFeedClient> {
 public:
   WsFeedClient(boost::asio::io_context& ioc,
@@ -46,6 +50,15 @@ public:
 
   void start();
   void stop();
+
+  /// Backoff for reconnects: attempt n (1-based) waits min(initial * 2^(n-1),
+  /// max). Defaults 1s / 30s. Call before start().
+  void setReconnectBackoff(std::chrono::milliseconds initial,
+                           std::chrono::milliseconds max);
+
+  /// Reconnect attempts scheduled since the last successful connect (0 while
+  /// connected). Safe to read from any thread.
+  int reconnectAttempts() const { return reconnectAttempts_.load(); }
 
 private:
   // ---- URL parsing ----
@@ -71,10 +84,13 @@ private:
   void onRead(boost::beast::error_code ec, std::size_t bytes);
 
   // ---- Reconnect ----
-  void scheduleReconnect();
+  void scheduleReconnect(const char* reason);
   void resetStreams();
 
   // ---- Error ----
+  // Logs the failure and schedules a reconnect (unless stopping). Every
+  // connection-chain failure goes through here, so no failure can end the
+  // chain without a retry.
   void fail(boost::beast::error_code ec, const char* where);
 
   // ---- Message handling ----
@@ -116,8 +132,9 @@ private:
 
   // ---- Lifecycle ----
   std::atomic<bool> stopping_{false};
-  int reconnectAttempts_{0};
-  static constexpr int MAX_RECONNECT_DELAY_SEC = 30;
+  std::atomic<int> reconnectAttempts_{0};
+  std::chrono::milliseconds reconnectInitial_{1000};
+  std::chrono::milliseconds reconnectMax_{30000};
 };
 
 } // namespace ws

@@ -104,8 +104,19 @@ void WsFeedClient::stop() {
 
   net::post(strand_, [self = shared_from_this()]{
     self->reconnectTimer_.cancel();
+    self->resolver_.cancel();
 
     beast::error_code ec;
+    // A connect or handshake in flight: cancel it rather than let it finish
+    // and land on a stopped client.
+    if (self->ws_ && !self->ws_->is_open()) {
+      beast::get_lowest_layer(*self->ws_).cancel();
+    }
+#ifdef KRN_HAS_SSL
+    if (self->wss_ && !self->wss_->is_open()) {
+      beast::get_lowest_layer(*self->wss_).cancel();
+    }
+#endif
     if (self->ws_ && self->ws_->is_open()) {
       self->ws_->close(websocket::close_code::normal, ec);
     }
@@ -267,10 +278,10 @@ void WsFeedClient::onRead(beast::error_code ec, std::size_t) {
     if (ec == websocket::error::closed) {
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "WsFeedClient: feed connection closed");
+      scheduleReconnect("closed");
     } else {
       fail(ec, "read");
     }
-    if (!stopping_.load()) scheduleReconnect();
     return;
   }
 
@@ -293,19 +304,40 @@ void WsFeedClient::onRead(beast::error_code ec, std::size_t) {
 // ---------------------------------------------------------------------------
 // Reconnect
 // ---------------------------------------------------------------------------
-void WsFeedClient::scheduleReconnect() {
+void WsFeedClient::setReconnectBackoff(std::chrono::milliseconds initial,
+                                       std::chrono::milliseconds max) {
+  if (initial.count() < 1) initial = std::chrono::milliseconds(1);
+  if (max < initial) max = initial;
+  reconnectInitial_ = initial;
+  reconnectMax_ = max;
+}
+
+// Every failure of the connection chain lands here (via fail() or a clean
+// close in onRead). Before ENC-1669 only onRead called this, so a refused
+// connect, a failed resolve or a failed handshake logged once and ended the
+// chain: the feed stayed down with no further attempt and no error.
+void WsFeedClient::scheduleReconnect(const char* reason) {
   if (stopping_.load()) return;
 
-  int capped = std::min(reconnectAttempts_, 30);
-  int delaySec = std::min(1 << capped, MAX_RECONNECT_DELAY_SEC);
-  ++reconnectAttempts_;
+  int prior = reconnectAttempts_.fetch_add(1);
+  int attempt = prior + 1;
+
+  // initial * 2^prior, capped at max. Shift bounded so it cannot overflow.
+  auto delay = reconnectMax_;
+  if (prior < 20) {
+    delay = std::min(
+        std::chrono::milliseconds(reconnectInitial_.count() * (1LL << prior)),
+        reconnectMax_);
+  }
 
   krn::util::logger().log(krn::util::LogLevel::Info,
     "WsFeedClient.reconnect",
-    {{"delaySec", std::to_string(delaySec)},
-     {"attempt", std::to_string(reconnectAttempts_)}});
+    {{"reason", reason},
+     {"delayMs", std::to_string(delay.count())},
+     {"attempt", std::to_string(attempt)}});
+  KRN_METRIC_HIT("feed_ws.reconnect_attempt");
 
-  reconnectTimer_.expires_after(std::chrono::seconds(delaySec));
+  reconnectTimer_.expires_after(delay);
   reconnectTimer_.async_wait([self = shared_from_this()](beast::error_code ec) {
     if (ec || self->stopping_.load()) return;
     self->doResolve();
@@ -317,6 +349,7 @@ void WsFeedClient::fail(beast::error_code ec, const char* where) {
     "WsFeedClient failure",
     {{"where", where}, {"err", ec.message()}});
   KRN_METRIC_HIT("feed_ws.error");
+  scheduleReconnect(where);
 }
 
 // ---------------------------------------------------------------------------
