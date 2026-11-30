@@ -22,15 +22,18 @@ struct ShadowOrder {
   Price    price{};          // tick index (compare with TobLevel::price)
   double   priceD   = 0.0;   // as the feed sent it
   uint64_t size     = 0;     // current remaining shares
-  uint64_t addSize  = 0;     // shares at this id's add
-  uint64_t addTsNs  = 0;     // effective time (D6) of this id's add
+  uint64_t addSize  = 0;     // shares at this id's add (or its D12 re-post)
+  uint64_t addTsNs  = 0;     // effective time (D6) of this id's add (or its D12 re-post)
 
   // Shares that left this order, by cause. An ITCH replace (U: delete{Replace}
   // + add of a new id) is a cancel of the old id plus a new order (SPEC
   // D11): the old id's remaining shares are `cancelled` at its delete half, and
-  // the new id starts afresh — the shadow keeps no link between the two.
+  // the new id starts afresh — the shadow keeps no link between the two. An
+  // MBO modify (update{Replace}, same id; D12) that shrinks in place adds the
+  // removed shares to `cancelled`; one that sizes up or reprices re-posts the
+  // order, so addSize/addTsNs restart and filled/cancelled return to 0.
   uint64_t filled    = 0;   // MutationCause::Execution, incl. unattributed fills (FIFO, review F4)
-  uint64_t cancelled = 0;   // MutationCause::Cancel and Replace (D11)
+  uint64_t cancelled = 0;   // MutationCause::Cancel and Replace (D11, D12 shrink)
 
   // TobChange::mutationSeq of the last event applied to this order (0 when
   // the feed path stamps none). An older observation never rolls it back.

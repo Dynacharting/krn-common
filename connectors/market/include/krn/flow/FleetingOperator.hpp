@@ -12,7 +12,8 @@ namespace krn::flow {
 // P4 — fleeting-order rate (SPEC 2026-11-17-order-flow-pipelines D5, Q3
 // settled: the ratio is the operator's own rolling series, no two-window join).
 //
-//   flow.fleeting.adds       Pushed  1 per add (every add is a new order, SPEC D11)
+//   flow.fleeting.adds       Pushed  1 per new order: every add (SPEC D11) and the
+//                                    re-post of a size-up/reprice MBO modify (D12)
 //   flow.fleeting.cancelled  Pushed  1 per fleeting ORDER, at its first young pull
 //   flow.fleeting.ratio      Pushed  fleeting orders / adds over the last flow.fleeting.window
 //                                    adds, in [0, 1], published on every add — INCLUDING 0

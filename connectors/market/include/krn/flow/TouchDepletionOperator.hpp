@@ -31,8 +31,11 @@ namespace krn::flow {
 //     only order reads cancelled (old size) and no added — the add opens a
 //     level — which is what the two events read separately, and what a DBN MBO
 //     stream (cancel + add, no link) produces. The link between the ids is not read.
-//   - MBO modify (update{Replace}, same id) -> cancelled (the old size) +
-//     added (the new size) from the shadow, never the net.
+//   - MBO modify (update{Replace}, same id), as FlowEvent::modify classifies
+//     it (SPEC D12): a same-price shrink is a partial cancel -> cancelled by
+//     the shares removed only; a size-up or a price change is pull + re-post
+//     -> cancelled (the old size, when it was at the touch) + added (the new
+//     size, when it lands at the touch price), never the net.
 //   - duplicate-id add (an add of an id already resting; OrderBook::addImpl
 //     deletes the old order then adds the new one) -> the old order's shares
 //     are cancelled when it was at the touch, and the new ones are added when
