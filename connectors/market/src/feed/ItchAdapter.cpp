@@ -426,12 +426,16 @@ void ItchAdapter::routeTrade(const rapidjson::Value& doc,
     double   price  = parsePrice(doc["price"]);
     uint64_t shares = doc["shares"].GetUint64();
 
-    Aggressor aggr = Aggressor::Unknown;
-    if (doc.HasMember("side") && doc["side"].IsString()) {
-        const char* s = doc["side"].GetString();
-        if (s[0] == 'B') aggr = Aggressor::Buy;
-        else if (s[0] == 'S') aggr = Aggressor::Sell;
-    }
+    // ENC-1665: P carries no direction, so its `side` is deliberately not
+    // read. TotalView-ITCH 5.0, Trade Message (Non-Cross): the Buy/Sell
+    // Indicator is "the type of non-display order on the book being matched"
+    // (the RESTING side, never the aggressor), and "Effective 07/14/2014,
+    // this field will always be 'B' regardless of the resting side" (Data
+    // Technical News #2014-17). Reading it either way would tag every real
+    // hidden print with one fixed direction. Consumers decide a hidden
+    // print's side by price (AbsorptionOperator::hiddenPrintSide).
+    // feed-simulator emits no P since ENC-1650.
+    const Aggressor aggr = Aggressor::Unknown;
 
     // M1: a top-level ITCH `trade` print is a non-displayable/hidden execution.
     // It must NOT consume displayed resting liquidity, so emit it print-only
