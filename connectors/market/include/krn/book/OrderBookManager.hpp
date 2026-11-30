@@ -137,6 +137,8 @@ public:
     uint64_t subscribeDeltas(const std::string& symbol, DeltaHandler handler);
     void     unsubscribeDeltas(const std::string& symbol, uint64_t subId);
     DepthSnapshot buildSnapshot(const std::string& symbol, size_t levels) const;
+    // buildSnapshot in a chosen ladder view, with order counts (ENC-1741).
+    DepthView buildDepthView(const std::string& symbol, size_t levels, LadderView view) const;
 
     // ---- Admin / Observability (D10) ----
     MetricsSnapshot getStats() const;                            // snapshot all counters

@@ -174,21 +174,25 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   _snapSource = std::make_shared<ob::FunctionalSnapshotSource>(
     [obManager](const std::string& symbol,
                 std::size_t maxLevels,
-                ob::Mode /*mode*/,
+                ob::Mode mode,
                 std::optional<std::pair<double, double>> /*priceBand*/) -> ob::Snapshot {
+      // ENC-1741: `.agg` keys read the aggregated (L2) ladder, the default
+      // (`.per`) the per-order (L3) one; each level carries its order count
+      // (NaN when the venue's L2 summary gave none).
       ob::Snapshot snap;
-      auto ds = obManager->buildSnapshot(symbol, maxLevels);
+      const LadderView view = (mode == ob::Mode::Agg) ? LadderView::Aggregated
+                                                      : LadderView::PerOrder;
+      auto ds = obManager->buildDepthView(symbol, maxLevels, view);
       double tick = obManager->getTickSize(symbol);
-      for (const auto& [px, sz] : ds.bids) {
-        double dpx = static_cast<double>(px.ticks) * tick;
-        snap.bids.levels.push_back({dpx, static_cast<double>(sz),
-            std::numeric_limits<double>::quiet_NaN(), dpx * static_cast<double>(sz)});
-      }
-      for (const auto& [px, sz] : ds.asks) {
-        double dpx = static_cast<double>(px.ticks) * tick;
-        snap.asks.levels.push_back({dpx, static_cast<double>(sz),
-            std::numeric_limits<double>::quiet_NaN(), dpx * static_cast<double>(sz)});
-      }
+      auto toLevel = [tick](const LevelView& l) -> ob::Level {
+        const double dpx = static_cast<double>(l.price.ticks) * tick;
+        const double dsz = static_cast<double>(l.size);
+        const double orders = l.orders > 0 ? static_cast<double>(l.orders)
+                                           : std::numeric_limits<double>::quiet_NaN();
+        return {dpx, dsz, orders, dpx * dsz};
+      };
+      for (const auto& l : ds.bids) snap.bids.levels.push_back(toLevel(l));
+      for (const auto& l : ds.asks) snap.asks.levels.push_back(toLevel(l));
       snap.meta.seq = ds.seq;
       snap.meta.epoch = ds.epoch;
       snap.meta.bidLevels = snap.bids.levels.size();
