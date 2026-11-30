@@ -24,13 +24,13 @@ namespace krn::flow {
 //     the book with no per-order event) -> filled, by the touch's size change.
 //   - add at the touch price -> added. An add at a better price opens a new
 //     level and is not "at the touch"; an add into an empty side is not either.
-//   - ITCH U (delete{Replace} + add{replacesOrderId}) is a cancel plus a new
+//   - ITCH U (delete{Replace} + add of a new id) is a cancel plus a new
 //     order (SPEC D11): the delete half's shares are cancelled when the old
 //     order was at the touch, and the add half is an ordinary add judged
 //     against the touch the delete left. So a same-price U of the level's
 //     only order reads cancelled (old size) and no added — the add opens a
 //     level — which is what the two events read separately, and what a DBN MBO
-//     stream (cancel + add, no link) produces. replacesOrderId is not read.
+//     stream (cancel + add, no link) produces. The link between the ids is not read.
 //   - MBO modify (update{Replace}, same id) -> cancelled (the old size) +
 //     added (the new size) from the shadow, never the net.
 //   - duplicate-id add (an add of an id already resting; OrderBook::addImpl

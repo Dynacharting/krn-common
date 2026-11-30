@@ -19,10 +19,10 @@ namespace krn::flow {
 //                                    (a level, FlowPublisher::level), so a bucket's `last` is exact
 //
 // Rules:
-//   - Every add counts. An ITCH replace (U: delete{Replace} + add{replacesOrderId})
+//   - Every add counts. An ITCH replace (U: delete{Replace} + add of a new id)
 //     is a cancel plus a new order (SPEC D11, as Databento normalizes it): its
 //     add half takes `adds`, a ratio push and a window slot, and its age starts
-//     at the U's tsNs. replacesOrderId is never read.
+//     at the U's tsNs. The link between the ids is never read.
 //   - A fleeting cancel is a removal-by-pull of a KNOWN order whose age is
 //     < flow.fleeting.maxAgeNs (default 50 ms; strictly less). Age is the
 //     event's tsNs minus the order's own addTsNs. Counted: delete{Cancel},

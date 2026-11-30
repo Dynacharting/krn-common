@@ -26,7 +26,7 @@ struct ShadowOrder {
   uint64_t addTsNs  = 0;     // effective time (D6) of this id's add
 
   // Shares that left this order, by cause. An ITCH replace (U: delete{Replace}
-  // + add{replacesOrderId}) is a cancel of the old id plus a new order (SPEC
+  // + add of a new id) is a cancel of the old id plus a new order (SPEC
   // D11): the old id's remaining shares are `cancelled` at its delete half, and
   // the new id starts afresh — the shadow keeps no link between the two.
   uint64_t filled    = 0;   // MutationCause::Execution, incl. unattributed fills (FIFO, review F4)
