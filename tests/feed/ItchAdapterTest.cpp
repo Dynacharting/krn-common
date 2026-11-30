@@ -450,13 +450,30 @@ TEST(ItchAdapterTest, TradeEmitsObTradeAndTickEvent) {
     EXPECT_EQ(trade.symbol, "INTC");
     EXPECT_DOUBLE_EQ(trade.price, 45.50);
     EXPECT_EQ(trade.size, 1000u);
-    EXPECT_EQ(trade.aggressor, Aggressor::Buy);
+    // ITCH 5.0: P's side is the resting non-displayed order's; a resting buy
+    // was taken by a sell aggressor (ENC-1665).
+    EXPECT_EQ(trade.aggressor, Aggressor::Sell);
 
     const auto& tick = getEvent<TickEvent>(events);
     EXPECT_EQ(tick.symbol, "INTC");
     ASSERT_TRUE(tick.payload);
     EXPECT_DOUBLE_EQ((*tick.payload)["lastPrice"].GetDouble(), 45.50);
     EXPECT_DOUBLE_EQ((*tick.payload)["volume"].GetDouble(), 1000.0);
+}
+
+// ENC-1665: P's Buy/Sell Indicator names the resting side, so the aggressor
+// is its opposite in both directions; anything else is Unknown.
+TEST(ItchAdapterTest, NonDisplayedPrintSideIsRestingSide) {
+    const std::pair<const char*, Aggressor> cases[] = {
+        {"B", Aggressor::Sell}, {"S", Aggressor::Buy}, {"X", Aggressor::Unknown}};
+    for (const auto& [side, want] : cases) {
+        ItchAdapter adapter;
+        auto events = adapter.translate(JsonBuilder()
+            .str("type", "trade").str("stock", "FLOW").str("side", side)
+            .uint("shares", 10).num("price", 10.0).build());
+        ASSERT_EQ(countEvents<ObTradeEvent>(events), 1u) << side;
+        EXPECT_EQ(getEvent<ObTradeEvent>(events).aggressor, want) << "side=" << side;
+    }
 }
 
 TEST(ItchAdapterTest, TradeNoSideDefaultsToUnknownAggressor) {

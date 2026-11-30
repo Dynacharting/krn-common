@@ -426,11 +426,17 @@ void ItchAdapter::routeTrade(const rapidjson::Value& doc,
     double   price  = parsePrice(doc["price"]);
     uint64_t shares = doc["shares"].GetUint64();
 
+    // ITCH 5.0 §1.6.1: P's Buy/Sell Indicator is the side of the RESTING
+    // non-displayed order that was executed, not the side that took it. So,
+    // exactly as for an E against a displayed order, the aggressor is the
+    // opposite: a resting buy (B) was hit by a sell aggressor. (ENC-1665;
+    // feed-simulator emits no P since ENC-1650, so nothing depends on the old
+    // aggressor reading.)
     Aggressor aggr = Aggressor::Unknown;
     if (doc.HasMember("side") && doc["side"].IsString()) {
         const char* s = doc["side"].GetString();
-        if (s[0] == 'B') aggr = Aggressor::Buy;
-        else if (s[0] == 'S') aggr = Aggressor::Sell;
+        if (s[0] == 'B') aggr = Aggressor::Sell;
+        else if (s[0] == 'S') aggr = Aggressor::Buy;
     }
 
     // M1: a top-level ITCH `trade` print is a non-displayable/hidden execution.

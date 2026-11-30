@@ -83,8 +83,9 @@ TEST(FlowAbsorptionTest, RefillingIcebergFiresOnce) {
 // Hidden (ITCH P) prints at the touch with no displayed execution and no
 // refill: E counts the prints, so the level absorbs with D0 untouched.
 // The aggressor field is deliberately the "wrong" one (Buy for a print the
-// bid absorbed — what real ITCH's resting-side P encoding yields through the
-// adapter, ENC-1665): the side comes from the price.
+// bid absorbed — what a feed that mislabels P's side, or an adapter reading
+// P's resting side as the aggressor, would yield; ENC-1665 fixed the latter):
+// the side comes from the price.
 TEST(FlowAbsorptionTest, HiddenPrintAbsorptionWithoutRefill) {
   Rig r;
   thin(r);
