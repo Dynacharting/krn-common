@@ -450,9 +450,8 @@ TEST(ItchAdapterTest, TradeEmitsObTradeAndTickEvent) {
     EXPECT_EQ(trade.symbol, "INTC");
     EXPECT_DOUBLE_EQ(trade.price, 45.50);
     EXPECT_EQ(trade.size, 1000u);
-    // ITCH 5.0: P's side is the resting non-displayed order's; a resting buy
-    // was taken by a sell aggressor (ENC-1665).
-    EXPECT_EQ(trade.aggressor, Aggressor::Sell);
+    // ENC-1665: P carries no direction (always 'B' since 07/14/2014).
+    EXPECT_EQ(trade.aggressor, Aggressor::Unknown);
 
     const auto& tick = getEvent<TickEvent>(events);
     EXPECT_EQ(tick.symbol, "INTC");
@@ -461,18 +460,20 @@ TEST(ItchAdapterTest, TradeEmitsObTradeAndTickEvent) {
     EXPECT_DOUBLE_EQ((*tick.payload)["volume"].GetDouble(), 1000.0);
 }
 
-// ENC-1665: P's Buy/Sell Indicator names the resting side, so the aggressor
-// is its opposite in both directions; anything else is Unknown.
-TEST(ItchAdapterTest, NonDisplayedPrintSideIsRestingSide) {
-    const std::pair<const char*, Aggressor> cases[] = {
-        {"B", Aggressor::Sell}, {"S", Aggressor::Buy}, {"X", Aggressor::Unknown}};
-    for (const auto& [side, want] : cases) {
+// ENC-1665: P's Buy/Sell Indicator is the RESTING side, and since 07/14/2014
+// Nasdaq sends it as 'B' regardless of that side (ITCH 5.0, Trade Message
+// (Non-Cross); Data Technical News #2014-17). It carries no direction, so
+// every P print is Aggressor::Unknown whatever `side` says; consumers decide
+// the side by price.
+TEST(ItchAdapterTest, NonDisplayedPrintHasNoDirection) {
+    for (const char* side : {"B", "S", "X"}) {
         ItchAdapter adapter;
         auto events = adapter.translate(JsonBuilder()
             .str("type", "trade").str("stock", "FLOW").str("side", side)
             .uint("shares", 10).num("price", 10.0).build());
         ASSERT_EQ(countEvents<ObTradeEvent>(events), 1u) << side;
-        EXPECT_EQ(getEvent<ObTradeEvent>(events).aggressor, want) << "side=" << side;
+        EXPECT_EQ(getEvent<ObTradeEvent>(events).aggressor, Aggressor::Unknown)
+            << "side=" << side;
     }
 }
 
