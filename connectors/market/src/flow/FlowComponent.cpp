@@ -164,7 +164,6 @@ void ShadowOrderBook::clear_() {
   levels_.clear();
   pos_.clear();
   ghosts_.clear();
-  pendingReplace_.reset();
 }
 
 uint64_t ShadowOrderBook::sharesAhead(uint64_t orderId) const {
@@ -305,11 +304,6 @@ bool FlowComponent::withSymbol(const std::string& symbol, const IFlowOperator& o
 void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
   ShadowOrderBook& sh = sf.shadow;
   auto& orders = sh.orders_;
-  // A pending replace lives exactly until the next event: its add half is the
-  // very next event for ITCH U. Anything else means the add never came.
-  std::optional<ReplacedOrder> pending = std::move(sh.pendingReplace_);
-  sh.pendingReplace_.reset();
-
   // F1: an observation older than the newest seen for this symbol was fed by
   // a second strand and overtaken. 0 = unstamped (no ordering information).
   const uint64_t seq = ev.obs.tob.mutationSeq;
@@ -325,7 +319,8 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
     if constexpr (std::is_same_v<T, feed::ObAddEvent>) {
       ev.orderId    = e.orderId;
       ev.eventPrice = toTicks_(e.symbol, e.price);
-      if (e.replacesOrderId) ev.cause = feed::MutationCause::Replace;
+      // SPEC D11: an ITCH replace's add half is a new order. The link to the
+      // replaced id stays on the feed event as provenance; flow never reads it.
       if (seq != 0) {
         // F1: the order's terminal event (or a later re-add) was observed
         // first: it no longer rests, so it gets no shadow entry.
@@ -344,9 +339,6 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
       o.size          = e.size;
       o.addSize       = e.size;
       o.addTsNs       = ev.tsNs;
-      o.originOrderId = e.orderId;
-      o.originTsNs    = ev.tsNs;
-      o.originSize    = e.size;
       o.mutationSeq   = seq;
       // F2: an add of a resting id is delete-then-add (OrderBook::addImpl).
       if (auto cur = orders.find(e.orderId); cur != orders.end()) {
@@ -360,32 +352,6 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
         ev.duplicateAdd = true;
         ev.orderUnknown = true;
         ++sf.meta.unknownOrder;
-      }
-      if (e.replacesOrderId) {
-        if (pending && pending->order.orderId == *e.replacesOrderId) {
-          const ShadowOrder& p = pending->order;
-          ev.replacedTob = pending->tob;
-          if (pending->levelKnown) ev.replacedLevel = OrderLevel{p.side, p.price};
-          if (pending->orderKnown) {
-            o.originOrderId = p.originOrderId;
-            o.originTsNs    = p.originTsNs;
-            o.originSize    = p.originSize;
-            o.originKnown   = p.originKnown;
-            o.replaces      = p.replaces + 1;
-            o.filled        = p.filled;
-            o.cancelled     = p.cancelled;
-            ev.before       = p;
-            ev.duplicateAdd = false;
-          } else {
-            o.originOrderId = *e.replacesOrderId;
-            o.originKnown   = false;
-            o.replaces      = 1;
-          }
-        } else {
-          o.originOrderId = *e.replacesOrderId;
-          o.originKnown   = false;
-          o.replaces      = 1;
-        }
       }
       ev.after = sh.insert_(o);
     }
@@ -455,38 +421,18 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
         ++sf.meta.unknownOrder;
         sh.ghostErase_(e.orderId);
         sf.terminated.note(e.orderId, seq);
-        if (e.cause == feed::MutationCause::Replace) {
-          // F3: hold the delete half anyway, with the touch it left (when its
-          // TobChange shows one), so the add half can test a same-price
-          // replace against the touch as it stood before the delete.
-          ReplacedOrder r;
-          r.order.orderId = e.orderId;
-          r.tob           = ev.obs.tob;
-          r.orderKnown    = false;
-          r.levelKnown    = false;
-          for (Side s : {Side::Bid, Side::Ask}) {
-            const TobLevel& a = sideOf(r.tob.pre, s);
-            const TobLevel& b = sideOf(r.tob.post, s);
-            if (a.present && (!b.present || b.price != a.price || b.size < a.size)) {
-              r.order.side  = s;
-              r.order.price = a.price;
-              r.levelKnown  = true;
-              break;
-            }
-          }
-          sh.pendingReplace_ = r;
-        }
         return;
       }
       if (newer(it->second)) { ev.shadowSkipped = true; return; }
       ShadowOrder o = it->second;
-      if (e.cause == feed::MutationCause::Execution)   o.filled    += o.size;
-      else if (e.cause == feed::MutationCause::Cancel) o.cancelled += o.size;
+      // SPEC D11: a delete{Replace} (ITCH U's delete half) is a cancel of the
+      // old order's full remaining size, exactly as delete{Cancel}.
+      if (e.cause == feed::MutationCause::Execution) o.filled += o.size;
+      else if (e.cause == feed::MutationCause::Cancel || e.cause == feed::MutationCause::Replace)
+        o.cancelled += o.size;
       if (seq != 0) o.mutationSeq = seq;
       ev.before = o;
-      if (e.cause == feed::MutationCause::Replace)
-        sh.pendingReplace_ = ReplacedOrder{o, ev.obs.tob};
-      sh.erase_(e.orderId);   // terminal (a replace's chain continues in its add)
+      sh.erase_(e.orderId);   // terminal
       sf.terminated.note(e.orderId, seq);
     }
     else if constexpr (std::is_same_v<T, feed::ObTradeEvent>) {

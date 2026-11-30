@@ -101,50 +101,48 @@ TEST(FlowFleetingTest, OnlyPullsOfTheWholeOrderCount) {
   EXPECT_EQ(p4(r), (M{{kFleet, 1}}));
 }
 
-// The add half of a replace is not a new order: no adds, no ratio push. The
-// delete half is a pull. Age runs from the chain's origin, so a replace does
-// not make the order young again.
-TEST(FlowFleetingTest, ReplaceIsAPullNotAnAddAndAgeSurvivesIt) {
+// SPEC D11: an ITCH U is a cancel plus a new order. The delete half is a pull
+// judged on the OLD order's own age; the add half is an add (adds, a ratio
+// push, a window slot) whose age starts at the U's tsNs.
+TEST(FlowFleetingTest, ReplaceIsAPullPlusANewOrder) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
   r.frame({add(9, Side::Bid, 9.99, 100, kTs)});
   r.take();
-  // U at +30 ms: pulled young (fleeting), re-posted as #2.
+  // U at +30 ms: #1 pulled young (fleeting, charged to #1's slot), #2 added.
   r.frame({del(1, MutationCause::Replace, kTs + 30 * kMs),
            add(2, Side::Bid, 10.00, 80, kTs + 30 * kMs, 1)});
-  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "no adds, no ratio: a replace is not a new order";
-  // Cancel #2 at +60 ms: 30 ms after its own add, but 60 ms after the
-  // chain's origin — not fleeting.
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}, {kAdds, 1}, {kRatio, 1.0 / 3}}))
+      << "the pull, then a new order: 1 fleeting of 3 adds";
+  // Cancel #2 at +60 ms: 60 ms after #1's add, but 30 ms after #2's own.
   r.frame({del(2, MutationCause::Cancel, kTs + 60 * kMs)});
-  EXPECT_EQ(p4(r), M{}) << "age is measured from originTsNs";
-
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "age is measured from #2's own add";
 }
 
-// Once per chain: an order replaced three times within 50 ms and then
-// cancelled is ONE fleeting chain, charged to its originating add's slot.
-TEST(FlowFleetingTest, AChainIsFleetingAtMostOnce) {
+// Once per order: an order modified (MBO) and then cancelled, both young,
+// counts once. Every U along the way is a pull of one order and an add of
+// another, so each id is its own fleeting order, in its own slot.
+TEST(FlowFleetingTest, AnOrderIsFleetingAtMostOnce) {
   Rig r;
   r.frame({add(3, Side::Bid, 10.00, 100, kTs)});
-  ASSERT_FALSE(values(r, kRatio).empty());
-  EXPECT_DOUBLE_EQ(values(r, kRatio).back(), 0.0);
   r.frame({del(3, MutationCause::Replace, kTs + 10 * kMs),
            add(4, Side::Bid, 10.00, 100, kTs + 10 * kMs, 3)});
   r.frame({del(4, MutationCause::Replace, kTs + 20 * kMs),
            add(5, Side::Bid, 10.00, 90, kTs + 20 * kMs, 4)});
-  r.frame({upd(5, 90, MutationCause::Replace, kTs + 30 * kMs, 9.99)});   // MBO-style modify
-  r.frame({del(5, MutationCause::Cancel, kTs + 40 * kMs)});
-  EXPECT_EQ(values(r, kRatio).size(), 1u) << "only #3's add pushed a ratio";
-  EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kFleet, 1}, {kRatio, 0}}))
-      << "three replaces and a cancel, all young: one fleeting chain";
+  r.frame({upd(5, 90, MutationCause::Replace, kTs + 30 * kMs, 9.99)});   // MBO-style modify: #5's pull
+  r.frame({del(5, MutationCause::Cancel, kTs + 40 * kMs)});               // #5 again: not recounted
+  EXPECT_EQ(values(r, kRatio), (std::vector<double>{0.0, 1.0 / 2, 2.0 / 3}))
+      << "#3 and #4 marked as their U's pulled them";
+  EXPECT_EQ(values(r, kFleet).size(), 3u) << "#3, #4, #5 — #5 once, not twice";
+  r.take();
   r.frame({add(6, Side::Bid, 10.00, 10, kTs + 50 * kMs)});
   ASSERT_FALSE(values(r, kRatio).empty());
-  EXPECT_DOUBLE_EQ(values(r, kRatio).back(), 1.0 / 2) << "#3's slot is marked once, never twice";
+  EXPECT_DOUBLE_EQ(values(r, kRatio).back(), 3.0 / 4) << "each slot marked once";
 }
 
-// Orders resting before the shadow started have no age: never fleeting.
-// Nor does a chain whose origin the shadow never saw (its true age is
-// larger than the measurable one).
-TEST(FlowFleetingTest, UnknownOrdersAndUnknownOriginsAreNeverFleeting) {
+// Orders resting before the shadow started have no age: never fleeting. A
+// replace of one is a new order the shadow does know (D11).
+TEST(FlowFleetingTest, UnknownOrdersAreNeverFleeting) {
   Rig r(/*attach=*/false);
   r.frame({add(1, Side::Bid, 10.00, 100)});
   r.frame({add(2, Side::Bid, 10.00, 100)});
@@ -152,9 +150,9 @@ TEST(FlowFleetingTest, UnknownOrdersAndUnknownOriginsAreNeverFleeting) {
   r.frame({del(1, MutationCause::Cancel)});
   EXPECT_EQ(p4(r), M{}) << "resting before connect";
   r.frame({del(2, MutationCause::Replace), add(3, Side::Bid, 10.00, 50, kTs, 2)});
-  EXPECT_EQ(p4(r), M{}) << "replace of an unknown order: no pull, and its add half is no add";
+  EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kRatio, 0}})) << "no pull of the unknown #2; #3 is an add";
   r.frame({del(3, MutationCause::Cancel)});
-  EXPECT_EQ(p4(r), M{}) << "originKnown = false: age unprovable";
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "#3's own add was seen: a known, young order";
   EXPECT_EQ(r.stored("flow.meta.unknown_order"), 2);
 }
 
@@ -181,7 +179,7 @@ TEST(FlowFleetingTest, RatioWindowRollsOver) {
   r.frame({del(3, MutationCause::Cancel)});
   EXPECT_DOUBLE_EQ(ratioAfterAdd(6), 1.0 / 4) << "add #6 evicts #2's marked slot";
   EXPECT_DOUBLE_EQ(ratioAfterAdd(7), 0.0) << "add #7 evicts #3's";
-  // A chain whose add already left the ring: counted, but not in the ratio.
+  // An order whose add already left the ring: counted, but not in the ratio.
   r.take();
   r.frame({del(4, MutationCause::Cancel)});   // ring is #4..#7: in
   r.frame({add(8, Side::Bid, 9.08, 10)});     // evicts #4
@@ -235,14 +233,14 @@ TEST(FlowFleetingTest, DuplicateIdAddIsAPullAndAnAdd) {
   r.take();
   r.frame({add(1, Side::Bid, 10.00, 40, kTs + 10 * kMs)});
   EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kFleet, 1}, {kRatio, 0.5}}))
-      << "the pull is charged to the displaced chain's own add";
+      << "the pull is charged to the displaced order's own add";
   r.frame({add(1, Side::Bid, 10.00, 40, kTs + 70 * kMs)});
   EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kRatio, 1.0 / 3}})) << "the displaced #1 was 60 ms old";
 }
 
 // Property: over a long randomised run of adds, cancels, replaces, MBO
 // modifies, duplicate-id adds and executions, every published ratio is in
-// [0, 1] and fleeting chains never outnumber adds. Small window so it rolls
+// [0, 1] and fleeting orders never outnumber adds. Small window so it rolls
 // many times; ages straddle maxAgeNs.
 TEST(FlowFleetingTest, RatioStaysInUnitIntervalOverARandomRun) {
   for (const char* window : {"7", "500"}) {
@@ -299,7 +297,7 @@ TEST(FlowFleetingTest, RatioStaysInUnitIntervalOverARandomRun) {
 
 // A duplicate-id add of an order the shadow never saw (orderUnknown, empty
 // `before`): the displaced order's age is unknown, so no fleeting pull; the
-// add itself is a new order whose own chain is known.
+// add itself is a new order whose own age is known.
 TEST(FlowFleetingTest, DuplicateAddOfAnUnknownOrder) {
   Rig r(/*attach=*/false);
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
@@ -307,18 +305,18 @@ TEST(FlowFleetingTest, DuplicateAddOfAnUnknownOrder) {
   r.frame({add(1, Side::Bid, 10.00, 40, kTs + 1 * kMs)});
   EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kRatio, 0}}));
   r.frame({del(1, MutationCause::Cancel, kTs + 2 * kMs)});
-  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "the new #1 is a known, young chain";
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "the new #1 is a known, young order";
 }
 
-// Age is the CHAIN's: a replace past maxAgeNs is no pull worth counting, and
-// a cancel 10 ms after that replacement's own add is still an old chain.
-TEST(FlowFleetingTest, AReplacementDoesNotMakeTheChainYoung) {
+// Age is each order's own (D11): a U past maxAgeNs is no fleeting pull of
+// the old order, and the new id is young from the U's tsNs.
+TEST(FlowFleetingTest, AReplacementIsAYoungNewOrder) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
   r.take();
   r.frame({del(1, MutationCause::Replace, kTs + 60 * kMs),
            add(2, Side::Bid, 10.00, 100, kTs + 60 * kMs, 1)});
-  EXPECT_EQ(p4(r), M{});
+  EXPECT_EQ(p4(r), (M{{kAdds, 1}, {kRatio, 0}})) << "#1 was 60 ms old";
   r.frame({del(2, MutationCause::Cancel, kTs + 70 * kMs)});
-  EXPECT_EQ(p4(r), M{}) << "70 ms from the origin, though 10 ms from #2's add";
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "10 ms after #2's own add";
 }

@@ -133,7 +133,9 @@ TEST(FlowOperatorTest, ExecutionThatEmptiesTheAskTouch) {
   EXPECT_EQ(r.take(), (M{{kAF, 200}, {kOfi, 200}}));
 }
 
-// ITCH U, the level holds another order: cancelled(old) + added(new), never the net.
+// ITCH U (SPEC D11: a cancel plus a new order), the level holds another order:
+// the cancel leaves the touch at 10.00, so the add is at it — cancelled(old) +
+// added(new), never the net.
 TEST(FlowOperatorTest, SamePriceReplaceIsCancelledPlusAdded) {
   Rig r;
   seed(r);
@@ -142,8 +144,10 @@ TEST(FlowOperatorTest, SamePriceReplaceIsCancelledPlusAdded) {
   EXPECT_EQ(r.take(), (M{{kBC, 50}, {kBA, 70}, {kOfi, 20}}));
 }
 
-// ITCH U on the level's only order: the delete half empties the level, so the
-// add half's own pre touch is 9.99 — it still reads as a same-price replace.
+// ITCH U on the level's only order (D11): the delete half is a cancel that
+// empties the level, so the add half's own pre touch is 9.99 and it opens
+// 10.00 in front — cancelled(old), no added. Exactly what the two events read
+// separately, and what a DBN MBO stream (cancel + add, no link) produces.
 TEST(FlowOperatorTest, SamePriceReplaceOfTheOnlyOrderAtTheTouch) {
   Rig r;
   seed(r);
@@ -151,7 +155,7 @@ TEST(FlowOperatorTest, SamePriceReplaceOfTheOnlyOrderAtTheTouch) {
   r.take();
   r.frame({del(1, MutationCause::Replace), add(6, Side::Bid, 10.00, 120, kTs, 1)});
   // OFI: delete -100 (touch -> 9.99); add re-opens 10.00 in front: +120.
-  EXPECT_EQ(r.take(), (M{{kBC, 100}, {kBA, 120}, {kOfi, 20}}));
+  EXPECT_EQ(r.take(), (M{{kBC, 100}, {kOfi, 20}}));
 }
 
 TEST(FlowOperatorTest, ReplaceAwayFromTheTouchIsCancelled) {
@@ -165,8 +169,9 @@ TEST(FlowOperatorTest, ReplaceAwayFromTheTouchIsCancelled) {
   EXPECT_EQ(r.take(), (M{{kBA, 25}, {kOfi, 25}}));
 }
 
-// The replace chain keeps the order's identity in the shadow.
-TEST(FlowOperatorTest, ReplaceKeepsOriginInTheShadow) {
+// SPEC D11: the shadow keeps no replace chain. The old id is erased with its
+// remaining shares cancelled; the new id is a fresh order from the U's tsNs.
+TEST(FlowOperatorTest, ReplaceIsANewOrderInTheShadow) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
   r.frame({upd(1, 90, MutationCause::Execution, kTs + 5)});
@@ -175,13 +180,10 @@ TEST(FlowOperatorTest, ReplaceKeepsOriginInTheShadow) {
   r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
     const flow::ShadowOrder* o = ctx.shadow.find(6);
     ASSERT_NE(o, nullptr);
-    EXPECT_EQ(o->originOrderId, 1u);
-    EXPECT_EQ(o->originTsNs, kTs);
-    EXPECT_EQ(o->originSize, 100u);
-    EXPECT_TRUE(o->originKnown);
-    EXPECT_EQ(o->replaces, 1u);
-    EXPECT_EQ(o->filled, 10u);
     EXPECT_EQ(o->addTsNs, kTs + 10);
+    EXPECT_EQ(o->addSize, 70u);
+    EXPECT_EQ(o->filled, 0u) << "no history carries over";
+    EXPECT_EQ(o->cancelled, 0u);
     EXPECT_EQ(ctx.shadow.find(1), nullptr) << "the replaced id is pruned";
     seen = true;
   });
@@ -345,14 +347,14 @@ TEST(FlowOperatorTest, DuplicateIdAddAtTheTouchIsCancelledPlusAdded) {
     ASSERT_NE(o, nullptr);
     EXPECT_EQ(o->size, 30u);
     EXPECT_EQ(o->filled, 0u) << "the re-added id starts a fresh history";
-    EXPECT_EQ(o->replaces, 0u);
     const auto* q = ctx.shadow.level(Side::Bid, Price{1000});
     ASSERT_NE(q, nullptr);
     EXPECT_EQ(*q, (flow::ShadowOrderBook::Queue{2, 1})) << "delete-then-add: #1 to the back";
   });
 }
 
-// F3: ITCH U on an order the shadow never saw, the level's only order.
+// ITCH U on an order the shadow never saw, the level's only order: the
+// cancel is read off the TobChange; the add opens a level (D11).
 TEST(FlowOperatorTest, SamePriceReplaceOfAnUnknownOnlyOrderAtTheTouch) {
   Rig r(/*attach=*/false);
   r.frame({add(1, Side::Bid, 10.00, 100)});
@@ -360,7 +362,7 @@ TEST(FlowOperatorTest, SamePriceReplaceOfAnUnknownOnlyOrderAtTheTouch) {
   r.frame({add(4, Side::Ask, 10.01, 80)});
   r.attach();
   r.frame({del(1, MutationCause::Replace), add(6, Side::Bid, 10.00, 120, kTs, 1)});
-  EXPECT_EQ(r.take(), (M{{kBC, 100}, {kBA, 120}, {kOfi, -100 + 120}}));
+  EXPECT_EQ(r.take(), (M{{kBC, 100}, {kOfi, -100 + 120}})) << "D11: the add opens a level";
   EXPECT_EQ(r.stored("flow.meta.unknown_order"), 1);
 }
 
@@ -373,7 +375,7 @@ TEST(FlowOperatorTest, SamePriceReplaceAfterAnUnattributedTrade) {
   r.frame({trade(10.00, 10, Aggressor::Sell, false)});   // #1 100 -> 90
   r.take();
   r.frame({del(1, MutationCause::Replace), add(6, Side::Bid, 10.00, 120, kTs, 1)});
-  EXPECT_EQ(r.take(), (M{{kBC, 90}, {kBA, 120}, {kOfi, -90 + 120}}));
+  EXPECT_EQ(r.take(), (M{{kBC, 90}, {kOfi, -90 + 120}})) << "D11: the add opens a level";
   EXPECT_EQ(r.stored("flow.meta.unknown_order"), 0);
 }
 

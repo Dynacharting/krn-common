@@ -121,8 +121,8 @@ TEST(FlowAbsorptionTest, TradedThroughLevelDoesNotFire) {
 }
 
 // The refill window is [exec, exec + windowNs]: an add one ns past it is not
-// refill; one exactly at it is. Unattributed executions open no window, and a
-// replace's add half is not refill.
+// refill; one exactly at it is. Unattributed executions open no window. A
+// replace's add half is a new order (SPEC D11), so at the touch it is refill.
 TEST(FlowAbsorptionTest, RefillOutsideWindowNotCounted) {
   Rig r;
   thin(r);
@@ -134,10 +134,11 @@ TEST(FlowAbsorptionTest, RefillOutsideWindowNotCounted) {
   EXPECT_EQ(p3(r), (M{{A::kRefillBid, 30}})) << "exactly windowNs: inside";
   r.frame({add(5, Side::Bid, 9.99, 70, kTs + 15 * kMs)});
   EXPECT_EQ(p3(r), M{}) << "an add behind the touch is not refill";
-  // A replace's add half at the touch inside the window: shares moved, not reloaded.
+  // A replace's add half at the touch inside the window: a new order (D11),
+  // exactly as the cancel + add a DBN MBO stream carries — refill.
   r.frame({upd(1, 10, MutationCause::Execution, kTs + 20 * kMs)});
   r.frame({del(3, MutationCause::Replace, kTs + 20 * kMs), add(6, Side::Bid, 10.00, 30, kTs + 20 * kMs, 3)});
-  EXPECT_EQ(p3(r), M{});
+  EXPECT_EQ(p3(r), (M{{A::kRefillBid, 30}}));
   // Unattributed execution at the touch, then an add inside 5 ms of it but
   // more than 5 ms after the last per-order execution: no refill.
   r.frame({trade(10.00, 5, Aggressor::Sell, /*bookNeutral=*/false, kTs + 30 * kMs)});

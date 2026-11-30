@@ -85,18 +85,9 @@ TouchDepletionOperator::Result TouchDepletionOperator::evaluate(const FlowEvent&
         }
         return r;
       }
-      // ITCH U add half: judged against the touch as it stood before the
-      // delete half, so a same-price replace of the level's only order still
-      // reads cancelled + added — also when the shadow never saw the
-      // replaced order (its level then comes from the delete's TobChange).
-      if (ev.replacedTob && ev.replacedLevel) {
-        const OrderLevel& old = *ev.replacedLevel;
-        if (old.side == o.side && old.price == o.price &&
-            atTouch(level(ev.replacedTob->pre, old.side), old.price)) {
-          amounts(o.side).added += o.size;
-          return r;
-        }
-      }
+      // An ITCH U add half is an ordinary add (SPEC D11): a same-price U reads
+      // as its delete half's cancel, then this add against the post-cancel
+      // touch — exactly what a DBN MBO stream (cancel + add) produces.
       if (atTouch(level(tc.pre, o.side), o.price)) amounts(o.side).added += o.size;
       return r;
     }

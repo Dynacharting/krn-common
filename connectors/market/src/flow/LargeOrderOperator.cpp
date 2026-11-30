@@ -1,7 +1,6 @@
 #include "krn/flow/LargeOrderOperator.hpp"
 
 #include <algorithm>
-#include <optional>
 #include <unordered_set>
 #include <variant>
 
@@ -38,19 +37,12 @@ namespace {
 
 enum class End { Fill, Cancel, Neither };
 
-struct PendingReplace {
-  uint64_t    orderId;
-  ShadowOrder order;   // as the delete half left it
-  uint64_t    tsNs;
-};
-
 struct LargeState final : OperatorState {
   RollingMedian                  median{LargeOrderOperator::kMedianAdds};
-  std::unordered_set<uint64_t>   live;      // current order id of each live large chain
-  std::optional<PendingReplace>  pending;    // a large chain between its delete{Replace} and add halves
+  std::unordered_set<uint64_t>   live;      // order id of each live large order
   double                         activePublished = -1;
 
-  std::size_t active() const { return live.size() + (pending ? 1 : 0); }
+  std::size_t active() const { return live.size(); }
 };
 
 void publishEnd(const FlowContext& ctx, const ShadowOrder& o, uint64_t filled, uint64_t cancelled,
@@ -58,7 +50,7 @@ void publishEnd(const FlowContext& ctx, const ShadowOrder& o, uint64_t filled, u
   const auto& p = ctx.pub;
   p.increment(ctx.symbol, LargeOrderOperator::kFilled, static_cast<double>(filled));
   p.increment(ctx.symbol, LargeOrderOperator::kCancelled, static_cast<double>(cancelled));
-  const uint64_t life = endTs > o.originTsNs ? endTs - o.originTsNs : 0;
+  const uint64_t life = endTs > o.addTsNs ? endTs - o.addTsNs : 0;
   p.level(ctx.symbol, LargeOrderOperator::kLifetimeMs, static_cast<double>(life) / 1e6);
   if (why == End::Fill)   p.increment(ctx.symbol, LargeOrderOperator::kEndFill, 1.0);
   if (why == End::Cancel) p.increment(ctx.symbol, LargeOrderOperator::kEndCancel, 1.0);
@@ -102,18 +94,6 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
   const auto* addEv = ev.kind == FlowEventKind::Add ? std::get_if<feed::ObAddEvent>(&ev.obs.event)
                                                     : nullptr;
 
-  // A pending replace lives exactly until the next event (as in the shadow):
-  // anything but its add half means the order was pulled for good.
-  if (st.pending) {
-    const bool isItsAdd = addEv && addEv->replacesOrderId &&
-                          *addEv->replacesOrderId == st.pending->orderId;
-    if (!isItsAdd) {
-      const ShadowOrder& o = st.pending->order;
-      publishEnd(ctx, o, o.filled, o.cancelled + o.size, st.pending->tsNs, End::Cancel);
-      st.pending.reset();
-    }
-  }
-
   switch (ev.kind) {
     case FlowEventKind::Add: {
       if (!addEv) break;
@@ -123,25 +103,15 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
         const ShadowOrder& b = *ev.before;
         publishEnd(ctx, b, b.filled, b.cancelled + b.size, ev.tsNs, End::Cancel);
       }
+      // SPEC D11: every add is a new order (an ITCH U's add half included),
+      // judged on its own size against the median of the adds before it.
       const bool qualifies =
           static_cast<double>(addEv->size) >= threshold(st.median, minShares_, mult_);
       // Review F1: a late add whose terminal event was already observed does
-      // not rest, so it starts no chain (it still is a size sample).
+      // not rest, so it starts no lifecycle (it still is a size sample).
       const bool rests = ev.after.has_value() && !ev.shadowSkipped;
-      if (!addEv->replacesOrderId) {
-        st.median.push(addEv->size);
-        if (qualifies && rests) st.live.insert(addEv->orderId);
-        break;
-      }
-      const bool inherited = st.pending.has_value();   // only its own add half reaches here
-      // An inherited chain whose add half does not rest (F1: its terminal was
-      // observed first) ends here as a pull, as if the add half never came.
-      if (inherited && !rests) {
-        const ShadowOrder& o = st.pending->order;
-        publishEnd(ctx, o, o.filled, o.cancelled + o.size, st.pending->tsNs, End::Cancel);
-      }
-      st.pending.reset();
-      if ((inherited || qualifies) && rests) st.live.insert(addEv->orderId);
+      st.median.push(addEv->size);
+      if (qualifies && rests) st.live.insert(addEv->orderId);
       break;
     }
     case FlowEventKind::Delete:
@@ -152,13 +122,11 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
       if (ev.kind == FlowEventKind::Delete) {
         st.live.erase(it);
         switch (ev.cause) {
-          case feed::MutationCause::Replace:
-            st.pending = PendingReplace{ev.orderId, b, ev.tsNs};
-            break;
           case feed::MutationCause::Execution:
             publishEnd(ctx, b, b.filled, b.cancelled, ev.tsNs, End::Fill);
             break;
           case feed::MutationCause::Cancel:
+          case feed::MutationCause::Replace:   // an ITCH U's delete half is a cancel (D11)
             publishEnd(ctx, b, b.filled, b.cancelled, ev.tsNs, End::Cancel);
             break;
           case feed::MutationCause::Unknown:
@@ -192,7 +160,7 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
         if (!f.terminal || !st.live.erase(f.before.orderId)) continue;
         publishEnd(ctx, f.before, f.before.filled + f.qty, f.before.cancelled, ev.tsNs, End::Fill);
       }
-      // Safety net: any other live chain the shadow no longer holds is lost.
+      // Safety net: any other live order the shadow no longer holds is lost.
       for (auto it = st.live.begin(); it != st.live.end();) {
         if (!ctx.shadow.find(*it)) it = st.live.erase(it);
         else ++it;
@@ -206,7 +174,6 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
 void LargeOrderOperator::onReset(FlowContext& ctx) {
   auto& st = ctx.stateAs<LargeState>();
   st.live.clear();
-  st.pending.reset();
   publishActive(ctx, st);
 }
 
