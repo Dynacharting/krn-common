@@ -114,8 +114,14 @@ TouchDepletionOperator::Result TouchDepletionOperator::evaluate(const FlowEvent&
         // MBO modify that sizes up or reprices (D12): pull + re-post — the old
         // shares leave, the new ones arrive, never the net. A shrink in place
         // is a partial cancel and takes the path below (cancelled = delta).
+        // As an ITCH U's add half (D11), the re-post is judged against the
+        // touch the pull left: it is `added` only where other shares were
+        // still resting at its price at the best level — post touch at its
+        // price, holding more than the re-post. Otherwise it opened a level.
         if (was) removed(b.side, b.size, ev.cause);
-        if (now) amounts(b.side).added += a->size;
+        const TobLevel& post = level(tc.post, b.side);
+        if (a && post.present && post.price == a->price && post.size > a->size)
+          amounts(b.side).added += a->size;
         return r;
       }
       if (was && now) {
