@@ -407,7 +407,14 @@ AtomicAccessor-only key registers and **never fires** (the ENC-1575 hazard):
 | `flow.meta.unknown_cause` | AtomicAccessor-only | count of update/delete events with no mutation cause; they count in neither `filled` nor `cancelled` |
 | `flow.meta.shadow_orders` | AtomicAccessor-only | the flow shadow's resting-order count after the last event |
 | `flow.meta.reordered` | AtomicAccessor-only | count of events observed out of mutation order (older `TobChange::mutationSeq` than one already seen for the symbol). Non-zero means two ingress strands feed the symbol; see below |
-<<<<<<< HEAD
+| `flow.absorb.bid.volume` | pushed | P3 absorption at the best bid: executed volume `E` of the level's tenure (the run of events while that price is the best bid *before* the event), published once per tenure on the event that brings `E ≥ flow.absorb.minRatio × D0` while the level still holds (or, if the level emptied as it crossed, on the add that re-establishes it within its grace — see `refill.bid`). `E` = `Execution`s at the touch + unattributed executions' touch decrease + hidden prints (`bookNeutral`, no `restingOrderId`) at the touch price; a displayed execution's own print is not counted again. A hidden print's side is its price (best-bid price → bid), the aggressor only for a locked book |
+| `flow.absorb.bid.ratio` | pushed | P3: `E / D0` on the same event, `D0` = the level's displayed size when its tenure began |
+| `flow.absorb.bid.px` | pushed | P3: the level's price on the same event |
+| `flow.absorb.ask.volume` | pushed | as `absorb.bid.volume`, best ask |
+| `flow.absorb.ask.ratio` | pushed | as `absorb.bid.ratio`, best ask |
+| `flow.absorb.ask.px` | pushed | as `absorb.bid.px`, best ask |
+| `flow.refill.bid` | pushed | P3 refill: shares of one add (not a replace's add half, nor a duplicate-id add) at the best-bid price within `flow.refill.windowNs` (inclusive) of the tenure's latest per-order `Execution` there; unattributed executions and hidden prints open no window. **Grace:** a level that empties (or is moved off) and is re-established at the same price within `windowNs` of its tenure's last per-order execution keeps its tenure — `E` and `D0` carry, and the re-establishing add is refill (a lone reserve order reloading); a later return, a return at another price, or a better touch in front ends the tenure |
+| `flow.refill.ask` | pushed | as `refill.bid`, best ask |
 | `flow.fleeting.adds` | pushed | P4: `1` per new order. The add half of a replace (ITCH `U`) is **not** an add — a replace revises an order, it does not create one |
 | `flow.fleeting.cancelled` | pushed | P4: `1` per fleeting order **chain** — at most once per chain (across replaces), at its first pull while younger than `flow.fleeting.maxAgeNs` (default 50 ms, strict `<`; age from the chain's origin, so it survives replaces). Pulls: delete `Cancel`/`Replace`, update `Cancel` to 0, update `Replace` (MBO modify), the order displaced by a duplicate-id add. Not: partial cancels, executions, cause `Unknown`, orders resting before connect or with an unseen replace origin |
 | `flow.fleeting.ratio` | pushed | P4: fleeting chains ÷ adds over the last `flow.fleeting.window` adds (default 500; fewer during warm-up), always in **[0, 1]**: a fleeting chain is charged to the slot of the add that started it. Published on **every** add **including `0`** — a level, so take a bucket's `last` |
@@ -417,16 +424,6 @@ AtomicAccessor-only key registers and **never fires** (the ENC-1575 hazard):
 | `flow.large.end.fill` | pushed | P5: `1` when a large chain's final removal was an execution (incl. the FIFO consumption of an unattributed trade) |
 | `flow.large.end.cancel` | pushed | P5: `1` when a large chain's final removal was a pull (cancel, a replace whose add half never came, or a duplicate-id add that displaced it). A removal with cause `Unknown` publishes neither end flag |
 | `flow.large.active` | AtomicAccessor-only | P5: live large order chains for the symbol. A large order an unattributed trade fills completely ends as `end.fill` (the shadow consumes its level FIFO); one lost to a book reset leaves this count without an end publication |
-=======
-| `flow.absorb.bid.volume` | pushed | P3 absorption at the best bid: executed volume `E` of the level's tenure (the run of events while that price is the best bid *before* the event), published once per tenure on the event that brings `E ≥ flow.absorb.minRatio × D0` while the level still holds (or, if the level emptied as it crossed, on the add that re-establishes it within its grace — see `refill.bid`). `E` = `Execution`s at the touch + unattributed executions' touch decrease + hidden prints (`bookNeutral`, no `restingOrderId`) at the touch price; a displayed execution's own print is not counted again. A hidden print's side is its price (best-bid price → bid), the aggressor only for a locked book |
-| `flow.absorb.bid.ratio` | pushed | P3: `E / D0` on the same event, `D0` = the level's displayed size when its tenure began |
-| `flow.absorb.bid.px` | pushed | P3: the level's price on the same event |
-| `flow.absorb.ask.volume` | pushed | as `absorb.bid.volume`, best ask |
-| `flow.absorb.ask.ratio` | pushed | as `absorb.bid.ratio`, best ask |
-| `flow.absorb.ask.px` | pushed | as `absorb.bid.px`, best ask |
-| `flow.refill.bid` | pushed | P3 refill: shares of one add (not a replace's add half, nor a duplicate-id add) at the best-bid price within `flow.refill.windowNs` (inclusive) of the tenure's latest per-order `Execution` there; unattributed executions and hidden prints open no window. **Grace:** a level that empties (or is moved off) and is re-established at the same price within `windowNs` of its tenure's last per-order execution keeps its tenure — `E` and `D0` carry, and the re-establishing add is refill (a lone reserve order reloading); a later return, a return at another price, or a better touch in front ends the tenure |
-| `flow.refill.ask` | pushed | as `refill.bid`, best ask |
->>>>>>> origin/main
 
 **Exact flow requires one ingress strand per symbol.** Flow observers run
 after the book's lock is released, so two ingress sources (two FeedServer

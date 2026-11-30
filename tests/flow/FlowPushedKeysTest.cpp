@@ -50,16 +50,6 @@ void driveEveryKey(Rig& r) {
   r.frame({del(99, MutationCause::Unknown)});                     // (unknown to the book: not observed)
   r.frame({del(3, MutationCause::Unknown, 0)});                   // meta.unknown_cause, ts_source
   // ── P2..P5 (ENC-1647..1649): add frames for your keys here. ──
-<<<<<<< HEAD
-  // P4 / P5 (ENC-1649). seed()'s adds already push fleeting.adds and ratio.
-  r.frame({add(22, Side::Bid, 9.80, 10)});                        // fleeting.adds, fleeting.ratio
-  r.frame({del(22, MutationCause::Cancel)});                      // fleeting.cancelled (age 0)
-  r.frame({add(20, Side::Bid, 9.90, 6000)});                      // large (>= minShares), large.active
-  r.frame({upd(20, 1000, MutationCause::Execution)});
-  r.frame({del(20, MutationCause::Execution, kTs + 2'000'000)});  // large.filled, lifetime_ms, end.fill
-  r.frame({add(21, Side::Ask, 10.10, 7000)});
-  r.frame({del(21, MutationCause::Cancel, kTs + 1'000'000)});     // large.cancelled, end.cancel
-=======
   // P3 (ENC-1648). Bid 10.00 = #1 50 (the unattributed trade took 10 of it,
   // FIFO), tenure D0 = 100; ask 10.01 = #4 50, D0 = 80.
   r.frame({upd(1, 40, MutationCause::Execution)});                // opens a bid refill window
@@ -73,7 +63,15 @@ void driveEveryKey(Rig& r) {
   r.frame({del(5, MutationCause::Execution, kTs + 2000)});
   r.frame({del(10, MutationCause::Execution, kTs + 2000)});
   r.frame({add(11, Side::Bid, 9.90, 1, kTs + 3000)});           // sweep.{levels,notional,px,side,count}
->>>>>>> origin/main
+  // P4 / P5 (ENC-1649), after the sweep's last tsNs. seed()'s adds already
+  // push fleeting.adds and ratio.
+  r.frame({add(32, Side::Bid, 9.80, 10, kTs + 10'000)});          // fleeting.adds, fleeting.ratio
+  r.frame({del(32, MutationCause::Cancel, kTs + 10'000)});        // fleeting.cancelled (age 0)
+  r.frame({add(30, Side::Bid, 9.90, 6000, kTs + 10'000)});        // large (>= minShares), large.active
+  r.frame({upd(30, 1000, MutationCause::Execution, kTs + 10'000)});
+  r.frame({del(30, MutationCause::Execution, kTs + 2'010'000)});  // large.filled, lifetime_ms, end.fill
+  r.frame({add(31, Side::Ask, 10.10, 7000, kTs + 2'010'000)});
+  r.frame({del(31, MutationCause::Cancel, kTs + 3'010'000)});     // large.cancelled, end.cancel
 }
 
 } // namespace
