@@ -114,23 +114,16 @@ void WsFeedClient::stop() {
     self->reconnectTimer_.cancel();
     self->resolver_.cancel();
 
-    beast::error_code ec;
-    // A connect or handshake in flight: cancel it rather than let it finish
-    // and land on a stopped client.
-    if (self->ws_ && !self->ws_->is_open()) {
-      beast::get_lowest_layer(*self->ws_).cancel();
+    // Close the socket under whatever is in flight (connect, handshake or
+    // read). This used to be a synchronous WebSocket close, which blocks the
+    // io thread until the peer answers the close frame: a hung or
+    // unresponsive feed then froze shutdown for good. The peer sees EOF.
+    if (self->ws_) {
+      beast::get_lowest_layer(*self->ws_).close();
     }
 #ifdef KRN_HAS_SSL
-    if (self->wss_ && !self->wss_->is_open()) {
-      beast::get_lowest_layer(*self->wss_).cancel();
-    }
-#endif
-    if (self->ws_ && self->ws_->is_open()) {
-      self->ws_->close(websocket::close_code::normal, ec);
-    }
-#ifdef KRN_HAS_SSL
-    if (self->wss_ && self->wss_->is_open()) {
-      self->wss_->close(websocket::close_code::normal, ec);
+    if (self->wss_) {
+      beast::get_lowest_layer(*self->wss_).close();
     }
 #endif
   });
