@@ -77,6 +77,14 @@ void ShadowOrderBook::linkId_(uint64_t id, Side side, Price price) {
   pos_[id] = std::prev(lv.ids.end());
 }
 
+void ShadowOrderBook::toBackId_(uint64_t id, Side side, Price price) {
+  auto p  = pos_.find(id);
+  auto lv = levels_.find(LevelKey{side, price.ticks});
+  if (p == pos_.end() || lv == levels_.end()) return;
+  auto& ids = lv->second.ids;
+  ids.splice(ids.end(), ids, p->second);   // iterator stays valid
+}
+
 void ShadowOrderBook::unlinkId_(uint64_t id, Side side, Price price) {
   auto p  = pos_.find(id);
   auto lv = levels_.find(LevelKey{side, price.ticks});
@@ -114,6 +122,10 @@ void ShadowOrderBook::ghostResize_(uint64_t id, uint64_t size) {
     lv->second.ghostShares -= std::min(lv->second.ghostShares, g->second.size);
     lv->second.ghostShares += size;
   }
+  // SPEC D12: a known size increase loses priority (back of the level), as
+  // in OrderBook::updateImpl. An unsized ghost's change cannot be classified.
+  if (g->second.sized && size > g->second.size)
+    toBackId_(id, g->second.side, g->second.price);
   g->second.size  = size;
   g->second.sized = true;
 }
@@ -148,12 +160,15 @@ void ShadowOrderBook::resize_(ShadowOrder& o, uint64_t newSize) {
     lv->second.shares -= std::min(lv->second.shares, o.size);
     lv->second.shares += newSize;
   }
+  // SPEC D12, as OrderBook::updateImpl: a size increase goes to the back of
+  // the level; a decrease keeps the order's place.
+  if (newSize > o.size) toBackId_(o.orderId, o.side, o.price);
   o.size = newSize;
 }
 
 void ShadowOrderBook::reprice_(ShadowOrder& o, Price p, double pd) {
   o.priceD = pd;
-  if (p == o.price) return;   // OrderBook::updateImpl: same price keeps the place
+  if (p == o.price) return;   // same price: resize_ applies the size rule (D12)
   unlink_(o);
   o.price = p;
   link_(o);
@@ -391,8 +406,9 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
       ShadowOrder& o = it->second;
       if (newer(o)) { ev.shadowSkipped = true; return; }
       ev.before = o;
-      // OrderBook::updateImpl: a price change goes to the back of the new
-      // level, a same-price size change keeps the order's place.
+      // OrderBook::updateImpl (SPEC D12): a price change goes to the back of
+      // the new level; at the same price a size increase goes to the back of
+      // the level and a decrease keeps the order's place (resize_).
       if (e.newPrice) sh.reprice_(o, ev.eventPrice, *e.newPrice);
       if (e.newSize) {
         const uint64_t ns = *e.newSize;

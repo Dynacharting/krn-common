@@ -55,6 +55,44 @@ TEST(OrderBookTest, UpdatePrice) {
     EXPECT_EQ(ob.levelSize(Side::Bid, Price{100}), 0u);
 }
 
+// SPEC D12: a same-price size increase loses queue priority (back of the
+// level); a same-price size decrease keeps the order's place.
+TEST(OrderBookTest, SamePriceSizeUpGoesToBackOfLevel) {
+    OrderBook ob;
+    Order a; a.id=1; a.side=Side::Bid; a.price=Price{1000}; a.size=100;
+    Order b; b.id=2; b.side=Side::Bid; b.price=Price{1000}; b.size=100;
+    ob.applyAdd(a);
+    ob.applyAdd(b);
+
+    EXPECT_TRUE(ob.applyUpdate(1, std::optional<Price>(Price{1000}), std::optional<uint64_t>(150)));
+    EXPECT_EQ(ob.levelSize(Side::Bid, Price{1000}), 250u);
+
+    EXPECT_TRUE(ob.applyTrade(Price{1000}, 100, Aggressor::Sell));
+    Side s; Price p;
+    EXPECT_FALSE(ob.locate(OrderKey{2, 0, 0, false}, s, p));   // B consumed fully
+    EXPECT_TRUE(ob.locate(OrderKey{1, 0, 0, false}, s, p));    // A untouched
+    EXPECT_EQ(ob.levelSize(Side::Bid, Price{1000}), 150u);     // A still 150
+    EXPECT_TRUE(ob.checkInvariants());
+}
+
+TEST(OrderBookTest, SamePriceSizeDownKeepsPlace) {
+    OrderBook ob;
+    Order a; a.id=1; a.side=Side::Bid; a.price=Price{1000}; a.size=100;
+    Order b; b.id=2; b.side=Side::Bid; b.price=Price{1000}; b.size=100;
+    ob.applyAdd(a);
+    ob.applyAdd(b);
+
+    EXPECT_TRUE(ob.applyUpdate(1, std::nullopt, std::optional<uint64_t>(50)));
+    EXPECT_EQ(ob.levelSize(Side::Bid, Price{1000}), 150u);
+
+    EXPECT_TRUE(ob.applyTrade(Price{1000}, 50, Aggressor::Sell));
+    Side s; Price p;
+    EXPECT_FALSE(ob.locate(OrderKey{1, 0, 0, false}, s, p));   // A consumed from the front
+    EXPECT_TRUE(ob.locate(OrderKey{2, 0, 0, false}, s, p));    // B untouched
+    EXPECT_EQ(ob.levelSize(Side::Bid, Price{1000}), 100u);
+    EXPECT_TRUE(ob.checkInvariants());
+}
+
 TEST(OrderBookTest, UpdateSizeToZeroRemovesOrder) {
     OrderBook ob;
     Order o; o.id=1; o.side=Side::Bid; o.price=Price{100}; o.size=50;

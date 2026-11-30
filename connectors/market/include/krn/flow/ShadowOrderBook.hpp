@@ -43,9 +43,10 @@ struct ShadowOrder {
 //
 // Per-level FIFO index (review F4/F7, SPEC D5): for every (side, price) the
 // shadow keeps its order ids in the book's queue order, mirroring OrderBook's
-// rules exactly — add = push_back; a same-price size change (up or down)
-// keeps the order's place; a price change moves it to the back of the new
-// level; a duplicate-id add is delete-then-add (back of its level). A
+// rules exactly — add = push_back; a same-price size decrease keeps the
+// order's place and a size increase moves it to the back of its level (SPEC
+// D12, Databento MBO normalization); a price change moves it to the back of
+// the new level; a duplicate-id add is delete-then-add (back of its level). A
 // priority change also moves to the back in OrderBook, but no FeedEvent
 // carries one, so the shadow never sees it. An unattributed trade (D3)
 // consumes that queue by quantity exactly as OrderBook::consumeAtLevel does:
@@ -138,11 +139,12 @@ private:
   // step; every one is O(1) average.
   ShadowOrder& insert_(const ShadowOrder& o);              // push_back at o's level; id must be absent
   void         erase_(uint64_t orderId);                   // no-op for an unknown id
-  void         resize_(ShadowOrder& o, uint64_t newSize);  // keeps queue position
+  void         resize_(ShadowOrder& o, uint64_t newSize);  // down keeps queue position, up = back (D12)
   void         reprice_(ShadowOrder& o, Price p, double pd);   // back of the new level (no-op if same price)
   void         clear_();
   void         link_(const ShadowOrder& o);     // back of o's level
   void         unlink_(const ShadowOrder& o);   // out of o's level
+  void         toBackId_(uint64_t id, Side s, Price p);   // move id to the back of (s, p)
   void         linkId_(uint64_t id, Side s, Price p);     // back of (s, p); no share accounting
   void         unlinkId_(uint64_t id, Side s, Price p);   // out of (s, p); drops an empty level
   // Ghosts (unknown orders whose queue place the shadow does know).
