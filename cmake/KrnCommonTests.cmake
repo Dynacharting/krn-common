@@ -25,6 +25,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/flow/FlowLargeOrderTest.cpp
   tests/flow/FlowOperatorTest.cpp
   tests/flow/FlowPushedKeysTest.cpp
+  tests/flow/FlowReplaceTest.cpp
   tests/flow/FlowSweepTest.cpp
   tests/flow/FlowTestRig.hpp
   tests/flow/FlowVocabularyTest.cpp
