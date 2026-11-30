@@ -400,40 +400,88 @@ TEST(FlowOperatorTest, PartialUnattributedTradeConsumesTheFifoFront) {
 }
 
 // F4/F7: the shadow's queue follows OrderBook's rules — a same-price size
-// increase keeps its place, a price change goes to the back of the new level
-// — so an unattributed trade fills the same orders the book did.
+// increase goes to the back of its level (SPEC D12), a price change goes to
+// the back of the new level — so an unattributed trade fills the same orders
+// the book did.
 TEST(FlowOperatorTest, FifoIndexMirrorsTheBookQueueRules) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100)});
   r.frame({add(2, Side::Bid, 10.00, 50)});
   r.frame({add(3, Side::Bid, 9.99, 40)});
   r.frame({add(4, Side::Ask, 10.05, 10)});
-  r.frame({upd(1, 150, MutationCause::Replace, kTs, 10.00)});   // same price, size up: keeps the front
+  r.frame({upd(1, 150, MutationCause::Replace, kTs, 10.00)});   // same price, size up: back of 10.00 (D12)
   r.frame({upd(3, 40, MutationCause::Replace, kTs, 10.00)});    // 9.99 -> 10.00: back of 10.00
   r.take();
   r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
     const auto* q = ctx.shadow.level(Side::Bid, Price{1000});
     ASSERT_NE(q, nullptr);
-    EXPECT_EQ(*q, (flow::ShadowOrderBook::Queue{1, 2, 3}));
+    EXPECT_EQ(*q, (flow::ShadowOrderBook::Queue{2, 1, 3}));
     EXPECT_EQ(ctx.shadow.level(Side::Bid, Price{999}), nullptr);
   });
-  // 180 = #1 150 whole + 30 of #2; #3 untouched.
+  // 180 = #2 50 whole + 130 of #1; #3 untouched.
   r.frame({trade(10.00, 180, Aggressor::Sell, false)});
   EXPECT_EQ(r.take(), (M{{kBF, 180}, {kOfi, -180}}));
   r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
-    EXPECT_EQ(ctx.shadow.find(1), nullptr);
-    ASSERT_NE(ctx.shadow.find(2), nullptr);
+    EXPECT_EQ(ctx.shadow.find(2), nullptr);
+    ASSERT_NE(ctx.shadow.find(1), nullptr);
     ASSERT_NE(ctx.shadow.find(3), nullptr);
-    EXPECT_EQ(ctx.shadow.find(2)->size, 20u);
+    EXPECT_EQ(ctx.shadow.find(1)->size, 20u);
     EXPECT_EQ(ctx.shadow.find(3)->size, 40u);
   });
-  // The book agrees: deleting #2 then #3 removes exactly 20 and 40.
-  r.frame({del(2, MutationCause::Cancel)});
+  // The book agrees: deleting #1 then #3 removes exactly 20 and 40.
+  r.frame({del(1, MutationCause::Cancel)});
   EXPECT_EQ(r.take(), (M{{kBC, 20}, {kOfi, -20}}));
   r.frame({del(3, MutationCause::Cancel)});
   EXPECT_EQ(r.take(), (M{{kBC, 40}, {kOfi, -40}}));
   EXPECT_EQ(r.stored("flow.meta.unknown_order"), 0);
   EXPECT_EQ(r.flow->shadowSize(kSym), 1u);
+}
+
+// SPEC D12 acceptance: A(100) then B(100) at 10.00; A sized up to 150 goes
+// behind B, so an unattributed trade of 100 consumes B and leaves A at 150.
+TEST(FlowOperatorTest, ShadowSamePriceSizeUpGoesToBack) {
+  Rig r;
+  r.frame({add(1, Side::Bid, 10.00, 100)});
+  r.frame({add(2, Side::Bid, 10.00, 100)});
+  r.frame({add(4, Side::Ask, 10.05, 10)});
+  r.frame({upd(1, 150, MutationCause::Replace, kTs, 10.00)});
+  r.take();
+  r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
+    const auto* q = ctx.shadow.level(Side::Bid, Price{1000});
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(*q, (flow::ShadowOrderBook::Queue{2, 1}));
+    EXPECT_EQ(ctx.shadow.sharesAhead(1), 100u);
+  });
+  r.frame({trade(10.00, 100, Aggressor::Sell, false)});
+  EXPECT_EQ(r.take(), (M{{kBF, 100}, {kOfi, -100}}));
+  r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
+    EXPECT_EQ(ctx.shadow.find(2), nullptr);
+    ASSERT_NE(ctx.shadow.find(1), nullptr);
+    EXPECT_EQ(ctx.shadow.find(1)->size, 150u);
+  });
+}
+
+// SPEC D12 acceptance: a same-price size decrease keeps the order's place, so
+// a trade of 50 consumes the shrunk A from the front.
+TEST(FlowOperatorTest, ShadowSamePriceSizeDownKeepsPlace) {
+  Rig r;
+  r.frame({add(1, Side::Bid, 10.00, 100)});
+  r.frame({add(2, Side::Bid, 10.00, 100)});
+  r.frame({add(4, Side::Ask, 10.05, 10)});
+  r.frame({upd(1, 50, MutationCause::Replace, kTs, 10.00)});
+  r.take();
+  r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
+    const auto* q = ctx.shadow.level(Side::Bid, Price{1000});
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(*q, (flow::ShadowOrderBook::Queue{1, 2}));
+  });
+  r.frame({trade(10.00, 50, Aggressor::Sell, false)});
+  EXPECT_EQ(r.take(), (M{{kBF, 50}, {kOfi, -50}}));
+  r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
+    EXPECT_EQ(ctx.shadow.find(1), nullptr);
+    ASSERT_NE(ctx.shadow.find(2), nullptr);
+    EXPECT_EQ(ctx.shadow.find(2)->size, 100u);
+  });
 }
 
 // F4: orders resting before attach are ahead of every order the shadow saw
