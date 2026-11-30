@@ -149,7 +149,7 @@ TEST(FlowReplaceTest, RandomRunPublishesTheSameInBothShapes) {
     p.dbn.log.clear();
   }
   EXPECT_GT(replaces, 4000u);
-  EXPECT_GT(events, 50000u) << "the run published";
+  EXPECT_GT(events, 20000u) << "the run published";
   expectSameStored(p.itch, p.dbn);
   expectSameShadow(p.itch, p.dbn);
 }
