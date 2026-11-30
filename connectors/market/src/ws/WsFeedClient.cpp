@@ -96,22 +96,34 @@ void WsFeedClient::start() {
     {{"host", url_.host}, {"port", url_.port},
      {"target", url_.target}, {"tls", url_.tls ? "true" : "false"}});
 
-  net::post(strand_, [self = shared_from_this()]{ self->doResolve(); });
+  net::post(strand_, [self = shared_from_this()]{
+    ++self->gen_;  // a new chain: anything still queued from an older one is ignored
+    self->doResolve();
+  });
 }
 
 void WsFeedClient::stop() {
   stopping_.store(true);
 
   net::post(strand_, [self = shared_from_this()]{
+    // Retire the current chain first: the completions the cancels below
+    // queue are dropped by guarded() instead of reaching fail(), so a stop
+    // neither logs a spurious error nor (after a start()) arms a second
+    // reconnect chain beside the new one.
+    ++self->gen_;
     self->reconnectTimer_.cancel();
+    self->resolver_.cancel();
 
-    beast::error_code ec;
-    if (self->ws_ && self->ws_->is_open()) {
-      self->ws_->close(websocket::close_code::normal, ec);
+    // Close the socket under whatever is in flight (connect, handshake or
+    // read). This used to be a synchronous WebSocket close, which blocks the
+    // io thread until the peer answers the close frame: a hung or
+    // unresponsive feed then froze shutdown for good. The peer sees EOF.
+    if (self->ws_) {
+      beast::get_lowest_layer(*self->ws_).close();
     }
 #ifdef KRN_HAS_SSL
-    if (self->wss_ && self->wss_->is_open()) {
-      self->wss_->close(websocket::close_code::normal, ec);
+    if (self->wss_) {
+      beast::get_lowest_layer(*self->wss_).close();
     }
 #endif
   });
@@ -134,7 +146,7 @@ void WsFeedClient::doResolve() {
   resetStreams();
 
   resolver_.async_resolve(url_.host, url_.port,
-    beast::bind_front_handler(&WsFeedClient::onResolve, shared_from_this()));
+    guarded(&WsFeedClient::onResolve));
 }
 
 void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type results) {
@@ -152,7 +164,7 @@ void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type r
     }
     beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
     beast::get_lowest_layer(*wss_).async_connect(results,
-      beast::bind_front_handler(&WsFeedClient::onTcpConnect, shared_from_this()));
+      guarded(&WsFeedClient::onTcpConnect));
 #else
     krn::util::logger().log(krn::util::LogLevel::Error,
       "WsFeedClient: wss:// requires KRN_HAS_SSL (install libssl-dev and rebuild)");
@@ -162,7 +174,7 @@ void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type r
     ws_ = std::make_unique<PlainWs>(strand_);
     beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(30));
     beast::get_lowest_layer(*ws_).async_connect(results,
-      beast::bind_front_handler(&WsFeedClient::onTcpConnect, shared_from_this()));
+      guarded(&WsFeedClient::onTcpConnect));
   }
 }
 
@@ -175,7 +187,7 @@ void WsFeedClient::onTcpConnect(beast::error_code ec,
 #ifdef KRN_HAS_SSL
     beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
     wss_->next_layer().async_handshake(boost::asio::ssl::stream_base::client,
-      beast::bind_front_handler(&WsFeedClient::onSslHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onSslHandshake));
 #endif
   } else {
     // Skip SSL, go straight to WS handshake
@@ -193,21 +205,29 @@ void WsFeedClient::onSslHandshake(beast::error_code ec) {
   if (url_.tls) {
 #ifdef KRN_HAS_SSL
     beast::get_lowest_layer(*wss_).expires_never();
+    // The TCP deadline is off from here; this gives the upgrade a 30s
+    // deadline so a peer that never answers it fails into a retry.
+    wss_->set_option(websocket::stream_base::timeout::suggested(
+        beast::role_type::client));
     wss_->set_option(websocket::stream_base::decorator(
       [](websocket::request_type& req) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
       }));
     wss_->async_handshake(hostHeader, url_.target,
-      beast::bind_front_handler(&WsFeedClient::onWsHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onWsHandshake));
 #endif
   } else {
     beast::get_lowest_layer(*ws_).expires_never();
+    // The TCP deadline is off from here; this gives the upgrade a 30s
+    // deadline so a peer that never answers it fails into a retry.
+    ws_->set_option(websocket::stream_base::timeout::suggested(
+        beast::role_type::client));
     ws_->set_option(websocket::stream_base::decorator(
       [](websocket::request_type& req) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
       }));
     ws_->async_handshake(hostHeader, url_.target,
-      beast::bind_front_handler(&WsFeedClient::onWsHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onWsHandshake));
   }
 }
 
@@ -229,7 +249,8 @@ void WsFeedClient::onWsHandshake(beast::error_code ec) {
   auto msg = std::make_shared<std::string>(
       adapter_->subscribeMessage(subscribeSymbols_));
 
-  auto writeCb = [self = shared_from_this(), msg](beast::error_code ec2, std::size_t) {
+  auto writeCb = [self = shared_from_this(), gen = gen_, msg](beast::error_code ec2, std::size_t) {
+    if (gen != self->gen_) return;
     if (ec2) return self->fail(ec2, "subscribe_write");
     self->doRead();
   };
@@ -251,7 +272,7 @@ void WsFeedClient::onWsHandshake(beast::error_code ec) {
 void WsFeedClient::doRead() {
   if (stopping_.load()) return;
 
-  auto readCb = beast::bind_front_handler(&WsFeedClient::onRead, shared_from_this());
+  auto readCb = guarded(&WsFeedClient::onRead);
 
   if (url_.tls) {
 #ifdef KRN_HAS_SSL
@@ -267,10 +288,10 @@ void WsFeedClient::onRead(beast::error_code ec, std::size_t) {
     if (ec == websocket::error::closed) {
       krn::util::logger().log(krn::util::LogLevel::Warn,
         "WsFeedClient: feed connection closed");
+      scheduleReconnect("closed");
     } else {
       fail(ec, "read");
     }
-    if (!stopping_.load()) scheduleReconnect();
     return;
   }
 
@@ -293,21 +314,42 @@ void WsFeedClient::onRead(beast::error_code ec, std::size_t) {
 // ---------------------------------------------------------------------------
 // Reconnect
 // ---------------------------------------------------------------------------
-void WsFeedClient::scheduleReconnect() {
+void WsFeedClient::setReconnectBackoff(std::chrono::milliseconds initial,
+                                       std::chrono::milliseconds max) {
+  if (initial.count() < 1) initial = std::chrono::milliseconds(1);
+  if (max < initial) max = initial;
+  reconnectInitial_ = initial;
+  reconnectMax_ = max;
+}
+
+// Every failure of the connection chain lands here (via fail() or a clean
+// close in onRead). Before ENC-1669 only onRead called this, so a refused
+// connect, a failed resolve or a failed handshake logged once and ended the
+// chain: the feed stayed down with no further attempt and no error.
+void WsFeedClient::scheduleReconnect(const char* reason) {
   if (stopping_.load()) return;
 
-  int capped = std::min(reconnectAttempts_, 30);
-  int delaySec = std::min(1 << capped, MAX_RECONNECT_DELAY_SEC);
-  ++reconnectAttempts_;
+  int prior = reconnectAttempts_.fetch_add(1);
+  int attempt = prior + 1;
+
+  // initial * 2^prior, capped at max. Shift bounded so it cannot overflow.
+  auto delay = reconnectMax_;
+  if (prior >= 0 && prior < 20) {
+    delay = std::min(
+        std::chrono::milliseconds(reconnectInitial_.count() * (1LL << prior)),
+        reconnectMax_);
+  }
 
   krn::util::logger().log(krn::util::LogLevel::Info,
     "WsFeedClient.reconnect",
-    {{"delaySec", std::to_string(delaySec)},
-     {"attempt", std::to_string(reconnectAttempts_)}});
+    {{"reason", reason},
+     {"delayMs", std::to_string(delay.count())},
+     {"attempt", std::to_string(attempt)}});
+  KRN_METRIC_HIT("feed_ws.reconnect_attempt");
 
-  reconnectTimer_.expires_after(std::chrono::seconds(delaySec));
-  reconnectTimer_.async_wait([self = shared_from_this()](beast::error_code ec) {
-    if (ec || self->stopping_.load()) return;
+  reconnectTimer_.expires_after(delay);
+  reconnectTimer_.async_wait([self = shared_from_this(), gen = gen_](beast::error_code ec) {
+    if (ec || gen != self->gen_ || self->stopping_.load()) return;
     self->doResolve();
   });
 }
@@ -317,6 +359,7 @@ void WsFeedClient::fail(beast::error_code ec, const char* where) {
     "WsFeedClient failure",
     {{"where", where}, {"err", ec.message()}});
   KRN_METRIC_HIT("feed_ws.error");
+  scheduleReconnect(where);
 }
 
 // ---------------------------------------------------------------------------
