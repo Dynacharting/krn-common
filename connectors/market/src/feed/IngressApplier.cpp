@@ -193,10 +193,7 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                 }
             }
             else if constexpr (std::is_same_v<T, ObDeleteEvent>) {
-                // An `ungated` delete (adapter eviction, ENC-1657) is not part
-                // of the wire message, so the frame's seq verdict does not
-                // apply to it. Per-symbol stale gating in the manager still does.
-                if (obManager_ && (!dropBook || e.ungated)) {
+                if (obManager_ && !dropBook) {
                     const bool ok = obManager_->onDelete(e.symbol, e.orderId, FeedScope{},
                                                          /*synthetic=*/false, tcp);
                     noteExecution(e.symbol, e.orderId, e.cause, ok);
