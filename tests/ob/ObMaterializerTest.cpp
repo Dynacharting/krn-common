@@ -180,6 +180,38 @@ TEST(ObMaterializerTest, RangeIdxReduceAvg) {
     EXPECT_DOUBLE_EQ(rangeIdxReduce(s, spec), 20.0); // 60/3
 }
 
+// ENC-1741: every reduction, by level index. Bids are 100@10 (3 orders),
+// 99@20 (5), 98@30 (7).
+TEST(ObMaterializerTest, RangeIdxReduceMinMax) {
+    auto s = makeTestSnap();
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Min, Target::Size}), 10.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Max, Target::Size}), 30.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {2, 3}, Reduce::Min, Target::Price}), 98.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {2, 3}, Reduce::Max, Target::Price}), 99.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 2}, Reduce::Max, Target::Orders}), 5.0);
+}
+
+TEST(ObMaterializerTest, RangeIdxReduceCountsPopulatedLevels) {
+    auto s = makeTestSnap();
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Count, Target::None}), 3.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {2, 3}, Reduce::Count, Target::None}), 2.0);
+    // The range is clamped to the levels present.
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Ask, {2, 10}, Reduce::Count, Target::None}), 2.0);
+}
+
+TEST(ObMaterializerTest, RangeIdxReduceOverNoLevels) {
+    auto s = makeEmptySnap();
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Count, Target::None}), 0.0);
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Sum, Target::Size}), 0.0);
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Min, Target::Size})));
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Max, Target::Size})));
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Avg, Target::Size})));
+    // Past the deepest level: nothing selected.
+    auto t = makeTestSnap();
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(t, {Side::Bid, {5, 9}, Reduce::Count, Target::None}), 0.0);
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(t, {Side::Bid, {5, 9}, Reduce::Max, Target::Size})));
+}
+
 // ---------------------------------------------------------------
 // rangePxReduce
 // ---------------------------------------------------------------
@@ -189,6 +221,59 @@ TEST(ObMaterializerTest, RangePxReduceFilterByPrice) {
     // Ask levels: 101@15, 102@25, 103@35. Price band 101-102:
     RangePxSpec spec{Side::Ask, 101.0, 102.0, Reduce::Sum, Target::Size};
     EXPECT_DOUBLE_EQ(rangePxReduce(s, spec, 0.0), 40.0); // 15+25
+}
+
+// ENC-1741: every reduction, by price band. Asks are 101@15 (4 orders),
+// 102@25 (6), 103@35 (8).
+TEST(ObMaterializerTest, RangePxReduceEveryReduction) {
+    auto s = makeTestSnap();
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 101.0, 102.0, Reduce::Avg,   Target::Size}, 0.0), 20.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 101.0, 102.0, Reduce::Min,   Target::Size}, 0.0), 15.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 101.0, 102.0, Reduce::Max,   Target::Size}, 0.0), 25.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 101.0, 102.0, Reduce::Count, Target::None}, 0.0), 2.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 102.0, 103.0, Reduce::Min,   Target::Orders}, 0.0), 6.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 102.0, 103.0, Reduce::Max,   Target::Orders}, 0.0), 8.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Bid,  90.0, 200.0, Reduce::Count, Target::None}, 0.0), 3.0);
+}
+
+TEST(ObMaterializerTest, RangePxReduceOverNoLevels) {
+    auto s = makeTestSnap();
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 200.0, 300.0, Reduce::Count, Target::None}, 0.0), 0.0);
+    EXPECT_DOUBLE_EQ(rangePxReduce(s, {Side::Ask, 200.0, 300.0, Reduce::Sum,   Target::Size}, 0.0), 0.0);
+    EXPECT_TRUE(std::isnan(rangePxReduce(s, {Side::Ask, 200.0, 300.0, Reduce::Min, Target::Size}, 0.0)));
+    EXPECT_TRUE(std::isnan(rangePxReduce(s, {Side::Ask, 200.0, 300.0, Reduce::Max, Target::Size}, 0.0)));
+    EXPECT_TRUE(std::isnan(rangePxReduce(s, {Side::Ask, 200.0, 300.0, Reduce::Avg, Target::Size}, 0.0)));
+}
+
+// An unknown per-level value (NaN orders) makes a value reduction unknown;
+// count does not read the target, so it still counts the level.
+TEST(ObMaterializerTest, RangeReduceUnknownTargetIsNaN) {
+    auto s = makeTestSnap();
+    s.bids.levels[1].orders = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Min, Target::Orders})));
+    EXPECT_TRUE(std::isnan(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Max, Target::Orders})));
+    EXPECT_TRUE(std::isnan(rangePxReduce(s, {Side::Bid, 98.0, 100.0, Reduce::Sum, Target::Orders}, 0.0)));
+    EXPECT_DOUBLE_EQ(rangeIdxReduce(s, {Side::Bid, {1, 3}, Reduce::Count, Target::None}), 3.0);
+}
+
+// The same reductions reached from key strings, as a request tree names them.
+TEST(ObMaterializerTest, RangeReduceFromParsedKeys) {
+    auto s = makeTestSnap();
+    auto v = [&](const char* key) {
+        auto k = parseObKey(key);
+        EXPECT_TRUE(k.has_value()) << key;
+        return k ? eval(s, *k) : std::numeric_limits<double>::quiet_NaN();
+    };
+    EXPECT_DOUBLE_EQ(v("ob.range.bid.levels.1-3.sum.size"), 60.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.bid.levels.1-3.avg.size"), 20.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.bid.levels.1-3.min.size"), 10.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.bid.levels.1-3.max.size"), 30.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.bid.levels.1-3.count"), 3.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.ask.price.101-103.sum.size"), 75.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.ask.price.101-103.avg.size"), 25.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.ask.price.101-103.min.size"), 15.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.ask.price.101-103.max.size"), 35.0);
+    EXPECT_DOUBLE_EQ(v("ob.range.ask.price.102-103.count"), 2.0);
 }
 
 // ---------------------------------------------------------------
