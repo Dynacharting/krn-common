@@ -111,3 +111,44 @@ gmake[2]: *** [CMakeFiles/krn_connector_market.dir/build.make:233: CMakeFiles/kr
 [ 63%] Building CXX object CMakeFiles/krn_connector_market.dir/connectors/market/src/ob/ObProvider.cpp.o
 [ 64%] Building CXX object CMakeFiles/krn_connector_market.dir/connectors/market/src/server/FeedServer.cpp.o
 [ 65%] Building CXX object CMakeFiles/krn_connector_market.dir/connectors/market/src/ws/WsFeedClient.cpp.o
+In file included from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/src/server/FeedServer.cpp:20:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/build-pin/_deps/krn-src/include/krn/util/Metrics.hpp:131:8: error: redefinition of ‘struct krn::MetricsSnapshot’
+  131 | struct MetricsSnapshot {
+      |        ^~~~~~~~~~~~~~~
+In file included from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/OrderBookManager.hpp:4,
+                 from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/src/server/FeedServer.cpp:16:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/BookMetrics.hpp:12:8: note: previous definition of ‘struct krn::MetricsSnapshot’
+   12 | struct MetricsSnapshot {
+      |        ^~~~~~~~~~~~~~~
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/build-pin/_deps/krn-src/include/krn/util/Metrics.hpp:150:7: error: redefinition of ‘class krn::Metrics’
+  150 | class Metrics {
+      |       ^~~~~~~
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/BookMetrics.hpp:31:7: note: previous definition of ‘class krn::Metrics’
+   31 | class Metrics {
+      |       ^~~~~~~
+[ 66%] Linking CXX static library libkrn_plugin_reference.a
+[ 66%] Built target krn_plugin_reference
+[ 67%] Linking CXX static library libkrn_host.a
+gmake[2]: *** [CMakeFiles/krn_connector_market.dir/build.make:401: CMakeFiles/krn_connector_market.dir/connectors/market/src/server/FeedServer.cpp.o] Error 1
+[ 67%] Built target krn_host
+In file included from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/src/ws/WsFeedClient.cpp:8:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/build-pin/_deps/krn-src/include/krn/util/Metrics.hpp:131:8: error: redefinition of ‘struct krn::MetricsSnapshot’
+  131 | struct MetricsSnapshot {
+      |        ^~~~~~~~~~~~~~~
+In file included from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/OrderBookManager.hpp:4,
+                 from /home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/src/ws/WsFeedClient.cpp:5:
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/BookMetrics.hpp:12:8: note: previous definition of ‘struct krn::MetricsSnapshot’
+   12 | struct MetricsSnapshot {
+      |        ^~~~~~~~~~~~~~~
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/build-pin/_deps/krn-src/include/krn/util/Metrics.hpp:150:7: error: redefinition of ‘class krn::Metrics’
+  150 | class Metrics {
+      |       ^~~~~~~
+/home/ndrandal/encultured-workspace/trees/gma-engine-purity-data-and-connectors-ou/ENC-1722-krn-common/connectors/market/include/krn/book/BookMetrics.hpp:31:7: note: previous definition of ‘class krn::Metrics’
+   31 | class Metrics {
+      |       ^~~~~~~
+gmake[2]: *** [CMakeFiles/krn_connector_market.dir/build.make:415: CMakeFiles/krn_connector_market.dir/connectors/market/src/ws/WsFeedClient.cpp.o] Error 1
+gmake[2]: Target 'CMakeFiles/krn_connector_market.dir/build' not remade because of errors.
+gmake[1]: *** [CMakeFiles/Makefile2:191: CMakeFiles/krn_connector_market.dir/all] Error 2
+gmake[1]: Target 'all' not remade because of errors.
+gmake: *** [Makefile:101: all] Error 2
+gmake: Target 'default_target' not remade because of errors.
