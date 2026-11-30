@@ -32,6 +32,8 @@ std::vector<FeedEvent> asDbn(std::vector<FeedEvent> f) {
 }
 
 struct Pair {
+  explicit Pair(bool attach = true) : itch(attach), dbn(attach) {}
+  void attach() { itch.attach(); dbn.attach(); }
   Rig itch, dbn;
   void frame(const std::vector<FeedEvent>& f) {
     itch.frame(f);
@@ -96,14 +98,22 @@ TEST(FlowReplaceTest, ItchReplaceAndDbnCancelPlusAddPublishTheSame) {
 
 // The same over a long randomised run on both sides of a tight book: adds
 // (some large), cancels, ITCH replaces at the same or a new price, MBO
-// modifies, partial and full executions, duplicate-id adds, and runs of
-// executions sharing one tsNs (sweeps). Every notification agrees, in order.
+// modifies, partial and full executions, duplicate-id adds, unattributed
+// trades, and runs of executions sharing one tsNs (sweeps). The book starts
+// with orders resting before connect, so the unknown-order, ghost and FIFO
+// paths run too. Every notification agrees, in order.
 TEST(FlowReplaceTest, RandomRunPublishesTheSameInBothShapes) {
-  Pair p;
+  Pair p(/*attach=*/false);
   std::mt19937_64 rng(0xD11u);
   struct Live { uint64_t id; Side side; };
   std::vector<Live> live;
   uint64_t next = 1, ts = kTs;
+  for (; next <= 40; ++next) {   // before connect: unknown to the shadow
+    const Side s = next % 2 ? Side::Bid : Side::Ask;
+    p.frame({add(next, s, (s == Side::Bid ? 9.40 : 9.50) + 0.01 * static_cast<double>(next % 10), 100, ts)});
+    live.push_back({next, s});
+  }
+  p.attach();
   auto pick = [&]() -> std::size_t { return std::uniform_int_distribution<std::size_t>(0, live.size() - 1)(rng); };
   auto px   = [&](Side s) {
     const double base = s == Side::Bid ? 9.40 : 9.50;
@@ -113,7 +123,7 @@ TEST(FlowReplaceTest, RandomRunPublishesTheSameInBothShapes) {
   std::size_t events = 0, replaces = 0;
   for (int i = 0; i < 20000; ++i) {
     if (rng() % 4 != 0) ts += std::uniform_int_distribution<uint64_t>(0, 15 * kMs)(rng);
-    const unsigned op = live.empty() ? 0 : static_cast<unsigned>(rng() % 12);
+    const unsigned op = live.empty() ? 0 : static_cast<unsigned>(rng() % 13);
     if (op <= 2) {
       const Side s = rng() % 2 ? Side::Bid : Side::Ask;
       p.frame({add(next, s, px(s), size(), ts)});
@@ -138,6 +148,10 @@ TEST(FlowReplaceTest, RandomRunPublishesTheSameInBothShapes) {
     } else if (op <= 10) {                      // partial execution
       const std::size_t k = pick();
       p.frame({upd(live[k].id, 1, MutationCause::Execution, ts)});
+    } else if (op == 12) {                      // unattributed trade at a touch
+      const bool sell = rng() % 2;
+      p.frame({trade(sell ? 9.49 : 9.50, 1 + rng() % 300, sell ? Aggressor::Sell : Aggressor::Buy,
+                     /*bookNeutral=*/false, ts)});
     } else {                                    // full execution
       const std::size_t k = pick();
       p.frame({del(live[k].id, MutationCause::Execution, ts)});
