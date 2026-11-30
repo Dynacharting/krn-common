@@ -1,7 +1,7 @@
 #pragma once
 #include "krn/book/OrderBook.hpp"
 #include "krn/book/DepthTypes.hpp"
-#include "krn/util/Metrics.hpp"
+#include "krn/book/BookMetrics.hpp"
 #include <unordered_map>
 #include <shared_mutex>
 #include <string>
