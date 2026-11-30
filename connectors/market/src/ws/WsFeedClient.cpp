@@ -349,7 +349,7 @@ void WsFeedClient::fail(beast::error_code ec, const char* where) {
     "WsFeedClient failure",
     {{"where", where}, {"err", ec.message()}});
   KRN_METRIC_HIT("feed_ws.error");
-  // NEG scheduleReconnect(where);
+  scheduleReconnect(where);
 }
 
 // ---------------------------------------------------------------------------
