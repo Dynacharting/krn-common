@@ -351,8 +351,16 @@ bool OrderBook::updateImpl(const OrderKey& key,
 
     if (tgtPrice == oldPrice) {
         if (tgtSize == oldSize) return false;
-        if (tgtSize > oldSize) lvl->totalSize += (tgtSize - oldSize);
-        else                   lvl->totalSize -= (oldSize - tgtSize);
+        // SPEC D12 (Databento MBO normalization): a same-price size decrease
+        // keeps the order's place; a size increase loses queue priority and
+        // goes to the back of its level. ITCH never emits a size-up.
+        if (tgtSize > oldSize) {
+            lvl->totalSize += (tgtSize - oldSize);
+            lvl->orders.splice(lvl->orders.end(), lvl->orders, loc.it);
+            // splice keeps loc.it valid and pointing at the same element
+        } else {
+            lvl->totalSize -= (oldSize - tgtSize);
+        }
         ord.size = tgtSize;
         return true;
     }
