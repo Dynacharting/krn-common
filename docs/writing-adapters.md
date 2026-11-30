@@ -213,7 +213,9 @@ never reorder them. Fill them when the source carries them:
 - **`restingOrderId`, `matchNumber`** (`ObTradeEvent`): the order id of the
   resting side and the venue's match number, when known.
 - **`replacesOrderId`** (`ObAddEvent`): on the add half of a replace, the id of
-  the order it replaces, so lifecycles survive the id change.
+  the order it replaces. Provenance only (logs, metrics): flow accounting never
+  reads it and treats a replace as a cancel of the old order plus a new order,
+  as Databento normalizes ITCH `U` (SPEC 2026-11-17-order-flow-pipelines D11).
 
 The ITCH mapping, for reference:
 

@@ -35,53 +35,51 @@ private:
 
 // P5 — large-order lifecycle (SPEC 2026-11-17-order-flow-pipelines D5).
 //
-//   flow.large.filled       Pushed  shares of the chain executed, at its end (non-zero only)
-//   flow.large.cancelled    Pushed  shares of the chain pulled, at its end (non-zero only)
-//   flow.large.lifetime_ms  Pushed  end tsNs - chain originTsNs, in ms (a level: 0 is notified)
+//   flow.large.filled       Pushed  shares of the order executed, at its end (non-zero only)
+//   flow.large.cancelled    Pushed  shares of the order pulled, at its end (non-zero only)
+//   flow.large.lifetime_ms  Pushed  end tsNs - the order's addTsNs, in ms (a level: 0 is notified)
 //   flow.large.end.fill     Pushed  1 when the final removal was an execution
 //   flow.large.end.cancel   Pushed  1 when the final removal was a pull
-//   flow.large.active       Stored  live large chains for the symbol
+//   flow.large.active       Stored  live large orders for the symbol
 //
 // "Large": an add of size >= max(flow.large.minShares, flow.large.mult x the
-// rolling median of the last 1000 NEW-order add sizes). Until 1000 adds have
-// been seen only minShares applies. The add being judged is compared against
-// the median of the adds BEFORE it, then enters the sample. A replace's add
-// half does not enter the sample (it is not a new order — the same rule as P4).
+// rolling median of the last 1000 add sizes). Until 1000 adds have been seen
+// only minShares applies. The add being judged is compared against the median
+// of the adds BEFORE it, then enters the sample.
 //
-// Chains: a large order is tracked through replaces (ITCH U: delete{Replace}
-// + add{replacesOrderId}); the new id inherits largeness. A replace's add half
-// is also judged on its own size, so an order replaced UP past the threshold
-// becomes large then; once large a chain stays large until it ends. An MBO
-// modify (update{Replace}, same id) keeps the id and so the chain.
+// One lifecycle per order id, from its add to its final removal. An ITCH
+// replace (U: delete{Replace} + add of a new id) is a cancel plus a new
+// order (SPEC D11, as Databento normalizes it): the old id ends as end.cancel
+// with its remaining shares cancelled, and the new id is judged on its own
+// size (and enters the median sample) like any add. The link between the ids is never
+// read. An MBO modify (update{Replace}, same id) keeps the id and so the
+// lifecycle.
 //
-// End (one publication per large chain): the chain's final removal —
+// End (one publication per large order): its final removal —
 //   delete{Execution} (or update{Execution} to 0 — not reachable today:
 //     OrderBookManager rejects newSize 0, so a removal is always a delete) -> end.fill
-//   delete{Cancel}, update{Cancel|Replace} to 0         -> end.cancel
-//   a delete{Replace} whose add half never arrives (the next event of the
-//     symbol is not it)                                  -> end.cancel
+//   delete{Cancel|Replace}, update{Cancel|Replace} to 0  -> end.cancel
 //   delete/update-to-0 with cause Unknown               -> neither end flag;
 //     filled/cancelled/lifetime still published
-// with filled/cancelled the chain's cumulative shares by cause (ShadowOrder),
+// with filled/cancelled the order's cumulative shares by cause (ShadowOrder),
 // including partial fills and cancels along the way and the removed
-// remainder. lifetime_ms runs from the chain's origin; when the chain's origin
-// was never seen (originKnown = false) it runs from the first add the shadow
-// saw, a lower bound.
+// remainder, so for an ITCH order filled + cancelled = its add size.
 //
 // Also ended:
 //   an unattributed trade (D3) that the shadow's FIFO consumption (review F4)
 //     fills it completely                               -> end.fill (a partial
-//     fill leaves it live, its shares in the chain's `filled`)
+//     fill leaves it live, its shares in the order's `filled`)
 //   a duplicate-id add displacing it (review F2: delete-then-add)
 //                                                       -> end.cancel; the add
 //     is judged afresh as a new order
 //
 // Lost, not ended (active decremented, nothing published): every large order
-// at a book reset, and any live chain the shadow no longer holds after an
+// at a book reset, and any live order the shadow no longer holds after an
 // unattributed trade other than through a reported fill (a safety net). A
-// late add whose terminal event was observed first (review F1) starts no chain.
-// Orders resting before connect are unknown and never large. The size median
-// is kept across book resets (a statistic of the symbol, not of one epoch).
+// late add whose terminal event was observed first (review F1) starts no
+// lifecycle. Orders resting before connect are unknown and never large. The
+// size median is kept across book resets (a statistic of the symbol, not of
+// one epoch).
 class LargeOrderOperator final : public IFlowOperator {
 public:
   static const std::string kFilled;

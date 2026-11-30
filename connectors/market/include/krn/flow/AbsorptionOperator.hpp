@@ -59,12 +59,12 @@ namespace krn::flow {
 // event that crosses the threshold AND takes the level does not fire, and
 // the tenure ends with it.
 //
-// Refill: a plain add (not a replace's add half, nor a duplicate-id add that
-// re-enters an order already resting — those shares moved, they were not
-// reloaded) on the touch's side at the touch price — or at a suspended
-// level's price within its grace — within flow.refill.windowNs of the
-// tenure's latest qualifying execution at that price (0 <= add tsNs - exec
-// tsNs <= windowNs). Qualifying executions are the displayed per-order ones;
+// Refill: an add — an ITCH U's add half included, which is a new order (SPEC
+// D11) — but not a duplicate-id add that re-enters an order already resting
+// (those shares moved, they were not reloaded), on the touch's side at the
+// touch price — or at a suspended level's price within its grace — within
+// flow.refill.windowNs of the tenure's latest qualifying execution at that
+// price (0 <= add tsNs - exec tsNs <= windowNs). Qualifying executions are the displayed per-order ones;
 // unattributed executions (D3) and hidden prints do not open a refill window
 // (nothing displayed was taken, or no order is known to have been reloaded),
 // and so do not open a grace either. Each refill add publishes its

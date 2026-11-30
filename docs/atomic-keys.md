@@ -391,8 +391,8 @@ AtomicAccessor-only key registers and **never fires** (the ENC-1575 hazard):
 | `flow.ofi` | pushed | P0 order-flow imbalance of one event, Cont–Kukanov–Stoikov (2014) from the top of book before/after it: `1{Pb'≥Pb}qb' − 1{Pb'≤Pb}qb − 1{Pa'≤Pa}qa' + 1{Pa'≥Pa}qa` (prices in ticks). An absent side takes the CKS limiting case — an absent bid is `−∞`, an absent ask `+∞` — so emptying the last bid is `−qb`, a bid appearing `+qb'`, emptying the ask `+qa`, an ask appearing `−qa'` (deleting the last bid of 100 is OFI −100, as P1 counts 100 cancelled). |
 | `flow.ofi.cum` | AtomicAccessor-only | running sum of `flow.ofi` for the symbol (kept across book resets) |
 | `flow.touch.bid.filled` | pushed | P1: shares executed off the best bid (the touch *before* the event), incl. unattributed executions |
-| `flow.touch.bid.cancelled` | pushed | P1: shares pulled off the best bid — cancels, and replaces (a replace away from the touch, and the old half of a same-price replace), and the old order of a duplicate-id add (the book deletes it, then adds the new one) |
-| `flow.touch.bid.added` | pushed | P1: shares added at the best-bid price (incl. the new half of a same-price replace); an add at a better price opens a new level and does not count |
+| `flow.touch.bid.cancelled` | pushed | P1: shares pulled off the best bid — cancels; an ITCH `U`'s delete half (a replace is a cancel plus a new order, as Databento normalizes it — so a same-price `U` reads as the cancel, then an ordinary add against the touch the cancel left); the old size of an MBO modify; and the old order of a duplicate-id add (the book deletes it, then adds the new one) |
+| `flow.touch.bid.added` | pushed | P1: shares added at the best-bid price (an ITCH `U`'s add half is an ordinary add, judged against the touch its delete half left; the new size of an MBO modify); an add at a better price, or into an emptied side, opens a new level and does not count |
 | `flow.touch.ask.filled` | pushed | as `bid.filled`, best ask |
 | `flow.touch.ask.cancelled` | pushed | as `bid.cancelled`, best ask |
 | `flow.touch.ask.added` | pushed | as `bid.added`, best ask |
@@ -413,17 +413,17 @@ AtomicAccessor-only key registers and **never fires** (the ENC-1575 hazard):
 | `flow.absorb.ask.volume` | pushed | as `absorb.bid.volume`, best ask |
 | `flow.absorb.ask.ratio` | pushed | as `absorb.bid.ratio`, best ask |
 | `flow.absorb.ask.px` | pushed | as `absorb.bid.px`, best ask |
-| `flow.refill.bid` | pushed | P3 refill: shares of one add (not a replace's add half, nor a duplicate-id add) at the best-bid price within `flow.refill.windowNs` (inclusive) of the tenure's latest per-order `Execution` there; unattributed executions and hidden prints open no window. **Grace:** a level that empties (or is moved off) and is re-established at the same price within `windowNs` of its tenure's last per-order execution keeps its tenure — `E` and `D0` carry, and the re-establishing add is refill (a lone reserve order reloading); a later return, a return at another price, or a better touch in front ends the tenure |
+| `flow.refill.bid` | pushed | P3 refill: shares of one add (an ITCH `U`'s add half included — it is a new order — but not a duplicate-id add) at the best-bid price within `flow.refill.windowNs` (inclusive) of the tenure's latest per-order `Execution` there; unattributed executions and hidden prints open no window. **Grace:** a level that empties (or is moved off) and is re-established at the same price within `windowNs` of its tenure's last per-order execution keeps its tenure — `E` and `D0` carry, and the re-establishing add is refill (a lone reserve order reloading); a later return, a return at another price, or a better touch in front ends the tenure |
 | `flow.refill.ask` | pushed | as `refill.bid`, best ask |
-| `flow.fleeting.adds` | pushed | P4: `1` per new order. The add half of a replace (ITCH `U`) is **not** an add — a replace revises an order, it does not create one |
-| `flow.fleeting.cancelled` | pushed | P4: `1` per fleeting order **chain** — at most once per chain (across replaces), at its first pull while younger than `flow.fleeting.maxAgeNs` (default 50 ms, strict `<`; age from the chain's origin, so it survives replaces). Pulls: delete `Cancel`/`Replace`, update `Cancel` to 0, update `Replace` (MBO modify), the order displaced by a duplicate-id add. Not: partial cancels, executions, cause `Unknown`, orders resting before connect or with an unseen replace origin |
-| `flow.fleeting.ratio` | pushed | P4: fleeting chains ÷ adds over the last `flow.fleeting.window` adds (default 500; fewer during warm-up), always in **[0, 1]**: a fleeting chain is charged to the slot of the add that started it. Published on **every** add **including `0`** — a level, so take a bucket's `last` |
-| `flow.large.filled` | pushed | P5: at a large order chain's end, its shares executed over its whole life (across replaces) |
-| `flow.large.cancelled` | pushed | P5: at a large order chain's end, its shares pulled over its whole life (partial cancels and the removed remainder) |
-| `flow.large.lifetime_ms` | pushed | P5: at a large chain's end, end time − chain origin time, in ms; published **including `0`** (a level). Large = add size ≥ `max(flow.large.minShares, flow.large.mult × median of the last 1000 new-order add sizes)` (5000, 10×; only `minShares` until 1000 adds are seen) |
-| `flow.large.end.fill` | pushed | P5: `1` when a large chain's final removal was an execution (incl. the FIFO consumption of an unattributed trade) |
-| `flow.large.end.cancel` | pushed | P5: `1` when a large chain's final removal was a pull (cancel, a replace whose add half never came, or a duplicate-id add that displaced it). A removal with cause `Unknown` publishes neither end flag |
-| `flow.large.active` | AtomicAccessor-only | P5: live large order chains for the symbol. A large order an unattributed trade fills completely ends as `end.fill` (the shadow consumes its level FIFO); one lost to a book reset leaves this count without an end publication |
+| `flow.fleeting.adds` | pushed | P4: `1` per add. Every add is a new order, the add half of an ITCH `U` included — a replace is a cancel plus a new order, as Databento normalizes it (`replacesOrderId` is not read) |
+| `flow.fleeting.cancelled` | pushed | P4: `1` per fleeting order — at most once per order id, at its first pull while younger than `flow.fleeting.maxAgeNs` (default 50 ms, strict `<`; age from that order's own add). Pulls: delete `Cancel`/`Replace` (an ITCH `U`'s delete half, judged on the old order's age), update `Cancel` to 0, update `Replace` (MBO modify), the order displaced by a duplicate-id add. Not: partial cancels, executions, cause `Unknown`, orders resting before connect |
+| `flow.fleeting.ratio` | pushed | P4: fleeting orders ÷ adds over the last `flow.fleeting.window` adds (default 500; fewer during warm-up), always in **[0, 1]**: a fleeting order is charged to the slot of its own add. Published on **every** add **including `0`** — a level, so take a bucket's `last` |
+| `flow.large.filled` | pushed | P5: at a large order's end, its shares executed over its life. An ITCH `U` ends the old order (as a cancel) and starts a new one, so for an ITCH order `large.filled + large.cancelled` = its add size (a removal with cause `Unknown` claims its remainder for neither) |
+| `flow.large.cancelled` | pushed | P5: at a large order's end, its shares pulled over its life (partial cancels and the removed remainder, incl. an ITCH `U`'s delete half) |
+| `flow.large.lifetime_ms` | pushed | P5: at a large order's end, end time − its add time, in ms; published **including `0`** (a level). Large = add size ≥ `max(flow.large.minShares, flow.large.mult × median of the last 1000 add sizes, an ITCH `U`'s add half included)` (5000, 10×; only `minShares` until 1000 adds are seen) |
+| `flow.large.end.fill` | pushed | P5: `1` when a large order's final removal was an execution (incl. the FIFO consumption of an unattributed trade) |
+| `flow.large.end.cancel` | pushed | P5: `1` when a large order's final removal was a pull (cancel, an ITCH `U`'s delete half, or a duplicate-id add that displaced it). The `U`'s new id is judged on its own size. A removal with cause `Unknown` publishes neither end flag |
+| `flow.large.active` | AtomicAccessor-only | P5: live large orders for the symbol. A large order an unattributed trade fills completely ends as `end.fill` (the shadow consumes its level FIFO); one lost to a book reset leaves this count without an end publication |
 
 **Exact flow requires one ingress strand per symbol.** Flow observers run
 after the book's lock is released, so two ingress sources (two FeedServer
@@ -433,7 +433,7 @@ mutation sequence, stamped under the book's lock; the component counts an
 older one in `flow.meta.reordered`, never rolls an order's shadow state back,
 and never keeps a shadow entry for an order whose terminal event it saw before
 its add. Per-event values (`flow.ofi`, `flow.touch.*`) stay correct per event,
-but sequence-sensitive state (queue position, replace chains) is then
+but sequence-sensitive state (queue position, order lifecycles) is then
 approximate.
 
 **Per-bucket series are a request tree**, not a key: `Listener flow.X` →

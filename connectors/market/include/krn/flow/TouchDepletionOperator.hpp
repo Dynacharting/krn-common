@@ -17,21 +17,22 @@ namespace krn::flow {
 //
 // Rules, per event:
 //   - removal at the touch, classified by MutationCause: Execution -> filled;
-//     Cancel -> cancelled; Replace -> cancelled (a replace away from the touch
-//     pulls the touch shares). Unknown -> neither (counted by the core in
+//     Cancel -> cancelled; Replace -> cancelled (D11: an ITCH U's delete half
+//     is a cancel). Unknown -> neither (counted by the core in
 //     flow.meta.unknown_cause).
 //   - an unattributed execution (D3: a non-bookNeutral trade that consumed
 //     the book with no per-order event) -> filled, by the touch's size change.
 //   - add at the touch price -> added. An add at a better price opens a new
 //     level and is not "at the touch"; an add into an empty side is not either.
-//   - same-price replace -> cancelled (the old size) + added (the new size),
-//     never the net. For ITCH U (delete{Replace} + add{replacesOrderId}) the
-//     add half counts as added when the replaced order was at the touch
-//     before its delete and the add is at that same price — even when the
-//     delete emptied the level, so the add's own pre touch moved. For an MBO
-//     modify (update{Replace}, same id) the same split comes from the shadow.
-//     When the shadow never saw the replaced order, the touch its delete half
-//     left (read off that delete's TobChange) stands in for it.
+//   - ITCH U (delete{Replace} + add of a new id) is a cancel plus a new
+//     order (SPEC D11): the delete half's shares are cancelled when the old
+//     order was at the touch, and the add half is an ordinary add judged
+//     against the touch the delete left. So a same-price U of the level's
+//     only order reads cancelled (old size) and no added — the add opens a
+//     level — which is what the two events read separately, and what a DBN MBO
+//     stream (cancel + add, no link) produces. The link between the ids is not read.
+//   - MBO modify (update{Replace}, same id) -> cancelled (the old size) +
+//     added (the new size) from the shadow, never the net.
 //   - duplicate-id add (an add of an id already resting; OrderBook::addImpl
 //     deletes the old order then adds the new one) -> the old order's shares
 //     are cancelled when it was at the touch, and the new ones are added when
@@ -42,7 +43,7 @@ namespace krn::flow {
 //   - bookNeutral prints change nothing (pre == post) and count nowhere.
 //   - an update/delete of an order the shadow never saw: fall back on the
 //     TobChange — the touch's size change on each side, classified by cause
-//     (a same-price replace on such an order is then the net, not the split).
+//     (an MBO modify of such an order is then the net, not the split).
 class TouchDepletionOperator final : public IFlowOperator {
 public:
   static const std::string kBidFilled, kBidCancelled, kBidAdded;

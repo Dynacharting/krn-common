@@ -198,7 +198,7 @@ void AbsorptionOperator::onEvent(FlowContext& ctx) {
       break;
     }
     case FlowEventKind::Add: {
-      if (!ev.after || ev.cause == feed::MutationCause::Replace || ev.duplicateAdd) break;
+      if (!ev.after || ev.duplicateAdd) break;   // an ITCH U's add half is a plain add (D11)
       const ShadowOrder& o = *ev.after;
       SideState& ss = st.side(o.side);
       // At the touch, or reloading a suspended level at its own price (the

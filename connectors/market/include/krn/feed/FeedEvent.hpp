@@ -50,8 +50,9 @@ struct ObAddEvent {
     // ::onSeq). Empty when the source carries no sequence — no behavior change.
     std::optional<uint64_t> seq;
     uint64_t    tsNs = 0;   // exchange time, ns since epoch (0 = unknown)
-    // The add half of a replace: the id of the order this add replaces, so a
-    // replaced order keeps its identity. Empty for an ordinary add.
+    // The add half of a replace: the id of the order this add replaces.
+    // Provenance only — flow treats a replace as a cancel plus a new order
+    // and never reads it (SPEC D11). Empty for an ordinary add.
     std::optional<uint64_t> replacesOrderId;
 };
 
