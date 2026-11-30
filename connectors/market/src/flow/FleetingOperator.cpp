@@ -73,8 +73,10 @@ constexpr uint64_t kSweepEvery = 1024;
 } // namespace
 
 bool FleetingOperator::isNewOrder(const FlowEvent& ev) {
-  // SPEC D11: every add is a new order, an ITCH U's add half included.
-  return ev.kind == FlowEventKind::Add;
+  // SPEC D11: every add is a new order, an ITCH U's add half included. SPEC
+  // D12: so is the re-post of an MBO modify that sizes up or reprices.
+  return ev.kind == FlowEventKind::Add ||
+         (ev.kind == FlowEventKind::Update && ev.modify == ModifyKind::Repost);
 }
 
 bool FleetingOperator::isFleetingCancel(const FlowEvent& ev, uint64_t maxAgeNs) {
@@ -87,8 +89,13 @@ bool FleetingOperator::isFleetingCancel(const FlowEvent& ev, uint64_t maxAgeNs) 
         return false;
       break;
     case FlowEventKind::Update:
-      if (ev.cause == feed::MutationCause::Replace) break;
-      if (ev.cause == feed::MutationCause::Cancel && !ev.after) break;   // cancelled to zero
+      // SPEC D12: a modify that sizes up or reprices pulls the order; one
+      // that shrinks in place is a partial cancel, a pull only when it takes
+      // the order to zero.
+      if (ev.modify == ModifyKind::Repost) break;
+      if ((ev.cause == feed::MutationCause::Cancel || ev.cause == feed::MutationCause::Replace) &&
+          !ev.after)
+        break;   // cancelled to zero
       return false;
     case FlowEventKind::Add:
       // Review F2: an add of a resting id is delete-then-add; the displaced
@@ -136,10 +143,12 @@ void FleetingOperator::onEvent(FlowContext& ctx) {
     }
   }
 
-  // The order ends: forget it.
+  // The order ends: forget it. A D12 re-post ends the old order before the
+  // new one (same id) is recorded below.
   if (ev.before && !ev.orderUnknown) {
     const bool ends = ev.kind == FlowEventKind::Delete ||
-                      (ev.kind == FlowEventKind::Update && !ev.after) ||
+                      (ev.kind == FlowEventKind::Update &&
+                       (!ev.after || ev.modify == ModifyKind::Repost)) ||
                       (ev.kind == FlowEventKind::Add && ev.duplicateAdd);
     if (ends) st.end(*ev.before);
   }

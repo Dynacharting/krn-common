@@ -116,6 +116,22 @@ void LargeOrderOperator::onEvent(FlowContext& ctx) {
     }
     case FlowEventKind::Delete:
     case FlowEventKind::Update: {
+      if (ev.kind == FlowEventKind::Update && ev.modify == ModifyKind::Repost && ev.before) {
+        // SPEC D12: a modify that sizes up or reprices is pull + re-post. A
+        // large old order ends as a cancel of its full remaining size; the
+        // re-post is a new order, judged on its own size (and a sample) like
+        // any add, its lifetime from this event.
+        const ShadowOrder& b = *ev.before;
+        if (st.live.erase(b.orderId))
+          publishEnd(ctx, b, b.filled, b.cancelled + b.size, ev.tsNs, End::Cancel);
+        if (ev.after) {
+          const uint64_t sz = ev.after->size;
+          const bool qualifies = static_cast<double>(sz) >= threshold(st.median, minShares_, mult_);
+          st.median.push(sz);
+          if (qualifies) st.live.insert(ev.after->orderId);
+        }
+        break;
+      }
       auto it = st.live.find(ev.orderId);
       if (it == st.live.end() || !ev.before) break;
       const ShadowOrder& b = *ev.before;

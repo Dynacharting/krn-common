@@ -110,8 +110,10 @@ TouchDepletionOperator::Result TouchDepletionOperator::evaluate(const FlowEvent&
       }
       const ShadowOrder* a = ev.after ? &*ev.after : nullptr;   // null: updated to zero
       const bool now = a && atTouch(touch, a->price);
-      if (ev.cause == feed::MutationCause::Replace) {
-        // MBO modify: the old shares leave, the new ones arrive — never the net.
+      if (ev.modify == ModifyKind::Repost) {
+        // MBO modify that sizes up or reprices (D12): pull + re-post — the old
+        // shares leave, the new ones arrive, never the net. A shrink in place
+        // is a partial cancel and takes the path below (cancelled = delta).
         if (was) removed(b.side, b.size, ev.cause);
         if (now) amounts(b.side).added += a->size;
         return r;
