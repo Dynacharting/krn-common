@@ -24,17 +24,22 @@ namespace krn::flow {
 //     is a cancel plus a new order (SPEC D11, as Databento normalizes it): its
 //     add half takes `adds`, a ratio push and a window slot, and its age starts
 //     at the U's tsNs. The link between the ids is never read.
+//   - An MBO modify (update{Replace}, same id) is read off FlowEvent::modify
+//     (SPEC D12). A size-up or a price change (Repost) is pull + re-post: the
+//     old order is a pull judged on its own age, and the re-post is a new
+//     order — `adds`, a ratio push and a window slot, its age from this
+//     event's tsNs. A same-price shrink (Shrink) is a partial cancel: no pull,
+//     no add, the order keeps its age.
 //   - A fleeting cancel is a removal-by-pull of a KNOWN order whose age is
 //     < flow.fleeting.maxAgeNs (default 50 ms; strictly less). Age is the
 //     event's tsNs minus the order's own addTsNs. Counted: delete{Cancel},
 //     delete{Replace} (an ITCH U's delete half — judged on the OLD order's own
-//     age), update{Cancel} to size 0, update{Replace} (an MBO modify — the
-//     order is pulled and re-posted whatever its new size), and a duplicate-id
-//     add (review F2: delete-then-add — the displaced order is pulled; the add
-//     itself also counts as a new order). NOT counted: a partial cancel
-//     (update{Cancel} to a size > 0 — the order still rests), executions,
-//     cause Unknown, and an order resting before the shadow started
-//     (FlowEvent::orderUnknown — its age is unknown).
+//     age), update{Cancel|Replace} to size 0, a Repost modify, and a
+//     duplicate-id add (review F2: delete-then-add — the displaced order is
+//     pulled; the add itself also counts as a new order). NOT counted: a
+//     partial cancel (update{Cancel} to a size > 0, or a Shrink modify — the
+//     order still rests), executions, cause Unknown, and an order resting
+//     before the shadow started (FlowEvent::orderUnknown — its age is unknown).
 //   - ONCE PER ORDER: the first such pull of an order marks it fleeting and
 //     publishes cancelled=1; it is charged to the ring slot of that order's
 //     add, so each slot is 0 or 1 and the ratio stays in [0, 1].
@@ -56,7 +61,7 @@ public:
 
   // Is this event a fleeting cancel under `maxAgeNs`? (exposed for tests)
   static bool isFleetingCancel(const FlowEvent& ev, uint64_t maxAgeNs);
-  // Is this event a new order? (every add — D11)
+  // Is this event a new order? (every add — D11; a Repost modify — D12)
   static bool isNewOrder(const FlowEvent& ev);
 
   std::string_view name() const override { return "fleeting"; }
