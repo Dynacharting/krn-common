@@ -42,8 +42,9 @@ private:
 //   flow.large.end.cancel   Pushed  1 when the final removal was a pull
 //   flow.large.active       Stored  live large orders for the symbol
 //
-// "Large": an add of size >= max(flow.large.minShares, flow.large.mult x the
-// rolling median of the last 1000 add sizes). Until 1000 adds have been seen
+// "Large": an add (or a D12 re-post) of size >= max(flow.large.minShares,
+// flow.large.mult x the rolling median of the last 1000 such sizes). Until
+// 1000 adds have been seen
 // only minShares applies. The add being judged is compared against the median
 // of the adds BEFORE it, then enters the sample.
 //
@@ -52,8 +53,14 @@ private:
 // order (SPEC D11, as Databento normalizes it): the old id ends as end.cancel
 // with its remaining shares cancelled, and the new id is judged on its own
 // size (and enters the median sample) like any add. The link between the ids is never
-// read. An MBO modify (update{Replace}, same id) keeps the id and so the
-// lifecycle.
+// read. An MBO modify (update{Replace}, same id) follows FlowEvent::modify
+// (SPEC D12): a same-price shrink is a partial cancel — the lifecycle
+// continues, the removed shares in the order's `cancelled`; a size-up or a
+// price change is pull + re-post — the old order ends as end.cancel with its
+// full remaining size cancelled, and the re-post is a new order under the
+// same id, judged on its own size (and a median sample) with its lifetime
+// from the modify. So for every lifecycle published with known causes,
+// filled + cancelled = the order's size at its add (or re-post).
 //
 // End (one publication per large order): its final removal —
 //   delete{Execution} (or update{Execution} to 0 — not reachable today:
@@ -63,7 +70,7 @@ private:
 //     filled/cancelled/lifetime still published
 // with filled/cancelled the order's cumulative shares by cause (ShadowOrder),
 // including partial fills and cancels along the way and the removed
-// remainder, so for an ITCH order filled + cancelled = its add size.
+// remainder, so filled + cancelled = its add size.
 //
 // Also ended:
 //   an unattributed trade (D3) that the shadow's FIFO consumption (review F4)

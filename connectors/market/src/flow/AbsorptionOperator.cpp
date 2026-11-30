@@ -197,21 +197,26 @@ void AbsorptionOperator::onEvent(FlowContext& ctx) {
       }
       break;
     }
-    case FlowEventKind::Add: {
-      if (!ev.after || ev.duplicateAdd) break;   // an ITCH U's add half is a plain add (D11)
-      const ShadowOrder& o = *ev.after;
-      SideState& ss = st.side(o.side);
-      // At the touch, or reloading a suspended level at its own price (the
-      // add re-establishes it; transition() below resumes the tenure).
-      const Tenure* t = (ss.cur.active && ss.cur.price == o.price) ? &ss.cur : nullptr;
-      if (!t)
-        for (const Tenure& s : ss.suspended)
-          if (s.price == o.price) { t = &s; break; }
-      if (t && inWindow(*t, ev.tsNs, windowNs_)) refill[idx(o.side)] += o.size;
-      break;
-    }
+    case FlowEventKind::Add:
     case FlowEventKind::Update:
     case FlowEventKind::Delete: {
+      // A new order: an add (an ITCH U's add half is a plain add, D11 — but
+      // not a duplicate-id add), or the re-post of a size-up/reprice MBO
+      // modify (D12), which is an ordinary add.
+      const bool newOrder = ev.after && (ev.kind == FlowEventKind::Add ? !ev.duplicateAdd
+                                         : ev.modify == ModifyKind::Repost);
+      if (newOrder) {
+        const ShadowOrder& o = *ev.after;
+        SideState& ss = st.side(o.side);
+        // At the touch, or reloading a suspended level at its own price (the
+        // add re-establishes it; transition() below resumes the tenure).
+        const Tenure* t = (ss.cur.active && ss.cur.price == o.price) ? &ss.cur : nullptr;
+        if (!t)
+          for (const Tenure& s : ss.suspended)
+            if (s.price == o.price) { t = &s; break; }
+        if (t && inWindow(*t, ev.tsNs, windowNs_)) refill[idx(o.side)] += o.size;
+      }
+      if (ev.kind == FlowEventKind::Add) break;
       if (ev.cause != feed::MutationCause::Execution) break;
       if (ev.orderUnknown || !ev.before) {
         for (Side s : {Side::Bid, Side::Ask}) {

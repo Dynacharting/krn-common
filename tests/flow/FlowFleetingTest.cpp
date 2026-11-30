@@ -96,7 +96,8 @@ TEST(FlowFleetingTest, OnlyPullsOfTheWholeOrderCount) {
   r.frame({del(4, MutationCause::Unknown)});
   EXPECT_EQ(p4(r), M{}) << "no cause, no claim";
   r.frame({upd(5, 100, MutationCause::Replace, kTs, 10.01)});
-  EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "an MBO modify pulls and re-posts";
+  EXPECT_EQ(p4(r), (M{{kFleet, 1}, {kAdds, 1}, {kRatio, 2.0 / 7}}))
+      << "an MBO reprice pulls #5 and re-posts it as a new order (D12): #1, #5 of 7 adds";
   r.frame({del(6, MutationCause::Cancel)});
   EXPECT_EQ(p4(r), (M{{kFleet, 1}}));
 }
@@ -119,9 +120,11 @@ TEST(FlowFleetingTest, ReplaceIsAPullPlusANewOrder) {
   EXPECT_EQ(p4(r), (M{{kFleet, 1}})) << "age is measured from #2's own add";
 }
 
-// Once per order: an order modified (MBO) and then cancelled, both young,
-// counts once. Every U along the way is a pull of one order and an add of
-// another, so each id is its own fleeting order, in its own slot.
+// Once per order, and each order in its own slot. Every U along the way is a
+// pull of one order and an add of another (D11); an MBO reprice is a pull of
+// the order and a re-post that is a new order under the same id (D12), so the
+// re-post's own young cancel is a second fleeting ORDER, charged to the
+// re-post's slot — not a recount of #5.
 TEST(FlowFleetingTest, AnOrderIsFleetingAtMostOnce) {
   Rig r;
   r.frame({add(3, Side::Bid, 10.00, 100, kTs)});
@@ -129,15 +132,15 @@ TEST(FlowFleetingTest, AnOrderIsFleetingAtMostOnce) {
            add(4, Side::Bid, 10.00, 100, kTs + 10 * kMs, 3)});
   r.frame({del(4, MutationCause::Replace, kTs + 20 * kMs),
            add(5, Side::Bid, 10.00, 90, kTs + 20 * kMs, 4)});
-  r.frame({upd(5, 90, MutationCause::Replace, kTs + 30 * kMs, 9.99)});   // MBO-style modify: #5's pull
-  r.frame({del(5, MutationCause::Cancel, kTs + 40 * kMs)});               // #5 again: not recounted
-  EXPECT_EQ(values(r, kRatio), (std::vector<double>{0.0, 1.0 / 2, 2.0 / 3}))
-      << "#3 and #4 marked as their U's pulled them";
-  EXPECT_EQ(values(r, kFleet).size(), 3u) << "#3, #4, #5 — #5 once, not twice";
+  r.frame({upd(5, 90, MutationCause::Replace, kTs + 30 * kMs, 9.99)});   // reprice: #5 pulled, re-posted
+  r.frame({del(5, MutationCause::Cancel, kTs + 40 * kMs)});               // the re-post's own pull
+  EXPECT_EQ(values(r, kRatio), (std::vector<double>{0.0, 1.0 / 2, 2.0 / 3, 3.0 / 4}))
+      << "#3, #4 and #5 marked as their pulls came; the re-post is the 4th add";
+  EXPECT_EQ(values(r, kFleet).size(), 4u) << "#3, #4, #5 and the re-post — each once";
   r.take();
   r.frame({add(6, Side::Bid, 10.00, 10, kTs + 50 * kMs)});
   ASSERT_FALSE(values(r, kRatio).empty());
-  EXPECT_DOUBLE_EQ(values(r, kRatio).back(), 3.0 / 4) << "each slot marked once";
+  EXPECT_DOUBLE_EQ(values(r, kRatio).back(), 4.0 / 5) << "each slot marked once";
 }
 
 // Orders resting before the shadow started have no age: never fleeting. A

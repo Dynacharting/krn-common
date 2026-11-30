@@ -114,7 +114,7 @@ void ShadowOrderBook::ghostPlace_(uint64_t id, Side side, Price price, std::opti
   levels_[LevelKey{side, price.ticks}].ghostShares += g.size;
 }
 
-void ShadowOrderBook::ghostResize_(uint64_t id, uint64_t size) {
+void ShadowOrderBook::ghostResize_(uint64_t id, uint64_t size, std::optional<bool> grew) {
   auto g = ghosts_.find(id);
   if (g == ghosts_.end()) return;
   auto lv = levels_.find(LevelKey{g->second.side, g->second.price.ticks});
@@ -122,10 +122,12 @@ void ShadowOrderBook::ghostResize_(uint64_t id, uint64_t size) {
     lv->second.ghostShares -= std::min(lv->second.ghostShares, g->second.size);
     lv->second.ghostShares += size;
   }
-  // SPEC D12: a known size increase loses priority (back of the level), as
-  // in OrderBook::updateImpl. An unsized ghost's change cannot be classified.
-  if (g->second.sized && size > g->second.size)
-    toBackId_(id, g->second.side, g->second.price);
+  // SPEC D12: a size increase loses priority (back of the level), as in
+  // OrderBook::updateImpl. An unsized ghost's direction comes from `grew`
+  // (read off the TobChange by the caller); without it the change cannot be
+  // classified and the ghost keeps its place.
+  const bool up = g->second.sized ? size > g->second.size : grew.value_or(false);
+  if (up) toBackId_(id, g->second.side, g->second.price);
   g->second.size  = size;
   g->second.sized = true;
 }
@@ -395,7 +397,15 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
                 e.newSize ? e.newSize : (g->second.sized ? std::optional<uint64_t>(g->second.size) : std::nullopt);
             sh.ghostPlace_(e.orderId, gs, ev.eventPrice, sz);
           } else if (e.newSize) {
-            sh.ghostResize_(e.orderId, *e.newSize);
+            // An unsized ghost at the touch: the touch level's own size change
+            // is this order's (one event), so its sign says up or down.
+            std::optional<bool> grew;
+            const TobLevel& a = sideOf(ev.obs.tob.pre, g->second.side);
+            const TobLevel& b = sideOf(ev.obs.tob.post, g->second.side);
+            if (!g->second.sized && a.present && b.present &&
+                a.price == g->second.price && b.price == g->second.price)
+              grew = b.size > a.size;
+            sh.ghostResize_(e.orderId, *e.newSize, grew);
           }
         } else if (e.newPrice) {
           if (auto gs = repricedSide(ev.obs.tob, ev.eventPrice))
@@ -406,18 +416,37 @@ void FlowComponent::resolve_(SymbolFlow& sf, FlowEvent& ev) {
       ShadowOrder& o = it->second;
       if (newer(o)) { ev.shadowSkipped = true; return; }
       ev.before = o;
+      // SPEC D12: classify an MBO modify against the order's prior state.
+      if (e.cause == feed::MutationCause::Replace) {
+        const bool     repriced = e.newPrice && ev.eventPrice != o.price;
+        const uint64_t ns       = e.newSize ? *e.newSize : o.size;
+        if (ns == 0 || (!repriced && ns < o.size)) ev.modify = ModifyKind::Shrink;
+        else if (repriced || ns > o.size)          ev.modify = ModifyKind::Repost;
+        else                                       ev.modify = ModifyKind::NoOp;
+      }
       // OrderBook::updateImpl (SPEC D12): a price change goes to the back of
       // the new level; at the same price a size increase goes to the back of
       // the level and a decrease keeps the order's place (resize_).
       if (e.newPrice) sh.reprice_(o, ev.eventPrice, *e.newPrice);
       if (e.newSize) {
         const uint64_t ns = *e.newSize;
-        if (ns < o.size) {
+        if (ns < o.size && ev.modify != ModifyKind::Repost) {
+          // A shrinking modify is a partial cancel (D12): its shares are
+          // cancelled, like update{Cancel}.
           const uint64_t gone = o.size - ns;
-          if (e.cause == feed::MutationCause::Execution)   o.filled    += gone;
-          else if (e.cause == feed::MutationCause::Cancel) o.cancelled += gone;
+          if (e.cause == feed::MutationCause::Execution) o.filled += gone;
+          else if (e.cause == feed::MutationCause::Cancel || e.cause == feed::MutationCause::Replace)
+            o.cancelled += gone;
         }
         sh.resize_(o, ns);
+      }
+      if (ev.modify == ModifyKind::Repost) {
+        // Pull + re-post (D12): the order in the shadow is a new order under
+        // the same id. `before` keeps the old one's history for its end.
+        o.addSize   = o.size;
+        o.addTsNs   = ev.tsNs;
+        o.filled    = 0;
+        o.cancelled = 0;
       }
       if (seq != 0) o.mutationSeq = seq;
       if (o.size == 0) {   // terminal
