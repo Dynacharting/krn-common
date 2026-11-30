@@ -21,6 +21,8 @@ set(KRN_COMMON_TEST_SOURCES
   tests/feed/ItchSemanticTest.cpp
   tests/flow/FlowAbsorptionTest.cpp
   tests/flow/FlowConfigTest.cpp
+  tests/flow/FlowFleetingTest.cpp
+  tests/flow/FlowLargeOrderTest.cpp
   tests/flow/FlowOperatorTest.cpp
   tests/flow/FlowPushedKeysTest.cpp
   tests/flow/FlowSweepTest.cpp

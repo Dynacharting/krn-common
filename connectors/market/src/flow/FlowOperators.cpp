@@ -14,6 +14,8 @@
 #include "krn/flow/AbsorptionOperator.hpp"
 
 // P4 fleeting rate / P5 large-order lifecycle (ENC-1649): include here.
+#include "krn/flow/FleetingOperator.hpp"
+#include "krn/flow/LargeOrderOperator.hpp"
 
 namespace krn::flow {
 
@@ -29,6 +31,8 @@ std::vector<std::unique_ptr<IFlowOperator>> makeFlowOperators() {
   ops.push_back(std::make_unique<AbsorptionOperator>());       // P3
 
   // P4 / P5 (ENC-1649): register here.
+  ops.push_back(std::make_unique<FleetingOperator>());         // P4
+  ops.push_back(std::make_unique<LargeOrderOperator>());       // P5
 
   return ops;
 }
