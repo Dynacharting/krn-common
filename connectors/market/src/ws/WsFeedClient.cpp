@@ -145,7 +145,7 @@ void WsFeedClient::doResolve() {
   resetStreams();
 
   resolver_.async_resolve(url_.host, url_.port,
-    beast::bind_front_handler(&WsFeedClient::onResolve, shared_from_this()));
+    guarded(&WsFeedClient::onResolve));
 }
 
 void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type results) {
@@ -163,7 +163,7 @@ void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type r
     }
     beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
     beast::get_lowest_layer(*wss_).async_connect(results,
-      beast::bind_front_handler(&WsFeedClient::onTcpConnect, shared_from_this()));
+      guarded(&WsFeedClient::onTcpConnect));
 #else
     krn::util::logger().log(krn::util::LogLevel::Error,
       "WsFeedClient: wss:// requires KRN_HAS_SSL (install libssl-dev and rebuild)");
@@ -173,7 +173,7 @@ void WsFeedClient::onResolve(beast::error_code ec, tcp::resolver::results_type r
     ws_ = std::make_unique<PlainWs>(strand_);
     beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(30));
     beast::get_lowest_layer(*ws_).async_connect(results,
-      beast::bind_front_handler(&WsFeedClient::onTcpConnect, shared_from_this()));
+      guarded(&WsFeedClient::onTcpConnect));
   }
 }
 
@@ -186,7 +186,7 @@ void WsFeedClient::onTcpConnect(beast::error_code ec,
 #ifdef KRN_HAS_SSL
     beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));
     wss_->next_layer().async_handshake(boost::asio::ssl::stream_base::client,
-      beast::bind_front_handler(&WsFeedClient::onSslHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onSslHandshake));
 #endif
   } else {
     // Skip SSL, go straight to WS handshake
@@ -209,7 +209,7 @@ void WsFeedClient::onSslHandshake(beast::error_code ec) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
       }));
     wss_->async_handshake(hostHeader, url_.target,
-      beast::bind_front_handler(&WsFeedClient::onWsHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onWsHandshake));
 #endif
   } else {
     beast::get_lowest_layer(*ws_).expires_never();
@@ -218,7 +218,7 @@ void WsFeedClient::onSslHandshake(beast::error_code ec) {
         req.set(boost::beast::http::field::user_agent, "gma-feed-client");
       }));
     ws_->async_handshake(hostHeader, url_.target,
-      beast::bind_front_handler(&WsFeedClient::onWsHandshake, shared_from_this()));
+      guarded(&WsFeedClient::onWsHandshake));
   }
 }
 
@@ -262,7 +262,7 @@ void WsFeedClient::onWsHandshake(beast::error_code ec) {
 void WsFeedClient::doRead() {
   if (stopping_.load()) return;
 
-  auto readCb = beast::bind_front_handler(&WsFeedClient::onRead, shared_from_this());
+  auto readCb = guarded(&WsFeedClient::onRead);
 
   if (url_.tls) {
 #ifdef KRN_HAS_SSL
