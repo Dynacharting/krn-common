@@ -75,10 +75,12 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
         for (auto& evt : out) {
             std::visit([seq](auto& e) {
                 using T = std::decay_t<decltype(e)>;
-                if constexpr (std::is_same_v<T, ObAddEvent>    ||
-                              std::is_same_v<T, ObUpdateEvent> ||
-                              std::is_same_v<T, ObDeleteEvent> ||
-                              std::is_same_v<T, ObTradeEvent>) {
+                if constexpr (std::is_same_v<T, ObDeleteEvent>) {
+                    // An eviction delete belongs to no wire message (ENC-1657).
+                    if (!e.ungated) e.seq = seq;
+                } else if constexpr (std::is_same_v<T, ObAddEvent>    ||
+                                     std::is_same_v<T, ObUpdateEvent> ||
+                                     std::is_same_v<T, ObTradeEvent>) {
                     e.seq = seq;
                 }
             }, evt);
@@ -217,7 +219,8 @@ void ItchAdapter::track(uint64_t ref, OrderState st, std::vector<FeedEvent>& out
     while (!orders_.empty() && orders_.size() >= maxTrackedOrders_) {
         auto victim = orders_.find(age_.front());
         out.push_back(ObDeleteEvent{victim->second.symbol, victim->first,
-                                    std::nullopt, MutationCause::Unknown, msgTsNs_});
+                                    std::nullopt, MutationCause::Unknown, msgTsNs_,
+                                    /*ungated=*/true});
         KRN_METRIC_HIT("feed_ws.itch_order_evicted");
         untrack(victim);
     }

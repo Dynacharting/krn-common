@@ -836,6 +836,8 @@ TEST(ItchAdapterTest, EvictionDeletesOldestOrderFromBook) {
     EXPECT_EQ(del.symbol, "FLOW");
     EXPECT_EQ(del.cause, MutationCause::Unknown);
     EXPECT_EQ(del.tsNs, kMidnight + kT0 + 2);
+    EXPECT_TRUE(del.ungated);
+    EXPECT_FALSE(del.seq.has_value());
     ASSERT_TRUE(std::holds_alternative<ObAddEvent>(third[1]));
     EXPECT_EQ(std::get<ObAddEvent>(third[1]).orderId, 3u);
 
