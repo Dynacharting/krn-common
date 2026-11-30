@@ -36,6 +36,7 @@ set(KRN_COMMON_MARKET_SOURCES
 list(TRANSFORM KRN_COMMON_MARKET_SOURCES PREPEND "${_kcm_root}/")
 
 set(KRN_COMMON_MARKET_HEADERS
+  include/krn/book/BookMetrics.hpp
   include/krn/book/DepthTypes.hpp
   include/krn/book/OrderBook.hpp
   include/krn/book/OrderBookManager.hpp
