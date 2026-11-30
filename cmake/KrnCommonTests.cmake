@@ -45,6 +45,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/market/MarketFieldMapTest.cpp
   tests/market/MarketRegistrationTest.cpp
   tests/market/MarketTANumericTest.cpp
+  tests/market/WsFeedClientReconnectTest.cpp
   tests/market/test_bootstrap.cpp
 )
 list(TRANSFORM KRN_COMMON_TEST_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
