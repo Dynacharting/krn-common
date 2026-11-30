@@ -74,6 +74,13 @@ struct ObDeleteEvent {
     std::optional<uint64_t> seq;   // optional per-message sequence (gap detect)
     MutationCause cause = MutationCause::Unknown;
     uint64_t    tsNs  = 0;   // exchange time, ns since epoch (0 = unknown)
+    // Adapter housekeeping, not part of the wire message it rides with
+    // (ENC-1657: ItchAdapter's tracking-cap eviction, whose order may be on
+    // another symbol). Never carries `seq`, so it never decides the frame's
+    // M7 seq gate, and IngressApplier applies it even when that gate drops
+    // the rest of the frame — the adapter has already forgotten the order,
+    // so a dropped delete would orphan it on the book.
+    bool        ungated = false;
 };
 
 /// A trade executed on the venue.

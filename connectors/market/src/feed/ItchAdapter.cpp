@@ -75,10 +75,12 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
         for (auto& evt : out) {
             std::visit([seq](auto& e) {
                 using T = std::decay_t<decltype(e)>;
-                if constexpr (std::is_same_v<T, ObAddEvent>    ||
-                              std::is_same_v<T, ObUpdateEvent> ||
-                              std::is_same_v<T, ObDeleteEvent> ||
-                              std::is_same_v<T, ObTradeEvent>) {
+                if constexpr (std::is_same_v<T, ObDeleteEvent>) {
+                    // An eviction delete belongs to no wire message (ENC-1657).
+                    if (!e.ungated) e.seq = seq;
+                } else if constexpr (std::is_same_v<T, ObAddEvent>    ||
+                                     std::is_same_v<T, ObUpdateEvent> ||
+                                     std::is_same_v<T, ObTradeEvent>) {
                     e.seq = seq;
                 }
             }, evt);
@@ -196,6 +198,43 @@ TickEvent ItchAdapter::makeTradeTickEvent(const std::string& symbol,
 }
 
 // ---------------------------------------------------------------------------
+// Order tracking (M4 cap, ENC-1657 eviction)
+// ---------------------------------------------------------------------------
+void ItchAdapter::track(uint64_t ref, OrderState st, std::vector<FeedEvent>& out) {
+    if (auto it = orders_.find(ref); it != orders_.end()) {
+        // A re-used ref (duplicate add, or a replace onto a tracked ref):
+        // overwrite its state and make it the youngest. No growth, no evict.
+        age_.splice(age_.end(), age_, it->second.age);
+        st.age = it->second.age;
+        it->second = std::move(st);
+        return;
+    }
+
+    // M4: orders_ is erased on delete/full-fill/full-cancel/replace, but a
+    // feed of orders never subsequently removed would grow it without limit.
+    // At the cap, evict the oldest tracked order AND remove it from the book
+    // (ENC-1657): dropping only the tracking left it resting forever, since
+    // every later message for its ref resolves to nothing. The delete goes
+    // ahead of the caller's add, so the book never exceeds the cap either.
+    while (!orders_.empty() && orders_.size() >= maxTrackedOrders_) {
+        auto victim = orders_.find(age_.front());
+        out.push_back(ObDeleteEvent{victim->second.symbol, victim->first,
+                                    std::nullopt, MutationCause::Unknown, msgTsNs_,
+                                    /*ungated=*/true});
+        KRN_METRIC_HIT("feed_ws.itch_order_evicted");
+        untrack(victim);
+    }
+
+    st.age = age_.insert(age_.end(), ref);
+    orders_.emplace(ref, std::move(st));
+}
+
+void ItchAdapter::untrack(std::unordered_map<uint64_t, OrderState>::iterator it) {
+    age_.erase(it->second.age);
+    orders_.erase(it);
+}
+
+// ---------------------------------------------------------------------------
 // stock_directory → tick-size + register symbol mapping
 // ---------------------------------------------------------------------------
 void ItchAdapter::routeStockDirectory(const rapidjson::Value& doc,
@@ -251,19 +290,9 @@ void ItchAdapter::routeAddOrder(const rapidjson::Value& doc,
     const char* sideStr = doc["side"].GetString();
     Side side = (sideStr[0] == 'B') ? Side::Bid : Side::Ask;
 
-    // M4: bound the tracked-order map. orders_ is erased on delete/full-fill/
-    // full-cancel, but a feed of orders never subsequently removed would grow
-    // it without limit. Evict the oldest bucket entry once the cap is hit;
-    // dropping tracking only forfeits resolution of a later partial-fill/cancel
-    // for that (pathologically old) order — memory stays bounded.
-    // Eviction emits no event (SPEC D2): the order stays on the book and only
-    // the adapter's tracking is dropped (the orphaning is ENC-1657).
-    if (orders_.size() >= maxTrackedOrders_ && orders_.find(orderRef) == orders_.end()) {
-        orders_.erase(orders_.begin());
-    }
-
-    // Track order state for executed/cancel messages
-    orders_[orderRef] = {stock, shares, side, price};
+    // Track order state for executed/cancel messages (may evict the oldest
+    // tracked order into `out` first — M4 / ENC-1657, see track()).
+    track(orderRef, {stock, shares, side, price, {}}, out);
 
     out.push_back(ObAddEvent{stock, orderRef, side, price, shares, 0,
                              std::nullopt, msgTsNs_, std::nullopt});
@@ -306,7 +335,7 @@ void ItchAdapter::routeOrderExecuted(const rapidjson::Value& doc,
                                     MutationCause::Execution, msgTsNs_});
         out.push_back(trade);
         out.push_back(makeTradeTickEvent(symbol, os.price, execShares));
-        orders_.erase(it);
+        untrack(it);
     } else {
         // Partial fill — reduce size, keep tracking
         os.remainingShares -= execShares;
@@ -338,7 +367,7 @@ void ItchAdapter::routeOrderCancel(const rapidjson::Value& doc,
     if (cancelShares >= os.remainingShares) {
         out.push_back(ObDeleteEvent{os.symbol, orderRef, std::nullopt,
                                     MutationCause::Cancel, msgTsNs_});
-        orders_.erase(it);
+        untrack(it);
     } else {
         os.remainingShares -= cancelShares;
         out.push_back(ObUpdateEvent{os.symbol, orderRef,
@@ -363,7 +392,7 @@ void ItchAdapter::routeOrderDelete(const rapidjson::Value& doc,
 
     out.push_back(ObDeleteEvent{it->second.symbol, orderRef, std::nullopt,
                                 MutationCause::Cancel, msgTsNs_});
-    orders_.erase(it);
+    untrack(it);
 
     KRN_METRIC_HIT("feed_ws.order_delete");
 }
@@ -392,10 +421,11 @@ void ItchAdapter::routeOrderReplace(const rapidjson::Value& doc,
     // Delete old
     out.push_back(ObDeleteEvent{symbol, origRef, std::nullopt,
                                 MutationCause::Replace, msgTsNs_});
-    orders_.erase(it);
+    untrack(it);
 
-    // Add new — carries the id it replaces so the order keeps its identity
-    orders_[newRef] = {symbol, shares, side, price};
+    // Add new — carries the id it replaces so the order keeps its identity.
+    // Through track() like an add, so the cap holds on this path too.
+    track(newRef, {symbol, shares, side, price, {}}, out);
     out.push_back(ObAddEvent{symbol, newRef, side, price, shares, 0,
                              std::nullopt, msgTsNs_, origRef});
 
@@ -426,12 +456,16 @@ void ItchAdapter::routeTrade(const rapidjson::Value& doc,
     double   price  = parsePrice(doc["price"]);
     uint64_t shares = doc["shares"].GetUint64();
 
-    Aggressor aggr = Aggressor::Unknown;
-    if (doc.HasMember("side") && doc["side"].IsString()) {
-        const char* s = doc["side"].GetString();
-        if (s[0] == 'B') aggr = Aggressor::Buy;
-        else if (s[0] == 'S') aggr = Aggressor::Sell;
-    }
+    // ENC-1665: P carries no direction, so its `side` is deliberately not
+    // read. TotalView-ITCH 5.0, Trade Message (Non-Cross): the Buy/Sell
+    // Indicator is "the type of non-display order on the book being matched"
+    // (the RESTING side, never the aggressor), and "Effective 07/14/2014,
+    // this field will always be 'B' regardless of the resting side" (Data
+    // Technical News #2014-17). Reading it either way would tag every real
+    // hidden print with one fixed direction. Consumers decide a hidden
+    // print's side by price (AbsorptionOperator::hiddenPrintSide).
+    // feed-simulator emits no P since ENC-1650.
+    const Aggressor aggr = Aggressor::Unknown;
 
     // M1: a top-level ITCH `trade` print is a non-displayable/hidden execution.
     // It must NOT consume displayed resting liquidity, so emit it print-only

@@ -450,13 +450,31 @@ TEST(ItchAdapterTest, TradeEmitsObTradeAndTickEvent) {
     EXPECT_EQ(trade.symbol, "INTC");
     EXPECT_DOUBLE_EQ(trade.price, 45.50);
     EXPECT_EQ(trade.size, 1000u);
-    EXPECT_EQ(trade.aggressor, Aggressor::Buy);
+    // ENC-1665: P carries no direction (always 'B' since 07/14/2014).
+    EXPECT_EQ(trade.aggressor, Aggressor::Unknown);
 
     const auto& tick = getEvent<TickEvent>(events);
     EXPECT_EQ(tick.symbol, "INTC");
     ASSERT_TRUE(tick.payload);
     EXPECT_DOUBLE_EQ((*tick.payload)["lastPrice"].GetDouble(), 45.50);
     EXPECT_DOUBLE_EQ((*tick.payload)["volume"].GetDouble(), 1000.0);
+}
+
+// ENC-1665: P's Buy/Sell Indicator is the RESTING side, and since 07/14/2014
+// Nasdaq sends it as 'B' regardless of that side (ITCH 5.0, Trade Message
+// (Non-Cross); Data Technical News #2014-17). It carries no direction, so
+// every P print is Aggressor::Unknown whatever `side` says; consumers decide
+// the side by price.
+TEST(ItchAdapterTest, NonDisplayedPrintHasNoDirection) {
+    for (const char* side : {"B", "S", "X"}) {
+        ItchAdapter adapter;
+        auto events = adapter.translate(JsonBuilder()
+            .str("type", "trade").str("stock", "FLOW").str("side", side)
+            .uint("shares", 10).num("price", 10.0).build());
+        ASSERT_EQ(countEvents<ObTradeEvent>(events), 1u) << side;
+        EXPECT_EQ(getEvent<ObTradeEvent>(events).aggressor, Aggressor::Unknown)
+            << "side=" << side;
+    }
 }
 
 TEST(ItchAdapterTest, TradeNoSideDefaultsToUnknownAggressor) {
@@ -799,9 +817,40 @@ TEST(ItchAdapterTest, ExecutedWithPriceStaysUnrouted) {
     EXPECT_TRUE(events.empty());
 }
 
-TEST(ItchAdapterTest, EvictionEmitsNothing) {
-    // M4: at the tracking cap, an add evicts one tracked order and emits only
-    // its own ObAdd — no delete for the evicted order (it stays on the book).
+TEST(ItchAdapterTest, EvictionDeletesOldestOrderFromBook) {
+    // M4 / ENC-1657: at the tracking cap, an add evicts the OLDEST tracked
+    // order and emits its ObDelete (cause Unknown) ahead of the new ObAdd, so
+    // the book drops what the adapter can no longer resolve.
+    ItchAdapter::Options o;
+    o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+    o.maxTrackedOrders = 2;
+    ItchAdapter adapter(std::move(o));
+
+    adapter.translate(addMsg(7, "S", 10, 11.0, kT0));      // oldest
+    adapter.translate(addMsg(2, "B", 10, 10.0, kT0 + 1));
+    auto third = adapter.translate(addMsg(3, "B", 10, 10.0, kT0 + 2));
+    ASSERT_EQ(third.size(), 2u);
+    ASSERT_TRUE(std::holds_alternative<ObDeleteEvent>(third[0]));
+    const auto& del = std::get<ObDeleteEvent>(third[0]);
+    EXPECT_EQ(del.orderId, 7u);
+    EXPECT_EQ(del.symbol, "FLOW");
+    EXPECT_EQ(del.cause, MutationCause::Unknown);
+    EXPECT_EQ(del.tsNs, kMidnight + kT0 + 2);
+    EXPECT_TRUE(del.ungated);
+    EXPECT_FALSE(del.seq.has_value());
+    ASSERT_TRUE(std::holds_alternative<ObAddEvent>(third[1]));
+    EXPECT_EQ(std::get<ObAddEvent>(third[1]).orderId, 3u);
+
+    auto del7 = adapter.translate(JsonBuilder().str("type", "order_delete")
+        .uint("orderRef", 7).build());
+    EXPECT_TRUE(del7.empty());   // evicted: already gone from the book
+    auto del2 = adapter.translate(JsonBuilder().str("type", "order_delete")
+        .uint("orderRef", 2).build());
+    EXPECT_EQ(del2.size(), 1u);  // still tracked
+}
+
+TEST(ItchAdapterTest, EvictionOrderIsByAgeNotByLastTouch) {
+    // A partial fill does not refresh an order's age; a re-used ref does.
     ItchAdapter::Options o;
     o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
     o.maxTrackedOrders = 2;
@@ -809,18 +858,39 @@ TEST(ItchAdapterTest, EvictionEmitsNothing) {
 
     adapter.translate(addMsg(1, "B", 10, 10.0, kT0));
     adapter.translate(addMsg(2, "B", 10, 10.0, kT0));
-    auto third = adapter.translate(addMsg(3, "B", 10, 10.0, kT0));
-    ASSERT_EQ(third.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<ObAddEvent>(third[0]));
+    adapter.translate(JsonBuilder().str("type", "order_executed")
+        .uint("orderRef", 1).uint("shares", 4).build());   // 1 still oldest
+    auto ev = adapter.translate(addMsg(3, "B", 10, 10.0, kT0));
+    ASSERT_EQ(ev.size(), 2u);
+    EXPECT_EQ(std::get<ObDeleteEvent>(ev[0]).orderId, 1u);
 
-    // Exactly one of 1/2 was evicted: it now resolves to nothing.
-    size_t resolvable = 0;
-    for (uint64_t ref : {1u, 2u}) {
-        auto ev = adapter.translate(JsonBuilder().str("type", "order_delete")
-            .uint("orderRef", ref).build());
-        resolvable += ev.size();
-    }
-    EXPECT_EQ(resolvable, 1u);
+    // Re-adding tracked ref 2 makes it the youngest without evicting.
+    auto re = adapter.translate(addMsg(2, "B", 5, 10.0, kT0));
+    ASSERT_EQ(re.size(), 1u);
+    auto ev4 = adapter.translate(addMsg(4, "B", 10, 10.0, kT0));
+    ASSERT_EQ(ev4.size(), 2u);
+    EXPECT_EQ(std::get<ObDeleteEvent>(ev4[0]).orderId, 3u);
+}
+
+TEST(ItchAdapterTest, ReplaceAtCapStaysWithinCap) {
+    // The replace path tracks through the same capped insert: replacing at
+    // the cap is net-zero (delete old, add new) and evicts nothing.
+    ItchAdapter::Options o;
+    o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+    o.maxTrackedOrders = 2;
+    ItchAdapter adapter(std::move(o));
+
+    adapter.translate(addMsg(1, "B", 10, 10.0, kT0));
+    adapter.translate(addMsg(2, "B", 10, 10.0, kT0));
+    auto rep = adapter.translate(JsonBuilder().str("type", "order_replace")
+        .uint("origOrderRef", 1).uint("orderRef", 9).uint("shares", 10)
+        .num("price", 10.01).build());
+    ASSERT_EQ(rep.size(), 2u);   // delete 1 {Replace}, add 9 — no eviction
+    EXPECT_EQ(std::get<ObDeleteEvent>(rep[0]).cause, MutationCause::Replace);
+    // 9 is now the youngest, 2 the oldest.
+    auto ev = adapter.translate(addMsg(3, "B", 10, 10.0, kT0));
+    ASSERT_EQ(ev.size(), 2u);
+    EXPECT_EQ(std::get<ObDeleteEvent>(ev[0]).orderId, 2u);
 }
 
 // ---- epoch conversion ------------------------------------------------------

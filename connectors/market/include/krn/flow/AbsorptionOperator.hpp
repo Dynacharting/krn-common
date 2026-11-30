@@ -46,9 +46,10 @@ namespace krn::flow {
 //     field: a print at the best-bid price is absorbed by the bid, at the
 //     best-ask price by the ask (the book is never crossed, so at most one
 //     side matches). Only a locked book (bid == ask) falls back on the
-//     aggressor: Sell -> bid, Buy -> ask, Unknown -> not counted. This keeps
-//     P3 independent of ENC-1665 (feedsim's P side is the aggressor, real
-//     ITCH's is the resting side) everywhere but a locked book.
+//     aggressor: Sell -> bid, Buy -> ask, Unknown -> not counted. The ITCH
+//     adapter always gives a P print Aggressor::Unknown (ENC-1665: since
+//     07/14/2014 Nasdaq sends P's side as 'B' whatever the resting side), so
+//     a hidden print at a locked book is not counted.
 //   - NOT the print of a displayed execution (a bookNeutral trade WITH a
 //     restingOrderId, ITCH E): its shares are already counted from the
 //     Execution mutation on that order. Counting both would double E.

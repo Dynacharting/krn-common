@@ -734,3 +734,107 @@ TEST(OrderBookManagerTobTest, MutationFromADeltaHandlerOfTheSameSymbolThrows) {
   EXPECT_EQ(mgr->topOfBook("S").bid.size, 5u);
   delete mgr;
 }
+
+// ---------------------------------------------------------------------------
+// ENC-1657: overflowing ItchAdapter's tracking cap leaves the book and the
+// adapter's tracking consistent — every order resting on the book is one the
+// adapter can still resolve, so the ITCH deletes of the survivors empty it.
+// Before the fix, eviction dropped tracking only and the evicted orders
+// rested on the book forever.
+// ---------------------------------------------------------------------------
+TEST(IngressApplierTest, ItchTrackingCapOverflowLeavesNoOrphanOnBook) {
+  OrderBookManager mgr;
+  IngressApplier   applier{nullptr, &mgr};
+  ItchAdapter::Options o;
+  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+  o.maxTrackedOrders = 3;
+  ItchAdapter itch(std::move(o));
+  auto feed = [&](const std::string& m) {
+    auto f = itch.translate(m);
+    return applier.apply(f);
+  };
+  auto depth = [&] {
+    std::vector<std::pair<double, uint64_t>> b, a;
+    mgr.depthN("FLOW", 100, b, a);
+    uint64_t total = 0;
+    for (auto& [px, sz] : b) total += sz;
+    for (auto& [px, sz] : a) total += sz;
+    return total;
+  };
+
+  feed(R"({"type":"stock_directory","stockLocate":1,"stock":"FLOW    "})");
+  // Eight orders through a cap of three, both sides, a replace among them:
+  // five evictions, each applied to the book before the add that caused it.
+  const uint64_t sizes[] = {1, 2, 4, 8, 16, 32, 64, 128};
+  for (uint64_t ref = 1; ref <= 8; ++ref) {
+    const char* side = (ref % 2) ? "B" : "S";
+    const double px  = (ref % 2) ? 10.00 - 0.01 * double(ref) : 10.10 + 0.01 * double(ref);
+    feed(add(ref, side, sizes[ref - 1], px, kT0 + ref));
+  }
+  // Survivors 6, 7, 8 (32 + 64 + 128); replace 6 -> 60 at the cap: no eviction.
+  EXPECT_EQ(depth(), 32u + 64u + 128u);
+  feed(R"({"type":"order_replace","timestamp":)" + std::to_string(kT0 + 9) +
+       R"(,"origOrderRef":6,"orderRef":60,"shares":32,"price":10.50})");
+  EXPECT_EQ(depth(), 32u + 64u + 128u);
+  std::string why;
+  EXPECT_TRUE(mgr.assertInvariants("FLOW", &why)) << why;
+
+  // Deleting the evicted refs is a no-op; deleting the tracked ones empties
+  // the book — nothing the adapter forgot is left resting.
+  for (uint64_t ref : {1u, 2u, 3u, 4u, 5u, 6u}) {
+    EXPECT_EQ(feed(R"({"type":"order_delete","orderRef":)" + std::to_string(ref) + "}").applied, 0u)
+        << ref;
+  }
+  for (uint64_t ref : {7u, 8u, 60u}) {
+    EXPECT_EQ(feed(R"({"type":"order_delete","orderRef":)" + std::to_string(ref) + "}").applied, 1u)
+        << ref;
+  }
+  EXPECT_EQ(depth(), 0u);
+  EXPECT_FALSE(mgr.topOfBook("FLOW").bid.present);
+  EXPECT_FALSE(mgr.topOfBook("FLOW").ask.present);
+}
+
+// ENC-1657 review: on a seq-bearing feed the eviction delete rides in the
+// frame of the add that caused it, but it is not part of that message. Its
+// victim may be on another symbol, so it must neither decide the frame's seq
+// gate (charging the add's seq to the victim's symbol) nor be dropped with
+// the frame when the add's own symbol gaps.
+TEST(IngressApplierTest, ItchEvictionCrossSymbolDoesNotTakeTheSeqGate) {
+  OrderBookManager mgr;
+  IngressApplier   applier{nullptr, &mgr};
+  ItchAdapter::Options o;
+  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+  o.maxTrackedOrders = 1;
+  ItchAdapter itch(std::move(o));
+  auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };
+
+  EXPECT_FALSE(feed(R"({"type":"add_order","stock":"AAA","orderRef":1,"side":"B","shares":100,"price":10.0,"seq":1})").dropBook);
+  auto b = feed(R"({"type":"add_order","stock":"BBB","orderRef":2,"side":"B","shares":100,"price":10.0,"seq":1})");
+  EXPECT_FALSE(b.dropBook);
+  EXPECT_EQ(b.applied, 2u);                   // eviction delete + add
+  EXPECT_FALSE(mgr.isStale("AAA"));
+  EXPECT_FALSE(mgr.isStale("BBB"));
+  EXPECT_EQ(mgr.bestBidSize("AAA"), 0u);      // evicted order left the book
+  EXPECT_EQ(mgr.bestBidSize("BBB"), 100u);
+}
+
+TEST(IngressApplierTest, ItchEvictionAppliesEvenWhenItsFrameIsDropped) {
+  OrderBookManager mgr;
+  IngressApplier   applier{nullptr, &mgr};
+  ItchAdapter::Options o;
+  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
+  o.maxTrackedOrders = 2;
+  ItchAdapter itch(std::move(o));
+  auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };
+
+  feed(R"({"type":"add_order","stock":"AAA","orderRef":1,"side":"B","shares":100,"price":10.0,"seq":1})");
+  feed(R"({"type":"add_order","stock":"BBB","orderRef":2,"side":"B","shares":50,"price":10.0,"seq":1})");
+  // BBB gaps (1 -> 3): the add is dropped, but evicting AAA#1 still applies.
+  auto r = feed(R"({"type":"add_order","stock":"BBB","orderRef":3,"side":"B","shares":7,"price":10.0,"seq":3})");
+  EXPECT_TRUE(r.dropBook);
+  EXPECT_EQ(r.applied, 1u);                   // the eviction delete only
+  EXPECT_TRUE(mgr.isStale("BBB"));
+  EXPECT_FALSE(mgr.isStale("AAA"));
+  EXPECT_EQ(mgr.bestBidSize("AAA"), 0u);
+  EXPECT_EQ(mgr.bestBidSize("BBB"), 50u);
+}

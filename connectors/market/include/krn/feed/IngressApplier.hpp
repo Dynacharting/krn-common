@@ -27,7 +27,9 @@ namespace krn::feed {
 //   ObTickSizeEvent -> OrderBookManager::setTickSize
 //   ObResetEvent    -> OrderBookManager::onReset (+ IFlowObserver::onBookReset)
 // A frame whose seq gate says "drop" skips every Ob{Add,Update,Delete,Trade};
-// ticks, tick sizes and resets still apply (unchanged from WsFeedClient M7).
+// ticks, tick sizes and resets still apply (unchanged from WsFeedClient M7),
+// and so does an ObDeleteEvent marked `ungated` (an adapter's tracking-cap
+// eviction, ENC-1657: not part of the wire message).
 //
 // Observers: see IFlowObserver. With no observer registered the apply path
 // is the pre-ENC-1645 one (no TobChange is computed).
