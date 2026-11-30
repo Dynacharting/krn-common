@@ -29,12 +29,6 @@ struct UnattributedFill {
   bool        terminal = false;
 };
 
-// A resting level: side + tick index.
-struct OrderLevel {
-  Side  side = Side::Bid;
-  Price price{};
-};
-
 // One observed book event, resolved by FlowComponent before any operator
 // sees it: effective time (D6), the shadow order before/after, and the raw
 // observation. Valid only for the duration of the onEvent call.
