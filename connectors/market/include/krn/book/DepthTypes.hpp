@@ -62,4 +62,13 @@ struct DepthSnapshot {
     std::vector<std::pair<Price,uint64_t>> asks; // ordered best->worse
 };
 
+// DepthSnapshot in one ladder view, with each level's order count (ENC-1741).
+struct DepthView {
+    std::string symbol;
+    uint64_t seq = 0;     // same counter as deltas
+    uint32_t epoch = 0;   // from FeedState
+    std::vector<LevelView> bids; // ordered best->worse
+    std::vector<LevelView> asks; // ordered best->worse
+};
+
 } // namespace krn

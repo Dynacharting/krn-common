@@ -82,6 +82,23 @@ struct LevelSnapshotEntry {
     std::optional<uint32_t> orderCount;
 };
 
+// --------- Ladder views (ENC-1741) ---------
+// Which ladder a reader sees. PerOrder is the L3 ladder (built from orders),
+// Aggregated the L2 ladder (level summaries). Each falls back to the other
+// for a side it has no levels on, so a per-order reader of an L2-only feed
+// (the L8 fallback forEachLevel already makes) and an aggregated reader of an
+// L3-only feed both see the book.
+enum class LadderView : uint8_t { PerOrder = 0, Aggregated = 1 };
+
+// One level as a ladder view reports it. `orders` is the number of orders
+// resting at the level: counted on the L3 ladder, as the venue reported it on
+// the L2 ladder, and 0 when the venue gave no count (unknown).
+struct LevelView {
+    Price    price{};
+    uint64_t size   = 0;
+    uint32_t orders = 0;
+};
+
 // --------- OrderBook ---------
 class OrderBook {
 public:
@@ -129,6 +146,10 @@ public:
     // Depth helper (per-order ladder): iterate top-N price levels
     void forEachLevel(Side side, size_t n,
                       const std::function<void(Price, uint64_t)>& fn) const;
+
+    // Top-N levels of one side in `view`, best first, with order counts.
+    void forEachLevelView(Side side, size_t n, LadderView view,
+                          const std::function<void(const LevelView&)>& fn) const;
 
     // Invariants
     bool checkInvariants(std::string* whyNot = nullptr) const;

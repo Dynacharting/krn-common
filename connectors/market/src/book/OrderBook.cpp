@@ -208,6 +208,35 @@ void OrderBook::forEachLevel(Side side, size_t n,
     for (const auto& p : out) fn(p.first, p.second);
 }
 
+// ENC-1741: like forEachLevel, but in a chosen ladder and with order counts.
+// Collected under the lock, delivered after it (as forEachLevel does).
+void OrderBook::forEachLevelView(Side side, size_t n, LadderView view,
+                                 const std::function<void(const LevelView&)>& fn) const {
+    std::vector<LevelView> out;
+    {
+        std::scoped_lock lk(m_);
+        auto takePerOrder = [&](const auto& ladder) {
+            for (auto it = ladder.begin(); it != ladder.end() && out.size() < n; ++it)
+                out.push_back(LevelView{it->first, it->second.totalSize,
+                                        static_cast<uint32_t>(it->second.orders.size())});
+        };
+        auto takeAggregated = [&](const auto& ladder) {
+            for (auto it = ladder.begin(); it != ladder.end() && out.size() < n; ++it)
+                out.push_back(LevelView{it->first, it->second.totalSize, it->second.orderCount});
+        };
+        auto pick = [&](const auto& perOrder, const auto& aggregated) {
+            const bool usePerOrder = (view == LadderView::PerOrder)
+                                         ? !perOrder.empty()
+                                         : aggregated.empty();
+            if (usePerOrder) takePerOrder(perOrder);
+            else             takeAggregated(aggregated);
+        };
+        if (side == Side::Bid) pick(bids_, bidsAgg_);
+        else                   pick(asks_, asksAgg_);
+    }
+    for (const auto& l : out) fn(l);
+}
+
 // --------- Invariants ---------
 bool OrderBook::checkInvariants(std::string* whyNot) const {
     std::scoped_lock lk(m_);

@@ -550,6 +550,29 @@ DepthSnapshot OrderBookManager::buildSnapshot(const std::string& symbol, size_t 
     return snap;
 }
 
+DepthView OrderBookManager::buildDepthView(const std::string& symbol, size_t levels,
+                                           LadderView view) const {
+    DepthView out;
+    out.symbol = symbol;
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        auto it = feed_.find(symbol);
+        out.epoch = (it == feed_.end()) ? 0 : it->second.epoch;
+    }
+    {
+        std::lock_guard<std::mutex> lk(subsMx_);
+        auto it = pubSeq_.find(symbol);
+        out.seq = (it == pubSeq_.end()) ? 0 : it->second;
+    }
+
+    const OrderBook* b = findBook_(symbol);
+    if (b) {
+        b->forEachLevelView(Side::Bid, levels, view, [&](const LevelView& l){ out.bids.push_back(l); });
+        b->forEachLevelView(Side::Ask, levels, view, [&](const LevelView& l){ out.asks.push_back(l); });
+    }
+    return out;
+}
+
 // ---------- Admin / Observability ----------
 MetricsSnapshot OrderBookManager::getStats() const { return metrics_.snapshot(); }
 
