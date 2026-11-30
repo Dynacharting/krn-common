@@ -12,43 +12,38 @@ namespace krn::flow {
 // P4 — fleeting-order rate (SPEC 2026-11-17-order-flow-pipelines D5, Q3
 // settled: the ratio is the operator's own rolling series, no two-window join).
 //
-//   flow.fleeting.adds       Pushed  1 per new order (an add that is not a replace's add half)
-//   flow.fleeting.cancelled  Pushed  1 per fleeting order CHAIN, at its first young pull
-//   flow.fleeting.ratio      Pushed  fleeting chains / adds over the last flow.fleeting.window
+//   flow.fleeting.adds       Pushed  1 per add (every add is a new order, SPEC D11)
+//   flow.fleeting.cancelled  Pushed  1 per fleeting ORDER, at its first young pull
+//   flow.fleeting.ratio      Pushed  fleeting orders / adds over the last flow.fleeting.window
 //                                    adds, in [0, 1], published on every add — INCLUDING 0
 //                                    (a level, FlowPublisher::level), so a bucket's `last` is exact
 //
 // Rules:
-//   - An add counts only when it is a NEW order. The add half of a replace
-//     (ITCH U: add{replacesOrderId}) is not: a replace revises an existing
-//     order, and its pull already counts below. So no `adds`, no ratio push,
-//     no window slot for it.
+//   - Every add counts. An ITCH replace (U: delete{Replace} + add{replacesOrderId})
+//     is a cancel plus a new order (SPEC D11, as Databento normalizes it): its
+//     add half takes `adds`, a ratio push and a window slot, and its age starts
+//     at the U's tsNs. replacesOrderId is never read.
 //   - A fleeting cancel is a removal-by-pull of a KNOWN order whose age is
 //     < flow.fleeting.maxAgeNs (default 50 ms; strictly less). Age is the
-//     event's tsNs minus the order chain's originTsNs, so it survives
-//     replaces (a replace does not make an order young again). Counted:
-//     delete{Cancel}, delete{Replace} (an ITCH U's delete half), update{Cancel}
-//     to size 0, and update{Replace} (an MBO modify — the order is pulled and
-//     re-posted whatever its new size), and a duplicate-id add (review F2:
-//     delete-then-add — the displaced order is pulled; the add itself also
-//     counts as a new order). NOT counted: a partial cancel
+//     event's tsNs minus the order's own addTsNs. Counted: delete{Cancel},
+//     delete{Replace} (an ITCH U's delete half — judged on the OLD order's own
+//     age), update{Cancel} to size 0, update{Replace} (an MBO modify — the
+//     order is pulled and re-posted whatever its new size), and a duplicate-id
+//     add (review F2: delete-then-add — the displaced order is pulled; the add
+//     itself also counts as a new order). NOT counted: a partial cancel
 //     (update{Cancel} to a size > 0 — the order still rests), executions,
-//     cause Unknown, and any order whose age is unknown: resting before the
-//     shadow started (FlowEvent::orderUnknown), or a chain whose origin the
-//     shadow never saw (ShadowOrder::originKnown = false — its true age is
-//     larger than the one measurable, so a short measured age proves nothing).
-//   - ONCE PER CHAIN: the first such pull of an order chain marks it
-//     fleeting and publishes cancelled=1; later replaces and the final cancel
-//     of the same chain (originOrderId) never count again. The mark is
-//     charged to the ring slot of the chain's ORIGINATING add, so each slot is
-//     0 or 1 and the ratio stays in [0, 1].
-//   - The window is a ring of the last `window` new-order adds; slot = 1 when
-//     the chain that add started was marked fleeting. The ratio is (marked
-//     slots) / (adds in the ring); during warm-up the denominator is the adds
-//     seen so far. A chain marked after its add left the ring still counts in
+//     cause Unknown, and an order resting before the shadow started
+//     (FlowEvent::orderUnknown — its age is unknown).
+//   - ONCE PER ORDER: the first such pull of an order marks it fleeting and
+//     publishes cancelled=1; it is charged to the ring slot of that order's
+//     add, so each slot is 0 or 1 and the ratio stays in [0, 1].
+//   - The window is a ring of the last `window` adds; slot = 1 when the order
+//     that add created was marked fleeting. The ratio is (marked slots) /
+//     (adds in the ring); during warm-up the denominator is the adds seen so
+//     far. An order marked after its add left the ring still counts in
 //     `cancelled`, but not in the ratio.
-//   - Per-chain state lives only for chains younger than maxAgeNs (swept every
-//     1024 adds) and is dropped at the chain's terminal event and at a book
+//   - Per-order state lives only for orders younger than maxAgeNs (swept every
+//     1024 adds) and is dropped at the order's terminal event and at a book
 //     reset, so it is bounded by the adds within maxAgeNs.
 //   - A book reset keeps the ring: the rate is a statistic of the symbol's
 //     order flow, not of one book epoch (P5's size median is kept the same way).
@@ -60,7 +55,7 @@ public:
 
   // Is this event a fleeting cancel under `maxAgeNs`? (exposed for tests)
   static bool isFleetingCancel(const FlowEvent& ev, uint64_t maxAgeNs);
-  // Is this event a new order (an add that is not a replace's add half)?
+  // Is this event a new order? (every add — D11)
   static bool isNewOrder(const FlowEvent& ev);
 
   std::string_view name() const override { return "fleeting"; }
