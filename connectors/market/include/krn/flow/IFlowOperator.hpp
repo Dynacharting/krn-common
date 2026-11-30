@@ -52,8 +52,9 @@ struct FlowEvent {
   bool     exchangeTs = true;
 
   // Update/Delete: the event's cause. Trade: Execution when unattributed,
-  // Unknown otherwise. Add: Replace when it is a replace's add half, else
-  // Unknown.
+  // Unknown otherwise. Add: always Unknown — an ITCH replace's add half is a
+  // new order (SPEC D11). A delete{Replace} is the old order's cancel:
+  // operators treat cause Replace on a delete exactly as Cancel.
   feed::MutationCause cause = feed::MutationCause::Unknown;
   bool unattributed = false;   // a non-bookNeutral trade that consumed the book (D3)
   bool bookNeutral  = false;   // a print that mutated nothing (pre == post)
@@ -61,20 +62,13 @@ struct FlowEvent {
   // Add/Update/Delete: the order id. Trade: restingOrderId, or 0.
   uint64_t orderId = 0;
 
-  // The order as the shadow held it before this event. For an Add it is the
-  // replaced order (a replace's add half whose delete half the shadow saw),
-  // and `replacedTob` is that delete's TobChange — or, with `duplicateAdd`,
-  // the resting order of the same id that this add replaced. Empty otherwise.
+  // The order as the shadow held it before this event. For an Add it is set
+  // only with `duplicateAdd`: the resting order of the same id that this add
+  // replaced. Empty otherwise.
   std::optional<ShadowOrder> before;
-  std::optional<TobChange>   replacedTob;
-  // Add, replace's add half: where the replaced order rested — from `before`
-  // when the shadow knew it; for an order it never saw (review F3), the touch
-  // its delete half left, when that delete changed a touch. `replacedTob` is
-  // set in both cases; empty when the level cannot be told.
-  std::optional<OrderLevel>  replacedLevel;
   // Add of an id already resting (review F2): OrderBook::addImpl deletes the
   // old order and adds the new one at the back of its level. `before` is the
-  // old order; `after` starts a fresh history (no replace chain). When the
+  // old order; `after` starts a fresh history. When the
   // shadow never saw the old order, `before` is empty and `orderUnknown` is
   // set (detected from the TobChange, or a ghost of that id).
   bool duplicateAdd = false;

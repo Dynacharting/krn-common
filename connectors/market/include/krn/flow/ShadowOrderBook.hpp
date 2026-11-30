@@ -25,39 +25,16 @@ struct ShadowOrder {
   uint64_t addSize  = 0;     // shares at this id's add
   uint64_t addTsNs  = 0;     // effective time (D6) of this id's add
 
-  // Identity across replaces (ITCH U: delete{Replace} + add{replacesOrderId}).
-  // For an order with no replace history these equal orderId / addTsNs /
-  // addSize. When the add named a replaced order the shadow never saw,
-  // originKnown is false and origin* describe this id's own add.
-  uint64_t originOrderId = 0;
-  uint64_t originTsNs    = 0;
-  uint64_t originSize    = 0;
-  bool     originKnown   = true;
-  uint32_t replaces      = 0;   // replaces in the chain so far
-
-  // Shares that left this order chain, by cause, across replaces.
+  // Shares that left this order, by cause. An ITCH replace (U: delete{Replace}
+  // + add{replacesOrderId}) is a cancel of the old id plus a new order (SPEC
+  // D11): the old id's remaining shares are `cancelled` at its delete half, and
+  // the new id starts afresh — the shadow keeps no link between the two.
   uint64_t filled    = 0;   // MutationCause::Execution, incl. unattributed fills (FIFO, review F4)
-  uint64_t cancelled = 0;   // MutationCause::Cancel (a replace's shares move, they are not cancelled here)
+  uint64_t cancelled = 0;   // MutationCause::Cancel and Replace (D11)
 
   // TobChange::mutationSeq of the last event applied to this order (0 when
   // the feed path stamps none). An older observation never rolls it back.
   uint64_t mutationSeq = 0;
-};
-
-// The delete half of a replace, held until the add half arrives (the two are
-// adjacent in one frame for ITCH U). `tob` is the delete's own TobChange, so
-// an operator can ask "was the replaced order at the touch?" even when the
-// delete emptied that level.
-//
-// Review F3: the delete half of a replace of an order the shadow never saw is
-// held too. `orderKnown` is then false and `order` carries only orderId and,
-// when the delete's TobChange shows it left a touch (`levelKnown`), that
-// touch's side and price.
-struct ReplacedOrder {
-  ShadowOrder order;
-  TobChange   tob;
-  bool        orderKnown = true;
-  bool        levelKnown = true;   // order.side / order.price are meaningful
 };
 
 // Per-symbol shadow of the resting orders, keyed like OrderKey under the
@@ -131,9 +108,6 @@ public:
   bool        isGhost(uint64_t orderId) const { return ghosts_.count(orderId) != 0; }
   std::size_t ghostCount() const noexcept { return ghosts_.size(); }
 
-  // The most recent replace's delete half, until its add half consumed it.
-  const std::optional<ReplacedOrder>& pendingReplace() const noexcept { return pendingReplace_; }
-
 private:
   friend class FlowComponent;
 
@@ -180,7 +154,6 @@ private:
   std::unordered_map<LevelKey, Level, LevelKeyHash>          levels_;
   std::unordered_map<uint64_t, Queue::iterator>              pos_;
   std::unordered_map<uint64_t, Ghost>                        ghosts_;
-  std::optional<ReplacedOrder>                               pendingReplace_;
 };
 
 } // namespace krn::flow
