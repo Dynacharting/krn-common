@@ -109,6 +109,25 @@ void expectKey(const char* what, double want) {
                                 std::nullopt});
   expectKey("after a book-consuming trade", static_cast<double>(kT3 / kMs));
 
+  // An update (order 2 shrinks) stamps its tsNs.
+  const uint64_t kT4 = kT3 + 11 * kMs;
+  apply(krn::feed::ObUpdateEvent{kSym, 2, std::nullopt, uint64_t{3}, std::nullopt,
+                                 krn::feed::MutationCause::Cancel, kT4});
+  expectKey("after a timed update", static_cast<double>(kT4 / kMs));
+
+  // A print-only (bookNeutral) trade changes no book: no stamp.
+  apply(krn::feed::ObTradeEvent{kSym, 9.99, 1, krn::Aggressor::Sell, kT4 + 13 * kMs,
+                                /*bookNeutral=*/true, std::nullopt, std::nullopt,
+                                std::nullopt});
+  expectKey("after a bookNeutral print", static_cast<double>(kT4 / kMs));
+
+  // A reset makes the book stale; a timed add is then gated and changes
+  // nothing: no stamp. (A reset itself does not clear the time.)
+  apply(krn::feed::ObResetEvent{kSym, 2});
+  expectKey("after a reset", static_cast<double>(kT4 / kMs));
+  apply(addAt(3, 9.98, kT4 + 17 * kMs));
+  expectKey("after a stale-gated add", static_cast<double>(kT4 / kMs));
+
   pool.shutdown();
   std::fflush(stderr);
   std::_Exit(bad == 0 ? 0 : 1);

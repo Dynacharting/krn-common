@@ -6,11 +6,11 @@
 #include "krn/flow/FlowOperators.hpp"
 #include "krn/flow/SweepOperator.hpp"
 
+#include <boost/asio/io_context.hpp>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <functional>
-#include <thread>
 
 using namespace krn;
 using namespace krn::flowtest;
@@ -55,9 +55,10 @@ void seedDeep(Rig& r) {
 
 // A rig whose component runs `ops` instead of the default set. The rig's
 // recorders were registered for the default vocabulary, which includes P2.
-void useOperators(Rig& r, std::vector<std::unique_ptr<flow::IFlowOperator>> ops) {
+void useOperators(Rig& r, std::vector<std::unique_ptr<flow::IFlowOperator>> ops,
+                  boost::asio::io_context* io = nullptr) {
   r.flow = std::make_shared<flow::FlowComponent>(
-      flow::FlowComponent::Env{&r.dispatcher, &r.store, &r.mgr, nullptr}, std::move(ops));
+      flow::FlowComponent::Env{&r.dispatcher, &r.store, &r.mgr, io}, std::move(ops));
   r.attach();
 }
 
@@ -215,13 +216,19 @@ TEST(FlowSweepTest, OppositeSideExecutionsAtOneTs) {
 // Event time only (chart fill SPEC D-f, ENC-1767): a quiet symbol's run stays
 // open however long nothing arrives, because no wall clock or timer closes
 // it. The next timed event closes it, whatever its symbol.
+//
+// The component gets a real io_context and a 1 ms closeMs, which is exactly
+// what armed the old steady_timer: io.run_for() would run that timer and
+// close the run. Now nothing is ever scheduled, so run_for() finds no work.
 TEST(FlowSweepTest, AQuietRunClosesOnTheNextTimedData) {
+  boost::asio::io_context io;
   auto op = std::make_unique<Sweep>();
   Sweep* sw = op.get();
   std::vector<std::unique_ptr<flow::IFlowOperator>> ops;
   ops.push_back(std::move(op));
   Rig r(/*attach=*/false);
-  useOperators(r, std::move(ops));
+  useOperators(r, std::move(ops), &io);
+  ASSERT_TRUE(r.flow->configSource()->apply("sweep.closeMs", "1"));
   r.mgr.setTickSize(kOther, 0.01);
   seed(r);
   r.take();
@@ -229,7 +236,8 @@ TEST(FlowSweepTest, AQuietRunClosesOnTheNextTimedData) {
   r.frame({del(4, MutationCause::Execution, T1)});
   r.frame({del(5, MutationCause::Execution, T1)});
   EXPECT_EQ(sw->openSymbols(), 1u);
-  std::this_thread::sleep_for(std::chrono::milliseconds(120));   // > the old 50 ms closeMs
+  const std::size_t ran = io.run_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(ran, 0u) << "no timer was scheduled on the component's io_context";
   EXPECT_EQ(sweepOf(r.take()), M{}) << "no wall clock closes a run";
   EXPECT_EQ(sw->openSymbols(), 1u);
 
