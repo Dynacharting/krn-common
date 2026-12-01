@@ -209,10 +209,9 @@ std::vector<MboRecord> mboRowsFor(const VenueEvent& e, std::map<uint64_t, Restin
             break;
         }
     }
-    // The store does not order rows inside one (ts_event, provider_seq), except
-    // that a Replace's add must follow its delete in the venue's own order; keep
-    // that pair, shuffle everything else.
-    if (e.kind != VenueEvent::Replace) std::shuffle(rows.begin(), rows.end(), rng);
+    // The store does not order rows inside one (ts_event, provider_seq), so
+    // every message is shuffled, a Replace's delete and add included.
+    std::shuffle(rows.begin(), rows.end(), rng);
     return rows;
 }
 
@@ -545,6 +544,54 @@ TEST(RecordAdapterTest, DerivedTradeLeavesTheBookUnchanged) {
                                                   std::nullopt, std::nullopt}};
     rig.applier.apply(consuming);
     EXPECT_NE(bookOf(rig.mgr), before);
+}
+
+TEST(RecordAdapterTest, TwoExecutionsInOneMessagePairByPriceAndSize) {
+    Rig rig;
+    krn::data::SymbolTable symbols;
+    symbols.intern(kSym);
+    RecordAdapter adapter(rig.applier, symbols);
+    adapter.onMbo(row(RecordBookAction::Add, 7, RecordSide::Ask, 10001, 100, 1));
+    adapter.onMbo(row(RecordBookAction::Add, 8, RecordSide::Ask, 10002, 100, 2));
+    adapter.flush();
+
+    auto print = [](uint64_t orderId, int64_t cents, uint64_t size) {
+        MboRecord r = row(RecordBookAction::Trade, orderId, RecordSide::Ask, cents, size, 3);
+        r.aggressor = Aggressor::Buy;
+        return r;
+    };
+    // F rows first and in the opposite order from their T rows.
+    adapter.onMbo(print(8, 10002, 25));
+    adapter.onMbo(print(7, 10001, 60));
+    adapter.onMbo(print(0, 10001, 60));
+    adapter.onMbo(print(0, 10002, 25));
+    adapter.flush();
+
+    EXPECT_EQ(adapter.stats().trades, 2u);
+    EXPECT_EQ(adapter.stats().pairedFills, 2u);
+    std::vector<Observed> prints;
+    for (const auto& o : rig.rec->seen) if (o.kind == "print") prints.push_back(o);
+    ASSERT_EQ(prints.size(), 2u);
+    EXPECT_EQ(prints[0].size, 60u);
+    EXPECT_EQ(prints[0].resting, std::optional<uint64_t>(7));
+    EXPECT_EQ(prints[1].size, 25u);
+    EXPECT_EQ(prints[1].resting, std::optional<uint64_t>(8));
+}
+
+TEST(RecordAdapterTest, ReplaceAppliesDeleteBeforeAddWhateverTheRowOrder) {
+    Rig rig;
+    krn::data::SymbolTable symbols;
+    symbols.intern(kSym);
+    RecordAdapter adapter(rig.applier, symbols);
+    adapter.onMbo(row(RecordBookAction::Add, 7, RecordSide::Bid, 10000, 100, 1));
+    adapter.flush();
+    // The add of the new order comes back from the store before the delete.
+    adapter.onMbo(row(RecordBookAction::Add, 9, RecordSide::Bid, 9999, 50, 2));
+    adapter.onMbo(row(RecordBookAction::Delete, 7, RecordSide::Bid, 10000, 100, 2));
+    adapter.flush();
+    ASSERT_EQ(rig.rec->seen.size(), 3u);
+    EXPECT_EQ(rig.rec->seen[1].kind, "delete");
+    EXPECT_EQ(rig.rec->seen[2].kind, "add");
 }
 
 TEST(RecordAdapterTest, ExecutionTakenOffOnceThroughItsRemovalRow) {
