@@ -41,6 +41,7 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -109,8 +110,9 @@ public:
                engine::ComputeContext&) override {
     TickObs o;
     double v = 0.0;
-    if (f.tryGetNumber("bid", v)) o.bid = v;
-    if (f.tryGetNumber("ask", v)) o.ask = v;
+    // NaN is "this side was reported and is now unknown" (test 10).
+    if (f.tryGetNumber("bid", v) && !std::isnan(v)) o.bid = v;
+    if (f.tryGetNumber("ask", v) && !std::isnan(v)) o.ask = v;
     o.bookBid = obm_->bestBid(symbol);
     o.bookAsk = obm_->bestAsk(symbol);
     std::lock_guard<std::mutex> lk(mx_);
@@ -389,19 +391,21 @@ TEST(ItchAtomicsTest, BareSpreadCollidesWithTheBuiltinUnlessNamespaced) {
 //    The book quantizes each add with the symbol's tick size, so that size
 //    must be in force first: an order booked at the 1e-4 default and read at
 //    0.01 is 100x its price. The capture with its directory withheld, and
-//    with it moved to the end, must give the same bids as the capture itself.
+//    with it moved mid-stream, must give the same bids as the capture itself.
 TEST(ItchAtomicsTest, AddsBeforeTheStockDirectoryAreBookedAtTheRightPrice) {
   const auto lines = loadCapture();
   ASSERT_FALSE(lines.empty());
-  std::vector<std::string> noDir, dirLast;
+  std::vector<std::string> noDir, dirMid;
   std::string dir;
   for (const auto& l : lines) {
     if (typeOf(l) == "stock_directory") { dir = l; continue; }
     noDir.push_back(l);
   }
   ASSERT_FALSE(dir.empty()) << "capture has no stock_directory";
-  dirLast = noDir;
-  dirLast.insert(dirLast.begin() + static_cast<std::ptrdiff_t>(noDir.size() / 2), dir);
+  // dirMid is the regression case: adds booked before the directory arrives
+  // must not be re-read at its tick size. noDir checks the fix changes no bid.
+  dirMid = noDir;
+  dirMid.insert(dirMid.begin() + static_cast<std::ptrdiff_t>(noDir.size() / 2), dir);
 
   const auto bidsOf = [](const std::vector<std::string>& frames) {
     Harness h;
@@ -413,5 +417,82 @@ TEST(ItchAtomicsTest, AddsBeforeTheStockDirectoryAreBookedAtTheRightPrice) {
   const auto want = bidsOf(lines);
   ASSERT_GT(want.size(), 10u);
   EXPECT_EQ(bidsOf(noDir), want) << "directory withheld";
-  EXPECT_EQ(bidsOf(dirLast), want) << "directory mid-stream";
+  EXPECT_EQ(bidsOf(dirMid), want) << "directory mid-stream";
+}
+
+namespace {
+std::shared_ptr<rapidjson::Document> priceTick(double px) {
+  auto t = std::make_shared<rapidjson::Document>();
+  t->SetObject();
+  t->AddMember("lastPrice", px, t->GetAllocator());
+  return t;
+}
+bool isNaN(const AtomicStore& st, const char* sym, const char* f) {
+  auto v = st.get(sym, f);
+  return v && std::holds_alternative<double>(*v) && std::isnan(std::get<double>(*v));
+}
+} // namespace
+
+// 10. A side that had a price and then empties must not keep serving that
+//     price: AtomicStore cannot unset, so it becomes NaN (unknown, sent to
+//     clients as null), and so does spread. The other side stays current.
+TEST(ItchAtomicsTest, EmptiedSideBecomesUnknownNotItsLastPrice) {
+  Harness h;
+  {
+    std::vector<feed::FeedEvent> f;
+    f.push_back(feed::ObAddEvent{"EMP", 1, Side::Bid, 10.25, 100, 0});
+    f.push_back(feed::ObAddEvent{"EMP", 2, Side::Ask, 10.30, 100, 0});
+    f.push_back(feed::TickEvent{"EMP", priceTick(10.27)});
+    h.applier->apply(f);
+  }
+  ASSERT_TRUE(h.store.get("EMP", "bid").has_value());
+  {
+    std::vector<feed::FeedEvent> f;
+    f.push_back(feed::ObDeleteEvent{"EMP", 1});
+    f.push_back(feed::ObAddEvent{"EMP", 3, Side::Ask, 10.28, 100, 0});
+    f.push_back(feed::TickEvent{"EMP", priceTick(10.28)});
+    h.applier->apply(f);
+  }
+  h.pool.drain();
+  ASSERT_FALSE(h.obm.bestBid("EMP").has_value());
+  EXPECT_TRUE(isNaN(h.store, "EMP", "bid")) << "the emptied bid kept its last price";
+  EXPECT_TRUE(isNaN(h.store, "EMP", "spread")) << "spread mixes a live ask and a dead bid";
+  const auto ask = h.store.get("EMP", "ask");
+  ASSERT_TRUE(ask.has_value());
+  EXPECT_DOUBLE_EQ(std::get<double>(*ask), 10.28);
+
+  // Liquidity returns: the side is a price again.
+  {
+    std::vector<feed::FeedEvent> f;
+    f.push_back(feed::ObAddEvent{"EMP", 4, Side::Bid, 10.20, 100, 0});
+    f.push_back(feed::TickEvent{"EMP", priceTick(10.24)});
+    h.applier->apply(f);
+  }
+  h.pool.drain();
+  EXPECT_DOUBLE_EQ(std::get<double>(*h.store.get("EMP", "bid")), 10.20);
+  EXPECT_DOUBLE_EQ(std::get<double>(*h.store.get("EMP", "spread")), 10.28 - 10.20);
+}
+
+// 11. After a sequence gap the book is stale, so its pre-gap top must not be
+//     served as current: both sides and spread become NaN.
+TEST(ItchAtomicsTest, PreGapPriceIsNotServedAfterAGap) {
+  Harness h;
+  {
+    std::vector<feed::FeedEvent> f;
+    f.push_back(feed::ObAddEvent{"GAP", 1, Side::Bid, 20.00, 100, 0});
+    f.push_back(feed::ObAddEvent{"GAP", 2, Side::Ask, 20.10, 100, 0});
+    f.push_back(feed::TickEvent{"GAP", priceTick(20.05)});
+    h.applier->apply(f);
+  }
+  ASSERT_TRUE(h.store.get("GAP", "bid").has_value());
+  ASSERT_TRUE(h.obm.onSeq("GAP", 1));
+  ASSERT_FALSE(h.obm.onSeq("GAP", 5));
+  {
+    std::vector<feed::FeedEvent> f;
+    f.push_back(feed::TickEvent{"GAP", priceTick(25.00)});
+    h.applier->apply(f);
+  }
+  h.pool.drain();
+  for (const char* k : {"bid", "ask", "spread"})
+    EXPECT_TRUE(isNaN(h.store, "GAP", k)) << "`" << k << "` still serves the pre-gap value";
 }

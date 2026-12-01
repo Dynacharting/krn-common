@@ -7,6 +7,7 @@
 #include "krn/util/Metrics.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <exception>
 #include <type_traits>
 #include <utility>
@@ -124,21 +125,45 @@ void notifyAll(const ObserverList& obs, const FlowObservation& o) {
 // mutations before its TickEvent, so this is the top of book after the message
 // that produced the tick was applied.
 //
-// Absent stays absent. A side with no resting liquidity, a symbol with no
-// book, and a stale (gap-gated) book all inject nothing, so `bid`/`ask` stay
-// unset in the AtomicStore rather than reading 0 or a pre-gap price. A payload
+// Absent is never zero, and never a stale price. A side this applier has
+// never reported for the symbol injects nothing, so the atomic stays unset.
+// A side it has reported that is now empty, or whose book is stale
+// (gap-gated), injects NaN: AtomicStore cannot unset a key, so without it
+// the last price would keep being served as current. NaN is the connector's
+// "unknown" (the ob.* lane uses it for an empty side), it propagates into
+// `spread`, and the engine sends it to clients as JSON null.
+//
+// Both sides come from one topOfBook() read under the symbol's lock, so the
+// pair (and the spread) is never torn by another strand's mutation. A payload
 // that already carries `bid`/`ask` (a pre-aggregated source) is left alone.
-void IngressApplier::injectTopOfBook(TickEvent& e) const {
+void IngressApplier::injectTopOfBook(TickEvent& e) {
     if (!obManager_ || !e.payload || !e.payload->IsObject()) return;
-    if (obManager_->isStale(e.symbol)) return;
     auto& doc = *e.payload;
+    const bool wantBid = !doc.HasMember("bid");
+    const bool wantAsk = !doc.HasMember("ask");
+    if (!wantBid && !wantAsk) return;
+
+    const TopOfBook tob = obManager_->isStale(e.symbol)
+                              ? TopOfBook{}
+                              : obManager_->topOfBook(e.symbol);
+    auto it = reported_.find(e.symbol);
+    std::uint8_t seen = it == reported_.end() ? 0 : it->second;
+    const std::uint8_t before = seen;
+
     auto& alloc = doc.GetAllocator();
-    if (!doc.HasMember("bid")) {
-        if (auto b = obManager_->bestBid(e.symbol)) doc.AddMember("bid", *b, alloc);
-    }
-    if (!doc.HasMember("ask")) {
-        if (auto a = obManager_->bestAsk(e.symbol)) doc.AddMember("ask", *a, alloc);
-    }
+    auto put = [&](bool want, const char* key, const TobLevel& lv, std::uint8_t bit) {
+        if (!want) return;
+        if (lv.present) {
+            doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
+            seen |= bit;
+        } else if (seen & bit) {
+            doc.AddMember(rapidjson::StringRef(key),
+                          std::numeric_limits<double>::quiet_NaN(), alloc);
+        }
+    };
+    put(wantBid, "bid", tob.bid, kReportedBid);
+    put(wantAsk, "ask", tob.ask, kReportedAsk);
+    if (seen != before) reported_[e.symbol] = seen;
 }
 
 IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& frame,
