@@ -39,11 +39,38 @@ ALLOWLIST = [
         "file": "connectors/market/src/server/FeedServer.cpp",
         "lines": [
             "#include <boost/asio/steady_timer.hpp>",
+            "idleTimer_.expires_after(IDLE_TIMEOUT);",
             "boost::asio::steady_timer idleTimer_;",
         ],
         "why": "FeedSession's idle timeout closes a silent TCP feed connection. "
                "Transport liveness, not data: no value is computed from it "
                "(ENC-1767 manager ruling (b)).",
+    },
+    # The WebSocket feed client's transport timers. Same class as the
+    # FeedServer idle timeout under ruling (b): connection liveness, never a
+    # data value. Found by the ENC-1767 review once the gate scanned include/
+    # and timer expiries; listed per call site, like (b).
+    {
+        "file": "connectors/market/src/ws/WsFeedClient.cpp",
+        "lines": [
+            # TLS connect and TLS handshake (two sites), plain connect.
+            "beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));",
+            "beast::get_lowest_layer(*wss_).expires_after(std::chrono::seconds(30));",
+            "beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(30));",
+        ],
+        "why": "30 s connect/handshake timeouts on the feed socket. Transport "
+               "liveness, not data (ruling (b) applied per site).",
+    },
+    {
+        "file": "connectors/market/src/ws/WsFeedClient.cpp",
+        "lines": ["reconnectTimer_.expires_after(delay);"],
+        "why": "Reconnect backoff after a failed connect (ENC-1669). Transport "
+               "liveness, not data (ruling (b) applied per site).",
+    },
+    {
+        "file": "connectors/market/include/krn/market/WsFeedClient.hpp",
+        "lines": ["boost::asio::steady_timer reconnectTimer_;"],
+        "why": "The reconnect backoff timer's declaration (see WsFeedClient.cpp).",
     },
     {
         "file": "connectors/market/src/feed/ItchAdapter.cpp",
@@ -63,6 +90,11 @@ FORBIDDEN = [
     (re.compile(r"\bhigh_resolution_clock\b"), "std::chrono::high_resolution_clock"),
     (re.compile(r"\butc_clock\b|\btai_clock\b|\bgps_clock\b|\bfile_clock\b"), "a std::chrono clock"),
     (re.compile(r"\bsteadyNs\b"), "the steadyNs helper"),
+    # A clock reached without naming one: an alias (Clk::now()), a timer's
+    # clock_type, or arming / reading any timer.
+    (re.compile(r"\bnow\s*\("), "a now() call"),
+    (re.compile(r"\bclock_type\b"), "a timer's clock_type"),
+    (re.compile(r"\bexpires_(after|at|from_now)\s*\(|\bexpiry\s*\("), "a timer expiry"),
     (re.compile(r"\bwait_for\s*\("), "a timed wait (wait_for)"),
     (re.compile(r"\bwait_until\s*\("), "a timed wait (wait_until)"),
     (re.compile(r"\btry_lock_for\s*\(|\btry_lock_until\s*\("), "a timed lock"),
@@ -77,6 +109,7 @@ FORBIDDEN = [
 _STRIP = re.compile(
     r'//[^\n]*'
     r'|/\*.*?\*/'
+    r'|\b(?:u8|u|U|L)?R"([^()\\ \t\n]{0,16})\(.*?\)\1"'   # raw string literal
     r'|"(?:\\.|[^"\\\n])*"'
     r"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])'",
     re.S)
@@ -111,21 +144,22 @@ def violations(src):
 def judge(found, allowlist):
     """found: {relpath: [(n, what, line)]}. Returns (violations, stale)."""
     bad, stale = [], []
-    for entry in allowlist:
-        lines = found.get(entry["file"], [])
-        for want in entry["lines"]:
-            if not any(l == want for _, _, l in lines):
-                stale.append((entry["file"], want))
-    allowed = {(e["file"], l) for e in allowlist for l in e["lines"]}
+    # Each listed line is allowed exactly as many times as it is listed.
+    budget = {}
+    for e in allowlist:
+        for l in e["lines"]:
+            budget[(e["file"], l)] = budget.get((e["file"], l), 0) + 1
+    left = dict(budget)
     for rel, vs in sorted(found.items()):
-        seen = set()
         for n, what, line in vs:
             key = (rel, line)
-            # An allowlisted line is allowed once; a duplicate is a new use.
-            if key in allowed and key not in seen:
-                seen.add(key)
+            if left.get(key, 0) > 0:
+                left[key] -= 1
                 continue
-            bad.append((rel, n, what, line))
+            bad.append((rel, n, what, line))   # new use, or one copy too many
+    for (rel, line), n in sorted(left.items()):
+        if n > 0:
+            stale.append((rel, line))          # listed more often than it occurs
     return bad, stale
 
 
@@ -139,8 +173,17 @@ def selftest():
         "boost::asio::steady_timer t(ioc);",
         "#include <boost/asio/steady_timer.hpp>",
         "auto t = std::time(nullptr);",
+        # The review's bypasses (ENC-1767): an alias, a timer's clock, a timer
+        # expiry, and a clock hidden between two raw strings.
+        "auto t = probe::Clk::now();",
+        "auto t = decltype(FeedSession::idleTimer_)::clock_type{};",
+        "t_.expires_after(delay);",
+        "t_.expires_at(when); auto e = t_.expiry();",
+        'auto a = R"x(")x"; auto t = std::chrono::steady_clock::now(); auto b = "";',
     ]
     mustnot = [
+        'auto s = R"x(steady_clock::now() in a raw string)x";',
+        "TopOfBook t = mgr.tobNow(sym); auto k = known(x);",
         "// the system_clock used to drive this; steady_timer was here",
         "/* steady_clock */ int x = 0;",
         'log("wait_until( is gone");',
@@ -176,6 +219,17 @@ def selftest():
     _, stale = judge({}, allow)
     if stale != [("a.cpp", "boost::asio::steady_timer t_;")]:
         print("SELFTEST FAIL: stale allowlist entry not reported"); ok = False
+    # A line listed twice is allowed twice, and its third copy trips.
+    allow2 = [{"file": "a.cpp", "lines": ["t_.expires_after(d);", "t_.expires_after(d);"], "why": "t"}]
+    bad, stale = judge({"a.cpp": v("t_.expires_after(d);\nt_.expires_after(d);")}, allow2)
+    if bad or stale:
+        print("SELFTEST FAIL: a line listed twice rejected: %s %s" % (bad, stale)); ok = False
+    bad, _ = judge({"a.cpp": v("t_.expires_after(d);\nt_.expires_after(d);\nt_.expires_after(d);")}, allow2)
+    if len(bad) != 1:
+        print("SELFTEST FAIL: a third copy of a twice-listed line not caught"); ok = False
+    _, stale = judge({"a.cpp": v("t_.expires_after(d);")}, allow2)
+    if stale != [("a.cpp", "t_.expires_after(d);")]:
+        print("SELFTEST FAIL: a line listed twice but present once not reported stale"); ok = False
 
     print("selftest: " + ("ok" if ok else "FAILED"))
     return 0 if ok else 1
