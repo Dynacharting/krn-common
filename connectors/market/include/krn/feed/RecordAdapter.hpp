@@ -30,9 +30,11 @@ namespace krn::feed {
 // ONE VENUE MESSAGE = ONE FRAME. `book_events` rows that share (symbol,
 // ts_event, provider_seq) came from one venue message, as one ITCH message is
 // one live frame. `onMbo` buffers a message's rows and applies them as one
-// frame when the next message starts (or on `flush`). Within the frame the
-// order is the live ItchAdapter's: book mutations first, in record order, then
-// each execution's print, then its trade tick.
+// frame when the next message starts (or on `flush`). The store does not order
+// the rows of one message, so the frame imposes the live ItchAdapter's order:
+// book mutations first (Clear, TickSize, Delete, Update, Add; ties keep record
+// order, so a replace deletes before it adds), then each execution's print,
+// then its trade tick.
 //
 // MBO-DERIVED TRADES ARE BOOK-NEUTRAL (D-i). On MBO the book effect of an
 // execution arrives as its own Update/Delete row, so the derived ObTradeEvent
@@ -49,7 +51,11 @@ namespace krn::feed {
 // size, and the pair is one trade: aggressor from the T (else the F), resting
 // order from the F. An unpaired T or F is one trade on its own. A mutation of
 // the order an F names, in the same message, is cause Execution; every other
-// mutation is cause Unknown (a book_events row does not say why).
+// mutation is cause Unknown (a book_events row does not say why). Known
+// limits: if a venue's Cancel for a fill ever lands under a different
+// (ts_event, provider_seq) from its T/F, that removal is cause Unknown (the
+// book is still right); and an execution of an order the replay never saw
+// added still yields its trade tick, where live ItchAdapter drops it.
 //
 // REFUSED, COUNTED, NEVER GUESSED: an Add with no side (`RecordSide::None`) or
 // no price; a TickSize with no price; a record whose symbol id the table does

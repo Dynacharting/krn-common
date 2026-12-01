@@ -4,6 +4,7 @@
 
 #include <rapidjson/document.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -164,8 +165,31 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
         return false;
     };
 
-    // ---- Book mutations, in record order.
-    for (const auto& r : rows) {
+    // ---- Book mutations, in a fixed order. The store's sort key (ts_event,
+    // provider_seq) does not order the rows of one message, so record order
+    // is not the venue's: a replace's Delete and Add can come back either way
+    // round. Clear, then TickSize, then Delete, then Update, then Add (the
+    // live ItchAdapter's delete-before-add); ties keep record order.
+    auto rank = [](RecordBookAction a) {
+        switch (a) {
+            case RecordBookAction::Clear:    return 0;
+            case RecordBookAction::TickSize: return 1;
+            case RecordBookAction::Delete:   return 2;
+            case RecordBookAction::Update:   return 3;
+            case RecordBookAction::Add:      return 4;
+            case RecordBookAction::Trade:    return 5;
+        }
+        return 5;
+    };
+    std::vector<const MboRecord*> ordered;
+    ordered.reserve(rows.size());
+    for (const auto& r : rows) ordered.push_back(&r);
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [&](const MboRecord* a, const MboRecord* b) {
+                         return rank(a->action) < rank(b->action);
+                     });
+    for (const MboRecord* rp : ordered) {
+        const MboRecord& r = *rp;
         switch (r.action) {
             case RecordBookAction::Add: {
                 if (r.side == RecordSide::None) {
