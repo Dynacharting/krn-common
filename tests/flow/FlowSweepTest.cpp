@@ -6,8 +6,6 @@
 #include "krn/flow/FlowOperators.hpp"
 #include "krn/flow/SweepOperator.hpp"
 
-#include <boost/asio/executor_work_guard.hpp>
-#include <boost/asio/io_context.hpp>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -55,28 +53,11 @@ void seedDeep(Rig& r) {
   r.take();
 }
 
-// A fake receive clock and a captured scheduler for the close timer.
-struct FakeTimer {
-  uint64_t now = 1'000'000'000;
-  std::vector<std::pair<uint64_t, std::function<void()>>> pending;   // (delayNs, fire)
-  Sweep::Timing timing() {
-    return {[this] { return now; },
-            [this](uint64_t d, std::function<void()> f) { pending.emplace_back(d, std::move(f)); }};
-  }
-  // Run every pending callback (each may re-arm).
-  void fireAll() {
-    auto p = std::move(pending);
-    pending.clear();
-    for (auto& [d, f] : p) f();
-  }
-};
-
 // A rig whose component runs `ops` instead of the default set. The rig's
 // recorders were registered for the default vocabulary, which includes P2.
-void useOperators(Rig& r, std::vector<std::unique_ptr<flow::IFlowOperator>> ops,
-                  boost::asio::io_context* io = nullptr) {
+void useOperators(Rig& r, std::vector<std::unique_ptr<flow::IFlowOperator>> ops) {
   r.flow = std::make_shared<flow::FlowComponent>(
-      flow::FlowComponent::Env{&r.dispatcher, &r.store, &r.mgr, io}, std::move(ops));
+      flow::FlowComponent::Env{&r.dispatcher, &r.store, &r.mgr, nullptr}, std::move(ops));
   r.attach();
 }
 
@@ -231,129 +212,73 @@ TEST(FlowSweepTest, OppositeSideExecutionsAtOneTs) {
   EXPECT_DOUBLE_EQ(m.at(Sweep::kLevels), 4);
 }
 
-// A quiet symbol: nothing later arrives, so the closeMs timer closes the run.
-TEST(FlowSweepTest, TimerClosesAQuietSymbol) {
-  FakeTimer ft;
-  auto op = std::make_unique<Sweep>(ft.timing());
+// Event time only (chart fill SPEC D-f, ENC-1767): a quiet symbol's run stays
+// open however long nothing arrives, because no wall clock or timer closes
+// it. The next timed event closes it, whatever its symbol.
+TEST(FlowSweepTest, AQuietRunClosesOnTheNextTimedData) {
+  auto op = std::make_unique<Sweep>();
   Sweep* sw = op.get();
   std::vector<std::unique_ptr<flow::IFlowOperator>> ops;
   ops.push_back(std::move(op));
   Rig r(/*attach=*/false);
   useOperators(r, std::move(ops));
+  r.mgr.setTickSize(kOther, 0.01);
   seed(r);
   r.take();
 
   r.frame({del(4, MutationCause::Execution, T1)});
   r.frame({del(5, MutationCause::Execution, T1)});
-  ASSERT_EQ(ft.pending.size(), 1u) << "one timer, armed when the run opened";
-  EXPECT_EQ(ft.pending[0].first, 50'000'000u) << "flow.sweep.closeMs default 50 ms";
+  EXPECT_EQ(sw->openSymbols(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));   // > the old 50 ms closeMs
+  EXPECT_EQ(sweepOf(r.take()), M{}) << "no wall clock closes a run";
   EXPECT_EQ(sw->openSymbols(), 1u);
 
-  ft.now += 49'000'000;
-  ft.fireAll();
-  EXPECT_EQ(sweepOf(r.take()), M{}) << "not due yet";
-  ASSERT_EQ(ft.pending.size(), 1u) << "re-armed for the remainder";
-  EXPECT_EQ(ft.pending[0].first, 1'000'000u);
-
-  ft.now += 1'000'000;
-  ft.fireAll();
+  // Another symbol's event, much later in event time (a heartbeat-like tick).
+  r.frame({FeedEvent{feed::ObAddEvent{kOther, 77, Side::Bid, 5.00, 1, 0, std::nullopt,
+                                      T1 + 60'000'000'000ULL, std::nullopt}}});
   expectSweep(sweepOf(r.take()), 2, 80 * 10.01 + 300 * 10.02, 10.02, +1);
   EXPECT_EQ(sw->openSymbols(), 0u);
-  EXPECT_TRUE(ft.pending.empty()) << "nothing open, nothing armed";
-
-  r.frame({add(9, Side::Bid, 9.90, 1, T2)});
-  EXPECT_EQ(sweepOf(r.take()), M{}) << "the timer's close was the only one";
 }
 
-TEST(FlowSweepTest, CloseMsSetsTheTimerDelay) {
-  FakeTimer ft;
-  std::vector<std::unique_ptr<flow::IFlowOperator>> ops;
-  ops.push_back(std::make_unique<Sweep>(ft.timing()));
-  Rig r(/*attach=*/false);
-  useOperators(r, std::move(ops));
-  ASSERT_TRUE(r.flow->configSource()->apply("sweep.closeMs", "7"));
-  seed(r);
-  r.take();
-  r.frame({del(4, MutationCause::Execution, T1)});
-  ASSERT_EQ(ft.pending.size(), 1u);
-  EXPECT_EQ(ft.pending[0].first, 7'000'000u);
-  ft.now += 6'999'999;
-  ft.fireAll();
-  EXPECT_EQ(ft.pending.size(), 1u) << "1 ns early: still open, re-armed";
-  ft.now += 1;
-  ft.fireAll();
-  EXPECT_TRUE(ft.pending.empty());
-}
-
-// The production timer: a steady_timer on the component's io_context, with
-// flow.sweep.closeMs read from the flow namespace at start().
-TEST(FlowSweepTest, IoContextTimerClosesAfterCloseMs) {
-  boost::asio::io_context io;
-  Rig r(/*attach=*/false);
-  useOperators(r, flow::makeFlowOperators(), &io);
-  ASSERT_TRUE(r.flow->configSource()->apply("sweep.closeMs", "150"));
-  seed(r);
-  r.take();
-  const auto t0 = std::chrono::steady_clock::now();
-  r.frame({del(4, MutationCause::Execution, T1)});
-  r.frame({del(5, MutationCause::Execution, T1)});
-  EXPECT_EQ(sweepOf(r.take()), M{});
-  io.run_for(std::chrono::seconds(2));   // returns once the timer has fired and nothing re-armed
-  const auto waited = std::chrono::steady_clock::now() - t0;
-  expectSweep(sweepOf(r.take()), 2, 80 * 10.01 + 300 * 10.02, 10.02, +1);
-  EXPECT_GE(waited, std::chrono::milliseconds(150)) << "flow.sweep.closeMs, not the 50 ms default";
-  EXPECT_LT(waited, std::chrono::seconds(2));
-}
-
-// A component destroyed with its close timer pending: the timer fires into
-// nothing.
-TEST(FlowSweepTest, PendingTimerOutlivesTheComponent) {
-  boost::asio::io_context io;
-  {
+// flow.sweep.closeMs is still accepted, and changes nothing: two runs, one
+// with a 1 ms closeMs, close at the same event as with the default.
+TEST(FlowSweepTest, CloseMsHasNoEffectOnEventTime) {
+  for (const char* closeMs : {"1", "50"}) {
     Rig r(/*attach=*/false);
-    useOperators(r, flow::makeFlowOperators(), &io);
+    useOperators(r, flow::makeFlowOperators());
+    ASSERT_TRUE(r.flow->configSource()->apply("sweep.closeMs", closeMs));
     seed(r);
+    r.take();
     r.frame({del(4, MutationCause::Execution, T1)});
     r.frame({del(5, MutationCause::Execution, T1)});
-    r.reg->clear();
+    EXPECT_EQ(sweepOf(r.take()), M{}) << "closeMs=" << closeMs;
+    r.frame({add(9, Side::Bid, 9.90, 1, T2)});
+    expectSweep(sweepOf(r.take()), 2, 80 * 10.01 + 300 * 10.02, 10.02, +1);
   }
-  io.run_for(std::chrono::seconds(1));
-  SUCCEED();
 }
 
-// ~FlowComponent -> shutdown() cancels the pending close timer while another
-// thread is running the io_context: the cancelled handler returns on
-// operation_aborted without touching the destroyed operator or component
-// (clean under ASan), nothing is published, and the io_context is left with
-// no work at once — not after closeMs.
-TEST(FlowSweepTest, ShutdownCancelsThePendingTimerWhileIoRuns) {
-  boost::asio::io_context io;
-  auto guard = boost::asio::make_work_guard(io);
-  std::thread runner([&] { io.run(); });
+// A component destroyed with a run open: nothing is published, nothing is
+// left behind to fire (there is no timer).
+TEST(FlowSweepTest, ComponentDestroyedWithAnOpenRun) {
   std::size_t published = 0;
   {
     Rig r(/*attach=*/false);
-    useOperators(r, flow::makeFlowOperators(), &io);
-    ASSERT_TRUE(r.flow->configSource()->apply("sweep.closeMs", "5000"));
+    useOperators(r, flow::makeFlowOperators());
     seed(r);
     r.take();
     r.frame({del(4, MutationCause::Execution, T1)});
     r.frame({del(5, MutationCause::Execution, T1)});
     r.reg->clear();
-    r.flow.reset();   // ~FlowComponent with the timer pending, io running
+    r.flow.reset();
     published = sweepOf(r.take()).size();
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  guard.reset();
-  runner.join();   // returns once no work is left: the cancelled timer is gone
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2))
-      << "the timer was not cancelled: run() waited for closeMs";
-  EXPECT_EQ(published, 0u) << "a run cut off by shutdown is not published";
+  EXPECT_EQ(published, 0u) << "a run cut off by destruction is not published";
 }
 
-// D6: tsNs == 0 falls back on the receive clock, which is distinct per event —
-// so a fallback execution is an aggressive event of its own (one level).
-TEST(FlowSweepTest, ReceiveClockExecutionsAreTheirOwnRun) {
+// D6: tsNs == 0 is an untimed event, a data gap with no receive-clock
+// fallback (ENC-1767) — so an untimed execution is an aggressive event of its
+// own (one level).
+TEST(FlowSweepTest, UntimedExecutionsAreTheirOwnRun) {
   Rig r;
   seed(r);
   r.take();
@@ -364,8 +289,8 @@ TEST(FlowSweepTest, ReceiveClockExecutionsAreTheirOwnRun) {
   EXPECT_EQ(sweepOf(r.take()), M{}) << "no shared instant, so no two-level run";
   EXPECT_EQ(r.stored("flow.meta.ts_source"), 0);
 
-  // A fallback event of the SAME symbol ends an exchange-time run (it is a
-  // different instant).
+  // An untimed event of the SAME symbol ends an exchange-time run (it is not
+  // the run's instant).
   Rig q;
   seedDeep(q);
   q.frame({del(4, MutationCause::Execution, T1)});
@@ -374,7 +299,7 @@ TEST(FlowSweepTest, ReceiveClockExecutionsAreTheirOwnRun) {
   expectSweep(sweepOf(q.take()), 2, 80 * 10.01 + 300 * 10.02, 10.02, +1);
 }
 
-TEST(FlowSweepTest, ReceiveClockWithMinLevelsOnePublishesEachExecution) {
+TEST(FlowSweepTest, UntimedWithMinLevelsOnePublishesEachExecution) {
   Rig r(/*attach=*/false);
   useOperators(r, flow::makeFlowOperators());
   ASSERT_TRUE(r.flow->configSource()->apply("sweep.minLevels", "1"));
@@ -440,14 +365,13 @@ TEST(FlowSweepTest, SideIsPublishedAfterPxAndNotional) {
   }
 }
 
-// D6 + onBeforeEvent: a receive-clock (tsNs == 0) event of ANOTHER symbol is
-// not "later" than an exchange-time run, even when that exchange time is
-// numerically small (a feed stamping ns since midnight) — the steady clock
-// it is replaced with is not comparable with it.
-TEST(FlowSweepTest, ReceiveClockEventOfAnotherSymbolClosesNothing) {
+// D6 + onBeforeEvent: an untimed (tsNs == 0) event of ANOTHER symbol is not
+// "later" than an exchange-time run, even when that exchange time is
+// numerically small (a feed stamping ns since midnight): it carries no time.
+TEST(FlowSweepTest, UntimedEventOfAnotherSymbolClosesNothing) {
   Rig r;
   r.mgr.setTickSize(kOther, 0.01);
-  constexpr uint64_t kSmall = 5'000;   // far below any steady_clock reading
+  constexpr uint64_t kSmall = 5'000;
   r.frame({add(1, Side::Ask, 10.01, 10, kSmall - 1)});
   r.frame({add(2, Side::Ask, 10.02, 10, kSmall - 1)});
   r.frame({add(3, Side::Ask, 10.03, 10, kSmall - 1)});
@@ -471,23 +395,22 @@ public:
 };
 } // namespace
 
-// The timer runs outside FlowComponent's try/catch: a throwing publish is
-// caught there, and the run is closed (not retried forever).
-TEST(FlowSweepTest, TimerSurvivesAThrowingListener) {
-  FakeTimer ft;
-  auto op = std::make_unique<Sweep>(ft.timing());
+// A throwing listener during a cross-symbol close (onBeforeEventTimed): the
+// throw is contained, and the run is closed, not retried forever.
+TEST(FlowSweepTest, CrossSymbolCloseSurvivesAThrowingListener) {
+  auto op = std::make_unique<Sweep>();
   Sweep* sw = op.get();
   std::vector<std::unique_ptr<flow::IFlowOperator>> ops;
   ops.push_back(std::move(op));
   Rig r(/*attach=*/false);
   useOperators(r, std::move(ops));
+  r.mgr.setTickSize(kOther, 0.01);
   auto boom = std::make_shared<ThrowingNode>();
   r.dispatcher.registerListener(kSym, Sweep::kLevels, boom);
   seed(r);
   r.frame({del(4, MutationCause::Execution, T1)});
   r.frame({del(5, MutationCause::Execution, T1)});
-  ft.now += 50'000'000;
-  EXPECT_NO_THROW(ft.fireAll());
+  EXPECT_NO_THROW(r.frame({FeedEvent{feed::ObAddEvent{kOther, 77, Side::Bid, 5.00, 1, 0,
+                                                      std::nullopt, T2, std::nullopt}}}));
   EXPECT_EQ(sw->openSymbols(), 0u);
-  EXPECT_TRUE(ft.pending.empty()) << "closed, so nothing re-armed";
 }
