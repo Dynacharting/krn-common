@@ -397,7 +397,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   }
 
   // Symbol admitted — now safe to publish the base atomics.
-  if (hasBid) ctx.store->set(symbol, "bid", bid);
+  if (hasBid && bid > 0.0) ctx.store->set(symbol, "bid", bid);
   if (hasAsk) ctx.store->set(symbol, "ask", ask);
   if (hasBid && hasAsk) ctx.store->set(symbol, "spread", ask - bid);
   if (tsNs > 0) ctx.store->set(symbol, "timestamp", std::to_string(tsNs));

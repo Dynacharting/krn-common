@@ -134,7 +134,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) const {
     auto& doc = *e.payload;
     auto& alloc = doc.GetAllocator();
     if (!doc.HasMember("bid")) {
-        { auto b = obManager_->bestBid(e.symbol); doc.AddMember("bid", b.value_or(0.0), alloc); }
+        if (auto b = obManager_->bestBid(e.symbol)) doc.AddMember("bid", *b, alloc);
     }
     if (!doc.HasMember("ask")) {
         if (auto a = obManager_->bestAsk(e.symbol)) doc.AddMember("ask", *a, alloc);
