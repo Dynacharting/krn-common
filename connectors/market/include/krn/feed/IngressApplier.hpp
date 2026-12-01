@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <memory>
 #include <vector>
 
@@ -71,7 +74,13 @@ public:
 
 private:
     // Adds the book's best bid/ask to a tick payload missing them (ENC-1817).
-    void injectTopOfBook(TickEvent& e) const;
+    void injectTopOfBook(TickEvent& e);
+
+    // Sides this applier has injected a price for, per symbol, so a side that
+    // empties is reported as NaN rather than left at its last price.
+    static constexpr std::uint8_t kReportedBid = 1;
+    static constexpr std::uint8_t kReportedAsk = 2;
+    std::unordered_map<std::string, std::uint8_t> reported_;
 
     Dispatcher*                           dispatcher_;
     OrderBookManager*                     obManager_;
