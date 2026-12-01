@@ -110,8 +110,9 @@ public:
                engine::ComputeContext&) override {
     TickObs o;
     double v = 0.0;
-    if (f.tryGetNumber("bid", v)) o.bid = v;
-    if (f.tryGetNumber("ask", v)) o.ask = v;
+    // NaN is "this side was reported and is now unknown" (test 10).
+    if (f.tryGetNumber("bid", v) && !std::isnan(v)) o.bid = v;
+    if (f.tryGetNumber("ask", v) && !std::isnan(v)) o.ask = v;
     o.bookBid = obm_->bestBid(symbol);
     o.bookAsk = obm_->bestAsk(symbol);
     std::lock_guard<std::mutex> lk(mx_);
