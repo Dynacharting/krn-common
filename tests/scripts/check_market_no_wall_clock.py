@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """ENC-1767 / chart fill SPEC D-f: the market plugin reads no wall clock.
 
-Gate: no source under connectors/market/src names a clock, a timed wait or a
-timer, except the call sites in ALLOWLIST below, each pinned by its file and
-its exact code line. Any new clock use anywhere in that tree trips the gate,
-including a second use in an allowlisted file. An allowlist entry that no
-longer matches anything also fails, so the list cannot rot.
+Gate: no source under connectors/market/src or connectors/market/include names
+a clock, a timed wait, a timer, a timer expiry, a timer's clock_type or a
+now() call, except the call sites in ALLOWLIST below, each pinned by its file
+and its exact code line. Any new clock use anywhere in those trees trips the
+gate, including another copy of an allowlisted line (each listed line is
+allowed exactly as many times as it is listed). An allowlist line that no
+longer occurs as often as listed also fails, so the list cannot rot.
 
-Comments and string literals are stripped first, so prose that explains the
-rule does not trip it; code does. The matcher follows krn's
-tools/check_no_wall_clock.py (ENC-1761), plus `steadyNs`, the helper name the
-ticket's grep named.
+Comments and string literals (raw strings included) are stripped first, so
+prose that explains the rule does not trip it; code does. The matcher follows
+krn's tools/check_no_wall_clock.py (ENC-1761), plus `steadyNs` (the helper
+the ticket's grep named) and the indirect forms an adversarial review used to
+slip past a name-only match: a clock alias (Clk::now()), a timer's
+clock_type, and timer expiries.
 
 Exit 0 pass, 1 violation (or a stale allowlist entry), 2 could not run (no
 sources found: a gate that scans nothing must not pass). `--selftest` runs the
@@ -24,7 +28,7 @@ import os
 import re
 import sys
 
-SCAN_DIRS = ("connectors/market/src",)
+SCAN_DIRS = ("connectors/market/src", "connectors/market/include")
 EXTS = (".cpp", ".hpp", ".h", ".cc")
 
 # Each entry is ONE call site: a file, the exact stripped code lines that make
