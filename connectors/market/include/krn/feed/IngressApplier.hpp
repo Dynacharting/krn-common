@@ -70,6 +70,9 @@ public:
     OrderBookManager* orderBooks() const noexcept { return obManager_; }
 
 private:
+    // Adds the book's best bid/ask to a tick payload missing them (ENC-1817).
+    void injectTopOfBook(TickEvent& e) const;
+
     Dispatcher*                           dispatcher_;
     OrderBookManager*                     obManager_;
     std::shared_ptr<FlowObserverRegistry> observers_;
