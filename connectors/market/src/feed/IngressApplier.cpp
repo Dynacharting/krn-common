@@ -130,7 +130,6 @@ void notifyAll(const ObserverList& obs, const FlowObservation& o) {
 // that already carries `bid`/`ask` (a pre-aggregated source) is left alone.
 void IngressApplier::injectTopOfBook(TickEvent& e) const {
     if (!obManager_ || !e.payload || !e.payload->IsObject()) return;
-    if (obManager_->isStale(e.symbol)) return;
     auto& doc = *e.payload;
     auto& alloc = doc.GetAllocator();
     if (!doc.HasMember("bid")) {
