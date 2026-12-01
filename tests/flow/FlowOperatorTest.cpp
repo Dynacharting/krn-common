@@ -249,8 +249,9 @@ TEST(FlowOperatorTest, UnknownCauseIsNeitherFilledNorCancelled) {
   EXPECT_EQ(r.stored("flow.meta.unknown_cause"), 1);
 }
 
-// D6: exchange time when present, else the receive clock, flagged.
-TEST(FlowOperatorTest, TimeSourceFallsBackToTheReceiveClock) {
+// D6: exchange time when present. An event without one is a data gap, flagged
+// — never stamped from a receive clock (chart fill SPEC D-f, ENC-1767).
+TEST(FlowOperatorTest, UntimedEventIsFlaggedNotClocked) {
   Rig r;
   r.frame({add(1, Side::Bid, 10.00, 100, kTs)});
   EXPECT_EQ(r.stored("flow.meta.ts_source"), 0);
@@ -259,7 +260,7 @@ TEST(FlowOperatorTest, TimeSourceFallsBackToTheReceiveClock) {
   r.flow->withSymbol(kSym, *r.flow->operators().front(), [&](flow::FlowContext& ctx) {
     const auto* o = ctx.shadow.find(2);
     ASSERT_NE(o, nullptr);
-    EXPECT_GT(o->addTsNs, 0u) << "the fallback stamps a monotonic receive time";
+    EXPECT_EQ(o->addTsNs, 0u) << "no receive-clock fallback: the order has no time";
   });
   r.frame({add(3, Side::Bid, 10.00, 100, kTs)});
   EXPECT_EQ(r.stored("flow.meta.ts_source"), 0);
@@ -840,6 +841,6 @@ TEST(FlowOperatorTest, OnBeforeEventTimedCarriesTheTimeSource) {
   ASSERT_EQ(seen.size(), 2u);
   EXPECT_EQ(seen[0], (std::pair<uint64_t, bool>{kTs, true}));
   EXPECT_FALSE(seen[1].second);
-  EXPECT_GT(seen[1].first, 0u) << "the receive-clock fallback";
+  EXPECT_EQ(seen[1].first, 0u) << "untimed: no receive-clock fallback (ENC-1767)";
   EXPECT_EQ(legacy, 2);
 }

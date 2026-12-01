@@ -34,7 +34,7 @@ namespace krn::flow {
 // operator in registration order under the symbol's own mutex.
 //
 // Core keys it publishes itself (all Stored, AtomicAccessor-only):
-//   flow.meta.ts_source      0 = exchange tsNs, 1 = receive-clock fallback (D6); last event
+//   flow.meta.ts_source      0 = exchange tsNs, 1 = untimed event, a data gap (D6; no wall clock, ENC-1767); last event
 //   flow.meta.unattributed   count of unattributed executions (D3)
 //   flow.meta.unknown_order  count of update/delete events (and duplicate-id adds) on orders the shadow never saw
 //   flow.meta.unknown_cause  count of update/delete events with MutationCause::Unknown
@@ -92,7 +92,9 @@ public:
   const std::vector<std::unique_ptr<IFlowOperator>>& operators() const noexcept { return ops_; }
 
   // Run `fn` for `op` on `symbol` under that symbol's mutex (ctx.event null).
-  // For operator timers and cross-symbol closes (P2). Returns false when the
+  // For cross-symbol closes (P2). No shipped operator uses a timer, and a
+  // data operator must not (chart fill SPEC D-f, ENC-1767); the timer rules
+  // below stay as the component's safety contract. Returns false when the
   // symbol has never been seen, `op` is not one of this component's, or the
   // component is being destroyed.
   //
