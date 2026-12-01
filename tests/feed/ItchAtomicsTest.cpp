@@ -445,7 +445,7 @@ TEST(ItchAtomicsTest, EmptiedSideBecomesUnknownNotItsLastPrice) {
   ASSERT_TRUE(h.store.get("EMP", "bid").has_value());
   {
     std::vector<feed::FeedEvent> f;
-    f.push_back(feed::ObDeleteEvent{"EMP", 1});
+    { feed::ObDeleteEvent d{}; d.symbol = "EMP"; d.orderId = 1; f.push_back(d); }
     f.push_back(addEv("EMP", 3, Side::Ask, 10.28));
     f.push_back(feed::TickEvent{"EMP", priceTick(10.28)});
     h.applier->apply(f);
