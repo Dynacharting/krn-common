@@ -59,8 +59,12 @@ namespace krn::flow {
 //     published as far as it got).
 // That is all: time advances only on data, never on a wall clock or a timer
 // (chart fill SPEC D-f, ENC-1767). A quiet market's open run closes on the
-// next timed event of any symbol on the component; if the source sends none,
-// that is a data gap (P1), closed by joining a heartbeat source, not here.
+// next timed event of any symbol on the component (with a strictly later
+// tsNs). That includes a session's last run, and a run whose tsNs is far
+// ahead of the others' (a corrupt stamp, or a second ingress on another time
+// base): it stays open until data passes it. If the source sends nothing
+// more, that is a data gap (P1), closed by joining a heartbeat source, not
+// here.
 // flow.sweep.closeMs is deprecated: still accepted, warned once, no effect. Any later event
 // already closes a run before closeMs of event time could pass.
 // The two resting sides are separate runs: executions on both sides at one

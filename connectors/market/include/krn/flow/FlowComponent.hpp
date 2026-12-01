@@ -92,7 +92,9 @@ public:
   const std::vector<std::unique_ptr<IFlowOperator>>& operators() const noexcept { return ops_; }
 
   // Run `fn` for `op` on `symbol` under that symbol's mutex (ctx.event null).
-  // For operator timers and cross-symbol closes (P2). Returns false when the
+  // For cross-symbol closes (P2). No shipped operator uses a timer, and a
+  // data operator must not (chart fill SPEC D-f, ENC-1767); the timer rules
+  // below stay as the component's safety contract. Returns false when the
   // symbol has never been seen, `op` is not one of this component's, or the
   // component is being destroyed.
   //
