@@ -338,7 +338,15 @@ history (parameters from `Config.ta*`):
   no `bollinger_middle`/`bollinger_width` and no `bb.*` keys)
 - `volatility_rank`
 
-All bare keys are **Listener-subscribable**.
+Not every bare key pushes to a Listener. `Dispatcher::onTick` notifies a
+Listener for a numeric **payload member** of that name, and `MarketTA` notifies
+the TA results above. So `lastPrice`, `volume`, `bid` and `ask` push (on ITCH,
+`bid`/`ask` are put on the tick by `IngressApplier`, ENC-1817). `spread` is not
+a payload member: a Listener on bare `spread` receives the FunctionMap builtin
+`spread` over the symbol's other subscribed fields, not `ask - bid`, and makes
+that builtin overwrite the stored quote spread unless `atomicKeyNamespaceByField`
+is on. Read the quote spread with an `AtomicAccessor` on `spread` (clocked by
+`lastPrice`) instead.
 
 ## `ob.*` vocabulary
 
