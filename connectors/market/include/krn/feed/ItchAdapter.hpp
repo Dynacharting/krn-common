@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace krn::feed {
 
@@ -83,6 +84,9 @@ public:
 
     static constexpr uint64_t kNsPerDay = 86'400ULL * 1'000'000'000ULL;
 
+    /// The tick size ITCH symbols are booked at (NASDAQ equities: $0.01).
+    static constexpr double kItchTickSize = 0.01;
+
 private:
     // ---- ITCH message handlers (each appends to `out`) ----
     void routeStockDirectory(const rapidjson::Value& doc, std::vector<FeedEvent>& out);
@@ -139,6 +143,10 @@ private:
     /// every flow operator already treats Unknown as "neither" (counted in
     /// flow.meta.unknown_cause). Metric: feed_ws.itch_order_evicted.
     static constexpr std::size_t kMaxTrackedOrders = 1'000'000;
+    /// Symbols whose tick size has been emitted (ENC-1817): the first add of
+    /// a symbol seen before its stock_directory emits it first.
+    std::unordered_set<std::string> tickSized_;
+
     std::unordered_map<uint64_t, OrderState> orders_;
     std::list<uint64_t> age_;   // tracked refs, oldest first
 

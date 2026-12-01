@@ -384,12 +384,3 @@ TEST(ItchAtomicsTest, BareSpreadCollidesWithTheBuiltinUnlessNamespaced) {
         << "the builtin did not move to `lastPrice.spread`";
   }
 }
-
-TEST(ItchAtomicsTest, TmpAddBeforeDirectory) {
-  Harness h;
-  h.feed({R"({"orderRef":1,"price":"121.0400","shares":100,"side":"B","stock":"BLITZ","stockLocate":28,"timestamp":45284765608047,"type":"add_order"})",
-          R"({"financialStatus":"N","marketCategory":"Q","roundLotSize":100,"roundLotsOnly":"N","stock":"BLITZ","stockLocate":28,"timestamp":45284765608048,"type":"stock_directory"})"});
-  auto b = h.obm.bestBid("BLITZ");
-  ASSERT_TRUE(b.has_value());
-  printf("bestBid after add-then-directory: %.4f\n", *b);
-}
