@@ -251,7 +251,8 @@ void ItchAdapter::routeStockDirectory(const rapidjson::Value& doc,
     locateToSymbol_[locate] = stock;
 
     // NASDAQ uses $0.01 tick size for all equities
-    out.push_back(ObTickSizeEvent{stock, 0.01});
+    out.push_back(ObTickSizeEvent{stock, kItchTickSize});
+    tickSized_.insert(stock);
 
     KRN_METRIC_HIT("feed_ws.stock_directory");
 
@@ -289,6 +290,14 @@ void ItchAdapter::routeAddOrder(const rapidjson::Value& doc,
 
     const char* sideStr = doc["side"].GetString();
     Side side = (sideStr[0] == 'B') ? Side::Bid : Side::Ask;
+
+    // ENC-1817: the book quantizes this add with the symbol's tick size, so
+    // that size must be in force before the add, not only once its
+    // stock_directory arrives. The hosted feed can deliver a symbol's live
+    // adds before its directory, and an order stored at the 1e-4 default and
+    // read back at 0.01 is 100x its price.
+    if (tickSized_.insert(stock).second)
+        out.push_back(ObTickSizeEvent{stock, kItchTickSize});
 
     // Track order state for executed/cancel messages (may evict the oldest
     // tracked order into `out` first — M4 / ENC-1657, see track()).

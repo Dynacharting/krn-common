@@ -384,3 +384,34 @@ TEST(ItchAtomicsTest, BareSpreadCollidesWithTheBuiltinUnlessNamespaced) {
         << "the builtin did not move to `lastPrice.spread`";
   }
 }
+
+// 9. The hosted feed can deliver a symbol's adds before its stock_directory.
+//    The book quantizes each add with the symbol's tick size, so that size
+//    must be in force first: an order booked at the 1e-4 default and read at
+//    0.01 is 100x its price. The capture with its directory withheld, and
+//    with it moved to the end, must give the same bids as the capture itself.
+TEST(ItchAtomicsTest, AddsBeforeTheStockDirectoryAreBookedAtTheRightPrice) {
+  const auto lines = loadCapture();
+  ASSERT_FALSE(lines.empty());
+  std::vector<std::string> noDir, dirLast;
+  std::string dir;
+  for (const auto& l : lines) {
+    if (typeOf(l) == "stock_directory") { dir = l; continue; }
+    noDir.push_back(l);
+  }
+  ASSERT_FALSE(dir.empty()) << "capture has no stock_directory";
+  dirLast = noDir;
+  dirLast.insert(dirLast.begin() + static_cast<std::ptrdiff_t>(noDir.size() / 2), dir);
+
+  const auto bidsOf = [](const std::vector<std::string>& frames) {
+    Harness h;
+    h.feed(frames);
+    std::vector<std::optional<double>> out;
+    for (const auto& o : h.tap->snapshot()) out.push_back(o.bid);
+    return out;
+  };
+  const auto want = bidsOf(lines);
+  ASSERT_GT(want.size(), 10u);
+  EXPECT_EQ(bidsOf(noDir), want) << "directory withheld";
+  EXPECT_EQ(bidsOf(dirLast), want) << "directory mid-stream";
+}
