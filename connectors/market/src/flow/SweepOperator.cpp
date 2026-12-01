@@ -1,19 +1,12 @@
 #include "krn/flow/SweepOperator.hpp"
 
 #include <algorithm>
-#include <chrono>
-#include <exception>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/steady_timer.hpp>
-
 #include "krn/flow/FlowComponent.hpp"
-#include "krn/util/Logger.hpp"
-#include "krn/util/Metrics.hpp"
 
 namespace krn::flow {
 
@@ -24,11 +17,6 @@ const std::string SweepOperator::kSide     = "flow.sweep.side";
 const std::string SweepOperator::kCount    = "flow.sweep.count";
 
 namespace {
-
-uint64_t steadyNs() {
-  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 
 // One execution, as P2 needs it.
 struct Exec {
@@ -62,16 +50,9 @@ struct Run {
 struct SweepState final : OperatorState {
   Run      runs[2];          // [0] resting bid (sell aggressor), [1] resting ask (buy aggressor)
   uint64_t tsNs     = 0;     // the open runs' shared exchange tsNs
-  uint64_t dueNs    = 0;     // receive clock at which the timer closes them
   uint64_t nextSeq  = 0;
   bool anyOpen() const { return runs[0].open || runs[1].open; }
 };
-
-void timerFailed(const char* what) {
-  KRN_METRIC_HIT("flow.operator_error");
-  util::logger().log(util::LogLevel::Warn, "flow.operator.exception",
-                     {{"operator", std::string("sweep")}, {"err", what}});
-}
 
 int sideIndex(Side s) { return s == Side::Bid ? 0 : 1; }
 
@@ -137,29 +118,6 @@ void publishIfSweep(const FlowContext& ctx, const Run& r, Side resting, uint32_t
 
 } // namespace
 
-SweepOperator::SweepOperator() = default;
-
-SweepOperator::SweepOperator(Timing timing) : injected_(true), timing_(std::move(timing)) {}
-
-SweepOperator::~SweepOperator() { shutdown(); }
-
-// ~FlowComponent calls this after it stopped accepting withSymbol calls and
-// before it destroys any operator. Idempotent. Waits for a running timer
-// close (Life::mu), then cancels the pending timer: its handler then sees
-// operation_aborted and returns without touching this operator.
-void SweepOperator::shutdown() {
-  {
-    std::lock_guard<std::mutex> lk(life_->mu);
-    life_->alive = false;
-  }
-  std::lock_guard<std::mutex> lk(mu_);
-  shut_ = true;
-  if (cancelTimer_) {
-    cancelTimer_();
-    cancelTimer_ = nullptr;
-  }
-}
-
 std::vector<FlowKey> SweepOperator::keys() const {
   return {{kLevels, Publication::Pushed}, {kNotional, Publication::Pushed},
           {kPx, Publication::Pushed},     {kSide, Publication::Pushed},
@@ -169,28 +127,6 @@ std::vector<FlowKey> SweepOperator::keys() const {
 void SweepOperator::configure(const FlowConfig& cfg, FlowComponent& component) {
   component_ = &component;
   minLevels_ = cfg.sweepMinLevels;
-  closeNs_   = cfg.sweepCloseMs * 1'000'000ULL;
-  if (injected_) {
-    if (!timing_.now) timing_.now = steadyNs;
-    return;
-  }
-  timing_.now = steadyNs;
-  if (boost::asio::io_context* io = component.io()) {
-    // Called under mu_ (armLocked_), which also guards cancelTimer_. The
-    // handler owns the timer; cancelTimer_ reaches it weakly.
-    timing_.schedule = [this, io](uint64_t delayNs, std::function<void()> fire) {
-      auto t = std::make_shared<boost::asio::steady_timer>(*io, std::chrono::nanoseconds(delayNs));
-      t->async_wait([t, fire = std::move(fire)](const boost::system::error_code& ec) {
-        // Cancelled by shutdown(): the operator and the component may be
-        // gone. Touch nothing.
-        if (ec == boost::asio::error::operation_aborted) return;
-        if (!ec) fire();
-      });
-      cancelTimer_ = [w = std::weak_ptr<boost::asio::steady_timer>(t)] {
-        if (auto live = w.lock()) live->cancel();
-      };
-    };
-  }
 }
 
 std::unique_ptr<OperatorState> SweepOperator::makeState() const {
@@ -200,19 +136,6 @@ std::unique_ptr<OperatorState> SweepOperator::makeState() const {
 std::size_t SweepOperator::openSymbols() const {
   std::lock_guard<std::mutex> lk(mu_);
   return open_.size();
-}
-
-// Under mu_.
-void SweepOperator::armLocked_(uint64_t delayNs) {
-  if (armed_ || shut_ || !timing_.schedule) return;
-  armed_ = true;
-  std::weak_ptr<Life> w = life_;
-  timing_.schedule(delayNs, [w, this] {
-    auto life = w.lock();
-    if (!life) return;
-    std::lock_guard<std::mutex> lk(life->mu);
-    if (life->alive) fireTimer();
-  });
 }
 
 // Under the symbol's mutex.
@@ -238,15 +161,15 @@ void SweepOperator::closeAll_(FlowContext& ctx) {
 
 void SweepOperator::onBeforeEventTimed(const std::string& /*symbol*/, uint64_t tsNs,
                                        bool exchangeTs) {
-  // A receive-clock time is not comparable with exchange time: it closes no
-  // other symbol's run (its own symbol's closes in onEvent).
+  // An untimed event (a data gap) carries no instant: it closes no other
+  // symbol's run (its own symbol's closes in onEvent).
   if (!exchangeTs) return;
   if (openCount_.load(std::memory_order_acquire) == 0 || !component_) return;
   std::vector<std::string> due;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& [sym, o] : open_)
-      if (tsNs > o.tsNs) due.push_back(sym);
+    for (const auto& [sym, runTs] : open_)
+      if (tsNs > runTs) due.push_back(sym);
   }
   for (const auto& sym : due) {
     component_->withSymbol(sym, *this, [&](FlowContext& ctx) {
@@ -256,47 +179,17 @@ void SweepOperator::onBeforeEventTimed(const std::string& /*symbol*/, uint64_t t
   }
 }
 
-void SweepOperator::fireTimer() {
-  if (!component_) return;
-  const uint64_t now = timing_.now();
-  std::vector<std::string> due;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& [sym, o] : open_)
-      if (o.dueNs <= now) due.push_back(sym);
-  }
-  // Outside FlowComponent's own try/catch: a throwing publish must neither
-  // escape io_context::run() nor leave the timer disarmed.
-  for (const auto& sym : due) {
-    try {
-      component_->withSymbol(sym, *this, [&](FlowContext& ctx) {
-        auto& st = ctx.stateAs<SweepState>();
-        if (st.anyOpen() && st.dueNs <= now) closeAll_(ctx);
-      });
-    }
-    catch (const std::exception& ex) { timerFailed(ex.what()); }
-    catch (...) { timerFailed("unknown"); }
-  }
-  std::lock_guard<std::mutex> lk(mu_);
-  armed_ = false;
-  cancelTimer_ = nullptr;   // this one has fired
-  if (open_.empty()) return;
-  uint64_t next = UINT64_MAX;
-  for (const auto& [sym, o] : open_) next = std::min(next, o.dueNs);
-  armLocked_(next > now ? next - now : 0);
-}
-
 void SweepOperator::onEvent(FlowContext& ctx) {
   const FlowEvent& ev = *ctx.event;
   auto& st = ctx.stateAs<SweepState>();
   // A different instant ends the aggressive event (also covers an earlier
-  // tsNs, which onBeforeEvent leaves alone, and every receive-clock event).
+  // tsNs, which onBeforeEvent leaves alone, and every untimed event).
   if (st.anyOpen() && (!ev.exchangeTs || ev.tsNs != st.tsNs)) closeAll_(ctx);
 
   Exec x;
   if (!execution(ev, x)) return;
 
-  if (!ev.exchangeTs) {   // D6 fallback: an aggressive event of its own
+  if (!ev.exchangeTs) {   // D6: an untimed event is an aggressive event of its own
     Run one;
     one.add(x);
     publishIfSweep(ctx, one, x.resting, minLevels_);
@@ -309,12 +202,10 @@ void SweepOperator::onEvent(FlowContext& ctx) {
     r.open = true;
     r.seq  = st.nextSeq++;
     if (first) {
-      st.tsNs  = ev.tsNs;
-      st.dueNs = timing_.now() + closeNs_;
+      st.tsNs = ev.tsNs;
       std::lock_guard<std::mutex> lk(mu_);
-      if (open_.emplace(ctx.symbol, Open{st.tsNs, st.dueNs}).second)
+      if (open_.emplace(ctx.symbol, st.tsNs).second)
         openCount_.fetch_add(1, std::memory_order_release);
-      armLocked_(closeNs_);
     }
   }
   r.add(x);
