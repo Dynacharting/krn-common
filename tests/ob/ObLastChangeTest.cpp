@@ -104,7 +104,9 @@ void expectKey(const char* what, double want) {
 
   // A book-consuming trade stamps its own timestampNs.
   const uint64_t kT3 = kT2 + 7 * kMs;
-  apply(krn::feed::ObTradeEvent{kSym, 9.99, 4, krn::Aggressor::Sell, kT3});
+  apply(krn::feed::ObTradeEvent{kSym, 9.99, 4, krn::Aggressor::Sell, kT3,
+                                /*bookNeutral=*/false, std::nullopt, std::nullopt,
+                                std::nullopt});
   expectKey("after a book-consuming trade", static_cast<double>(kT3 / kMs));
 
   pool.shutdown();
