@@ -39,7 +39,10 @@ public:
     // Record the event time of a change just applied to `symbol`'s book. The
     // ingress path calls it after each mutation that changed the book; a
     // zero (untimed) event leaves the last known time in place. A reset does
-    // not clear it.
+    // not clear it. It is the LAST applied change's time, not the maximum: a
+    // reordered, earlier-stamped event moves it back. It is stamped just after
+    // the mutation, under feedMx_ rather than the book's lock, so a capture
+    // between the two sees the new book with the previous time.
     void noteChangeTime(const std::string& symbol, uint64_t tsNs);
     void onReset(const std::string& symbol, uint32_t newEpoch);
     bool isStale(const std::string& symbol) const;

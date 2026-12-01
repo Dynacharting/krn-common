@@ -163,8 +163,10 @@ public:
 
   // Once, at FlowComponent::start() (or lazily on the first event), with the
   // flow.* config as dispatched (D7) — read your own fields here. `component`
-  // stays valid for the operator's lifetime: keep it for withSymbol() and
-  // io() (e.g. a sweep close timer).
+  // stays valid for the operator's lifetime: keep it for withSymbol() (e.g. a
+  // sweep's cross-symbol close). No operator may arm a timer on io() to
+  // close or publish anything: time advances only on data (chart fill SPEC
+  // D-f, ENC-1767).
   virtual void configure(const FlowConfig& /*cfg*/, FlowComponent& /*component*/) {}
 
   // Fresh per-symbol state (null = stateless).
