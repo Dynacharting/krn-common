@@ -344,19 +344,29 @@ TEST(ItchAtomicsTest, TimestampStaysAbsentWithoutADataDate) {
 }
 
 // 8. Known defect, pinned: bare `spread` collides with the FunctionMap builtin
-//    of the same name. Once any Listener exists on the symbol,
-//    Dispatcher::computeAndStoreAtomics overwrites the quote spread with a
-//    reducer over the subscribed field's history. The mitigation,
-//    atomicKeyNamespaceByField, keeps bare `spread` as the quote spread.
+//    of the same name. A Listener on bare `spread`, with any subscribed field
+//    the tick carries (here `lastPrice`), makes
+//    Dispatcher::computeAndStoreAtomics compute the builtin over that field's
+//    history and set() it under bare `spread`, after MarketTickComputer wrote
+//    `ask - bid`. The mitigation, atomicKeyNamespaceByField, stores the builtin
+//    as `lastPrice.spread` and leaves bare `spread` as the quote spread.
+//    Without a `spread` subscriber the builtin is not computed (ENC-792/M10).
 TEST(ItchAtomicsTest, BareSpreadCollidesWithTheBuiltinUnlessNamespaced) {
   const auto lines = loadCapture();
   ASSERT_FALSE(lines.empty());
+  const auto subscribe = [](Harness& h) {
+    auto onPrice  = std::make_shared<RecordingNode>();
+    auto onSpread = std::make_shared<RecordingNode>();
+    h.dispatcher->registerListener(kSymbol, "lastPrice", onPrice);
+    h.dispatcher->registerListener(kSymbol, "spread", onSpread);
+    return std::make_pair(onPrice, onSpread);
+  };
   {
     Harness h;
-    auto node = std::make_shared<RecordingNode>();
-    h.dispatcher->registerListener(kSymbol, "lastPrice", node);
+    auto [onPrice, onSpread] = subscribe(h);
     h.feed(lines);
-    ASSERT_GT(node->count(), 0) << "the Listener never fired";
+    ASSERT_GT(onPrice->count(), 0) << "the Listener never fired";
+    ASSERT_GT(onSpread->count(), 0) << "the builtin was never computed";
     const auto bid = h.num("bid"), ask = h.num("ask"), spr = h.num("spread");
     ASSERT_TRUE(bid && ask && spr);
     EXPECT_NE(*spr, *ask - *bid)
@@ -364,10 +374,9 @@ TEST(ItchAtomicsTest, BareSpreadCollidesWithTheBuiltinUnlessNamespaced) {
   }
   {
     Harness h(/*namespaceByField=*/true);
-    auto node = std::make_shared<RecordingNode>();
-    h.dispatcher->registerListener(kSymbol, "lastPrice", node);
+    auto [onPrice, onSpread] = subscribe(h);
     h.feed(lines);
-    ASSERT_GT(node->count(), 0);
+    ASSERT_GT(onPrice->count(), 0);
     const auto bid = h.num("bid"), ask = h.num("ask"), spr = h.num("spread");
     ASSERT_TRUE(bid && ask && spr);
     EXPECT_DOUBLE_EQ(*spr, *ask - *bid);
