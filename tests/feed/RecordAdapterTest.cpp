@@ -639,11 +639,26 @@ TEST(RecordAdapterTest, ClearAndTickSizeRows) {
     adapter.flush();
     EXPECT_DOUBLE_EQ(rig.mgr.getTickSize(kSym), 0.01);
     EXPECT_FALSE(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.empty());
+    // A Clear is krn-data's mirror of ObResetEvent, and it does what a live
+    // reset does: new epoch, book stale until a resync. It does NOT empty the
+    // book, and replay sends no snapshot (SPEC D-u), so later mutations are
+    // gated. Pinned so the day this changes (ENC-1757 owns the book's own
+    // rebuild) is a visible decision, not a silent one.
     MboRecord clear = row(RecordBookAction::Clear, 0, RecordSide::None, 0, 0, 3);
     clear.epoch = 1;
     adapter.onMbo(clear);
     adapter.flush();
-    EXPECT_TRUE(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.empty());
+    EXPECT_TRUE(rig.mgr.isStale(kSym));
+    EXPECT_EQ(rig.mgr.getFeedState(kSym).epoch, 1u);
+    adapter.onMbo(row(RecordBookAction::Add, 2, RecordSide::Bid, 9999, 10, 4));
+    adapter.flush();
+    EXPECT_EQ(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.size(), 1u)
+        << "the Add after a Clear is gated while the book is stale";
+    // Trade ticks are never gated: an MBO-derived-trades tree still fills.
+    MboRecord t = row(RecordBookAction::Trade, 0, RecordSide::None, 10000, 5, 5);
+    adapter.onMbo(t);
+    adapter.flush();
+    EXPECT_EQ(rig.ticks.size(), 2u);
 }
 
 TEST(RecordAdapterTest, TradesRowIsAPrintAndATickNeverABookChange) {
