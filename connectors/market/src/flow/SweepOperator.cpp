@@ -145,7 +145,7 @@ void SweepOperator::closeAll_(FlowContext& ctx) {
   int first = 0, second = 1;
   if (st.runs[1].open && (!st.runs[0].open || st.runs[1].seq < st.runs[0].seq)) std::swap(first, second);
   // Take the runs out and forget the symbol BEFORE publishing, so a throwing
-  // publish cannot leave a run open (to be re-closed, and re-armed, forever).
+  // publish cannot leave a run open (to be re-closed forever).
   Run closing[2] = {std::move(st.runs[first]), std::move(st.runs[second])};
   st.runs[0].clear();
   st.runs[1].clear();

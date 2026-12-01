@@ -55,43 +55,26 @@ namespace krn::flow {
 //   - in onBeforeEventTimed, on the first event of ANY symbol with a LATER
 //     exchange tsNs. It does not say which ingress an event came from, so "later"
 //     is judged across all ingress sources of the component;
-//   - after flow.sweep.closeMs (default 50) on the receive clock since the
-//     run opened, on an io_context timer, so a quiet symbol does not publish
-//     late. With no io_context (a bare test rig) there is no timer;
 //   - on a book reset of its symbol (the executions were observed; the run is
 //     published as far as it got).
+// That is all: time advances only on data, never on a wall clock or a timer
+// (chart fill SPEC D-f, ENC-1767). A quiet market's open run closes on the
+// next timed event of any symbol on the component; if the source sends none,
+// that is a data gap (P1), closed by joining a heartbeat source, not here.
+// flow.sweep.closeMs is still accepted and has no effect: any later event
+// already closes a run before closeMs of event time could pass.
 // The two resting sides are separate runs: executions on both sides at one
 // tsNs are two aggressive events, and interleaving does not break either.
 //
-// tsNs == 0 (D6 receive-clock fallback): there is no exchange instant to
-// share — the fallback clock is distinct per event — so such an execution is
-// an aggressive event of its own: one level, published at once only when
+// tsNs == 0 (D6; an untimed event is a data gap, with no receive-clock
+// fallback): there is no instant to share, so such an execution is an
+// aggressive event of its own: one level, published at once only when
 // flow.sweep.minLevels is 1. It closes its own symbol's open run (a different
-// instant), but never another symbol's: a receive-clock time is not
-// comparable with exchange time, so only the closeMs timer closes those.
-// onBeforeEventTimed's `exchangeTs` says which clock a time is on.
-//
-// Shutdown: shutdown() (called by ~FlowComponent before any operator is
-// destroyed, and by this destructor) waits for a running timer close and
-// cancels the pending timer; a cancelled handler returns on
-// operation_aborted without touching the operator or the component.
+// instant), but never another symbol's: it carries no time to compare.
+// onBeforeEventTimed's `exchangeTs` says whether a time is present.
 class SweepOperator final : public IFlowOperator {
 public:
   static const std::string kLevels, kNotional, kPx, kSide, kCount;
-
-  // The receive clock (ns) and the close-timer scheduler. `schedule(delayNs,
-  // fire)` must call `fire` later, never inline. Null `schedule` = no timer.
-  struct Timing {
-    std::function<uint64_t()>                                   now;
-    std::function<void(uint64_t delayNs, std::function<void()>)> schedule;
-  };
-
-  // Production: steady_clock, and a steady_timer on component.io() (none when
-  // it is null), installed at configure().
-  SweepOperator();
-  // Tests: inject both (a fake clock and a captured scheduler).
-  explicit SweepOperator(Timing timing);
-  ~SweepOperator() override;
 
   std::string_view name() const override { return "sweep"; }
   std::vector<FlowKey> keys() const override;
@@ -100,44 +83,22 @@ public:
   void onBeforeEventTimed(const std::string& symbol, uint64_t tsNs, bool exchangeTs) override;
   void onEvent(FlowContext& ctx) override;
   void onReset(FlowContext& ctx) override;
-  void shutdown() override;
-
-  // Close every run whose closeMs has elapsed on the receive clock. What the
-  // scheduled timer runs; public for tests.
-  void fireTimer();
 
   // Symbols with an open run (diagnostics, tests).
   std::size_t openSymbols() const;
 
 private:
-  struct Open {
-    uint64_t tsNs  = 0;   // the run's exchange tsNs
-    uint64_t dueNs = 0;   // receive clock at which the timer closes it
-  };
-  struct Life {
-    std::mutex mu;
-    bool       alive = true;
-  };
-
   void closeAll_(FlowContext& ctx);
-  void armLocked_(uint64_t delayNs);
 
-  bool                   injected_ = false;
-  Timing                 timing_;
   FlowComponent*         component_ = nullptr;
   uint32_t               minLevels_ = 2;
-  uint64_t               closeNs_   = 50'000'000;
 
   // Symbols with an open run. Lock order: a symbol's mutex, then mu_ — never
-  // the reverse (onBeforeEventTimed and fireTimer drop mu_ before withSymbol).
-  mutable std::mutex                    mu_;
-  std::unordered_map<std::string, Open> open_;
-  std::atomic<std::size_t>              openCount_{0};
-  bool                                  armed_ = false;
-  bool                                  shut_  = false;
-  std::function<void()>                 cancelTimer_;   // cancels the armed production timer
-
-  std::shared_ptr<Life> life_ = std::make_shared<Life>();
+  // the reverse (onBeforeEventTimed drops mu_ before withSymbol). The value
+  // is the run's exchange tsNs.
+  mutable std::mutex                        mu_;
+  std::unordered_map<std::string, uint64_t> open_;
+  std::atomic<std::size_t>                  openCount_{0};
 };
 
 } // namespace krn::flow
