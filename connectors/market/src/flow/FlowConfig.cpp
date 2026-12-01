@@ -1,5 +1,6 @@
 #include "krn/flow/FlowConfig.hpp"
 
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -61,6 +62,16 @@ bool applyFlowConfigKey(FlowConfig& c, std::string_view tail, std::string_view v
   if (!ok) {
     util::logger().log(util::LogLevel::Warn, "flow.config.invalid",
                        {{"key", "flow." + std::string(tail)}, {"value", std::string(value)}});
+  } else if (tail == "sweep.closeMs") {
+    // Deprecated (ENC-1767): sweeps close on event time only, and any later
+    // event closes a run before closeMs could pass, so the key has no effect.
+    // Still accepted so existing configs load; warned once per process.
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
+      util::logger().log(util::LogLevel::Warn, "flow.config.deprecated",
+                         {{"key", "flow.sweep.closeMs"},
+                          {"reason", "no effect: sweeps close on event time (ENC-1767)"}});
+    }
   }
   return true;
 }

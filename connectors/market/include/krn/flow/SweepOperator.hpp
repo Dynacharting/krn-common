@@ -61,7 +61,7 @@ namespace krn::flow {
 // (chart fill SPEC D-f, ENC-1767). A quiet market's open run closes on the
 // next timed event of any symbol on the component; if the source sends none,
 // that is a data gap (P1), closed by joining a heartbeat source, not here.
-// flow.sweep.closeMs is still accepted and has no effect: any later event
+// flow.sweep.closeMs is deprecated: still accepted, warned once, no effect. Any later event
 // already closes a run before closeMs of event time could pass.
 // The two resting sides are separate runs: executions on both sides at one
 // tsNs are two aggressive events, and interleaving does not break either.

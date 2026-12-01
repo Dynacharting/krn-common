@@ -55,6 +55,7 @@ list(TRANSFORM KRN_COMMON_TEST_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 # The feed-port script tests, imported verbatim from krn at
 # ca544ec (D6); path mapping: identity. They drive krn_server.
 set(KRN_COMMON_TEST_SCRIPTS
+  tests/scripts/check_market_no_wall_clock.py
   tests/scripts/feed_port_override_test.py
   tests/scripts/port_conflict_test.py
 )
@@ -130,3 +131,15 @@ add_test(NAME krn_feed_port_override
           "${PROJECT_SOURCE_DIR}/tests/scripts/feed_port_override_test.py"
           "$<TARGET_FILE:krn_server>")
 set_tests_properties(krn_feed_port_override PROPERTIES TIMEOUT 120)
+
+# ENC-1767 (chart fill SPEC D-f): connectors/market/src reads no wall clock,
+# but for the per-site allowlist inside the script (the feed server's idle
+# timeout; the ITCH session anchor, deferred to ENC-1817). The selftest proves
+# the matcher and the allowlist logic trip on what they must.
+add_test(NAME krn_market_no_wall_clock
+  COMMAND "${Python3_EXECUTABLE}"
+          "${PROJECT_SOURCE_DIR}/tests/scripts/check_market_no_wall_clock.py"
+          "${PROJECT_SOURCE_DIR}")
+add_test(NAME krn_market_no_wall_clock_selftest
+  COMMAND "${Python3_EXECUTABLE}"
+          "${PROJECT_SOURCE_DIR}/tests/scripts/check_market_no_wall_clock.py" --selftest)

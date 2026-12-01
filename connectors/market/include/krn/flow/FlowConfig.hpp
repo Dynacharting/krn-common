@@ -14,7 +14,7 @@ namespace krn::flow {
 //
 //   flow.enabled            bool    true      the whole component
 //   flow.sweep.minLevels    int     2         P2 (ENC-1647)
-//   flow.sweep.closeMs      uint    50        P2; accepted, no effect since ENC-1767 (event time)
+//   flow.sweep.closeMs      uint    50        P2; DEPRECATED: accepted, no effect, warned once (ENC-1767)
 //   flow.refill.windowNs    uint    5000000   P3 (ENC-1648)
 //   flow.absorb.minRatio    double  2.0       P3
 //   flow.fleeting.maxAgeNs  uint    50000000  P4 (ENC-1649)
