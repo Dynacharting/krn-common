@@ -58,16 +58,6 @@ namespace {
 
 constexpr const char* kSymbol = "BLITZ";   // the capture's one symbol
 
-// A fixed clock for the adapter's flow-event dating, so nothing here reads the
-// wall clock. 2026-10-04T12:35:00Z, the capture's time.
-constexpr std::uint64_t kSec      = 1'000'000'000ULL;
-constexpr std::uint64_t kCaptureT = (1'791'072'000ULL + 45'300ULL) * kSec;
-
-feed::ItchAdapter fixedClockAdapter() {
-  feed::ItchAdapter::Options o;
-  o.wallClockNs = [] { return kCaptureT; };
-  return feed::ItchAdapter(std::move(o));
-}
 
 // A missing fixture is a failure, never a skip: a skipped data test reads as
 // a pass in ctest's summary.
@@ -138,7 +128,7 @@ struct Harness {
   OrderBookManager             obm;
   std::unique_ptr<Dispatcher>  dispatcher;
   TickTap*                     tap = nullptr;
-  feed::ItchAdapter            adapter = fixedClockAdapter();
+  feed::ItchAdapter            adapter;
   std::unique_ptr<feed::IngressApplier> applier;
 
   explicit Harness(bool namespaceByField = false) {
