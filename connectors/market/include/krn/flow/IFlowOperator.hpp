@@ -57,8 +57,9 @@ struct FlowEvent {
   const feed::FlowObservation& obs;      // the raw event + TobChange + unattributed
   const std::string&          symbol;
 
-  // D6: the exchange time when the event carries one, else a monotonic
-  // receive clock (steady_clock, ns); exchangeTs says which.
+  // D6: the exchange time when the event carries one. An event without one
+  // is a data gap: tsNs is 0 and exchangeTs false. There is no receive-clock
+  // fallback (chart fill SPEC D-f, ENC-1767).
   uint64_t tsNs       = 0;
   bool     exchangeTs = true;
 
@@ -176,8 +177,8 @@ public:
   virtual void onBeforeEvent(const std::string& /*symbol*/, uint64_t /*tsNs*/) {}
 
   // The same hook with the time source (D6): `exchangeTs` is true when
-  // `tsNs` is the event's exchange time, false when it is the receive-clock
-  // fallback (steady_clock ns). FlowComponent calls THIS one; the default
+  // `tsNs` is the event's exchange time, false for an untimed event (a data
+  // gap; tsNs is then 0). FlowComponent calls THIS one; the default
   // forwards to onBeforeEvent(symbol, tsNs), so an operator overrides
   // whichever it needs. (A distinct name rather than an overload, so an
   // operator overriding one does not hide the other: -Woverloaded-virtual.)
