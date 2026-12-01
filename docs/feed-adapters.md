@@ -93,9 +93,13 @@ struct MarketFieldMap {
 > a top-of-book field, so `IngressApplier` adds the reconstructed book's best
 > bid and ask to each tick as `bid` / `ask` before dispatch, which the default
 > aliases above then pick up. The book already reflects the message that
-> produced the tick. A side with no liquidity, a symbol with no book and a stale
-> (gap-gated) book add nothing, so the atomic stays absent rather than 0; a
-> payload that already reports `bid` / `ask` is left alone. `MarketTickComputer`
+> produced the tick; both sides are read under the symbol's lock. A side never
+> reported for the symbol adds nothing, so the atomic stays absent rather than
+> 0. A side that was reported and then empties, or whose book goes stale
+> (gap-gated), is added as NaN, and so `spread` is NaN too: AtomicStore cannot
+> unset a key, NaN is the connector's "unknown" (as for `ob.*`), and clients
+> receive it as JSON `null`. A payload that already reports `bid` / `ask` is
+> left alone. `MarketTickComputer`
 > writes `bid` / `ask` / `spread` on presence, never on `> 0`: 0 is a price.
 > `timestamp` is not populated on the ITCH path: ITCH stamps nanoseconds since
 > midnight and the feed carries no date.
