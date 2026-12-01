@@ -34,7 +34,7 @@ namespace krn::flow {
 // operator in registration order under the symbol's own mutex.
 //
 // Core keys it publishes itself (all Stored, AtomicAccessor-only):
-//   flow.meta.ts_source      0 = exchange tsNs, 1 = receive-clock fallback (D6); last event
+//   flow.meta.ts_source      0 = exchange tsNs, 1 = untimed event, a data gap (D6; no wall clock, ENC-1767); last event
 //   flow.meta.unattributed   count of unattributed executions (D3)
 //   flow.meta.unknown_order  count of update/delete events (and duplicate-id adds) on orders the shadow never saw
 //   flow.meta.unknown_cause  count of update/delete events with MutationCause::Unknown

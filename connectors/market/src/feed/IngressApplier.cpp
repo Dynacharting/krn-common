@@ -180,6 +180,7 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                 if (obManager_ && !dropBook &&
                     obManager_->onAdd(e.symbol, e.orderId, e.side, e.price, e.size, e.priority,
                                       FeedScope{}, /*idMissing=*/false, tcp)) {
+                    obManager_->noteChangeTime(e.symbol, e.tsNs);
                     applied(false);
                 }
             }
@@ -189,7 +190,7 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                                                          e.newPrice, e.newSize,
                                                          /*synthetic=*/false, tcp);
                     noteExecution(e.symbol, e.orderId, e.cause, ok);
-                    if (ok) applied(false);
+                    if (ok) { obManager_->noteChangeTime(e.symbol, e.tsNs); applied(false); }
                 }
             }
             else if constexpr (std::is_same_v<T, ObDeleteEvent>) {
@@ -200,7 +201,7 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                     const bool ok = obManager_->onDelete(e.symbol, e.orderId, FeedScope{},
                                                          /*synthetic=*/false, tcp);
                     noteExecution(e.symbol, e.orderId, e.cause, ok);
-                    if (ok) applied(false);
+                    if (ok) { obManager_->noteChangeTime(e.symbol, e.tsNs); applied(false); }
                 }
             }
             else if constexpr (std::is_same_v<T, ObTradeEvent>) {
@@ -208,8 +209,10 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                 if (!e.bookNeutral) {
                     // Consumes resting liquidity through OrderBook::applyTrade,
                     // with no per-order event: an unattributed execution (D3).
-                    if (obManager_->onTrade(e.symbol, e.price, e.size, e.aggressor, tcp))
+                    if (obManager_->onTrade(e.symbol, e.price, e.size, e.aggressor, tcp)) {
+                        obManager_->noteChangeTime(e.symbol, e.timestampNs);
                         applied(true);
+                    }
                     return;
                 }
                 // C1/M1: a print-only (bookNeutral) trade must NOT consume the

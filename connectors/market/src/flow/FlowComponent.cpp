@@ -1,7 +1,6 @@
 #include "krn/flow/FlowComponent.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <exception>
 #include <thread>
@@ -24,11 +23,6 @@ const std::string kMetaUnknownOrder = "flow.meta.unknown_order";
 const std::string kMetaUnknownCause = "flow.meta.unknown_cause";
 const std::string kMetaShadowOrders = "flow.meta.shadow_orders";
 const std::string kMetaReordered    = "flow.meta.reordered";
-
-uint64_t receiveClockNs() {
-  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 
 void operatorFailed(const IFlowOperator& op, const char* what) {
   KRN_METRIC_HIT("flow.operator_error");
@@ -631,8 +625,11 @@ void FlowComponent::onFlowEvent(const feed::FlowObservation& obs) {
   }, obs.event);
   if (!known) return;
 
+  // No wall clock (chart fill SPEC D-f, ENC-1767): an event with no exchange
+  // time is a data gap (P1). It still updates the shadow book, but it carries
+  // no time (tsNs 0, exchangeTs false) and moves no operator's clock.
   const bool exchangeTs = rawTs != 0;
-  const uint64_t tsNs = exchangeTs ? rawTs : receiveClockNs();
+  const uint64_t tsNs = rawTs;
 
   for (auto& op : ops_) {
     try { op->onBeforeEventTimed(*symbol, tsNs, exchangeTs); }

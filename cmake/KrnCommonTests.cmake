@@ -32,6 +32,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/flow/FlowVocabularyTest.cpp
   tests/ob/ObCaptureModeTest.cpp
   tests/ob/ObKeyTest.cpp
+  tests/ob/ObLastChangeTest.cpp
   tests/ob/ObMaterializerTest.cpp
   tests/ob/ObProviderTest.cpp
   tests/market/AtomicFunctionsTest.cpp

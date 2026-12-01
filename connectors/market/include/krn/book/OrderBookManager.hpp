@@ -30,8 +30,17 @@ public:
         uint64_t lastSeq = 0;      // 0 means "unset"
         uint32_t epoch   = 0;
         bool     stale   = false;
+        // Exchange event time (ns since the Unix epoch) of the last change
+        // applied to the book, as stamped by noteChangeTime(). 0 = no timed
+        // change seen yet. Data-driven: never the wall clock (ENC-1767).
+        uint64_t lastChangeTsNs = 0;
     };
     bool onSeq(const std::string& symbol, uint64_t seq);      // returns true if you may apply the message
+    // Record the event time of a change just applied to `symbol`'s book. The
+    // ingress path calls it after each mutation that changed the book; a
+    // zero (untimed) event leaves the last known time in place. A reset does
+    // not clear it.
+    void noteChangeTime(const std::string& symbol, uint64_t tsNs);
     void onReset(const std::string& symbol, uint32_t newEpoch);
     bool isStale(const std::string& symbol) const;
     FeedState getFeedState(const std::string& symbol) const;
