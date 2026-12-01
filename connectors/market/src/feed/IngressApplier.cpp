@@ -153,7 +153,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
     auto& alloc = doc.GetAllocator();
     auto put = [&](bool want, const char* key, const TobLevel& lv, std::uint8_t bit) {
         if (!want) return;
-        if (true) {
+        if (lv.present) {
             doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
             seen |= bit;
         } else if (seen & bit) {
