@@ -130,7 +130,13 @@ TEST(ItchAdapterTest, AddOrderProducesObAddEvent) {
 
     auto events = adapter.translate(msg);
 
-    ASSERT_EQ(events.size(), 1u);
+    // ENC-1817: a symbol's first add (no stock_directory yet) is preceded by
+    // its tick size, so the book quantizes the add at 0.01, not the default.
+    ASSERT_EQ(events.size(), 2u);
+    const auto& ts = getEvent<ObTickSizeEvent>(events);
+    EXPECT_EQ(ts.symbol, "MSFT");
+    EXPECT_DOUBLE_EQ(ts.tickSize, 0.01);
+    ASSERT_TRUE(std::holds_alternative<ObAddEvent>(events[1]));
     const auto& add = getEvent<ObAddEvent>(events);
     EXPECT_EQ(add.symbol, "MSFT");
     EXPECT_EQ(add.orderId, 100u);
@@ -154,7 +160,8 @@ TEST(ItchAdapterTest, AddOrderMpidRoutesSameAsAddOrder) {
 
     auto events = adapter.translate(msg);
 
-    ASSERT_EQ(events.size(), 1u);
+    ASSERT_EQ(events.size(), 2u);   // tick size, then the add (ENC-1817)
+    EXPECT_TRUE(std::holds_alternative<ObTickSizeEvent>(events[0]));
     const auto& add = getEvent<ObAddEvent>(events);
     EXPECT_EQ(add.side, Side::Ask);
 }
@@ -652,7 +659,7 @@ TEST(ItchAdapterTest, AddCarriesEpochTsNs) {
     auto adapter = clockedAdapter();
     auto events = adapter.translate(addMsg(1, "B", 100, 10.0, kT0 + 17));
 
-    ASSERT_EQ(events.size(), 1u);
+    ASSERT_EQ(events.size(), 2u);   // tick size, then the add (ENC-1817)
     const auto& add = getEvent<ObAddEvent>(events);
     EXPECT_EQ(add.tsNs, kMidnight + kT0 + 17);
     EXPECT_FALSE(add.replacesOrderId.has_value());
