@@ -18,7 +18,9 @@
 #include <boost/asio/io_context.hpp>
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 using namespace krn::flow;
 
@@ -130,4 +132,37 @@ namespace {
 TEST(FlowConfigTest, FlowConfigReachesASecondMarketConnector) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(twoConnectorsInOneProcess(), ::testing::ExitedWithCode(0), "");
+}
+
+// ENC-1767: flow.sweep.closeMs is deprecated (sweeps close on event time
+// only). It is still accepted, and setting it warns exactly once per process.
+// Runs in a child: the logger's file and the once-flag are process-wide.
+namespace {
+[[noreturn]] void closeMsWarnsOnceCase(const std::string& path) {
+  krn::util::logger().setFile(path);
+  FlowConfig c;
+  const bool a = applyFlowConfigKey(c, "sweep.closeMs", "75");
+  const bool b = applyFlowConfigKey(c, "sweep.closeMs", "80");
+  const bool m = applyFlowConfigKey(c, "sweep.minLevels", "3");
+  krn::util::logger().setFile("");
+  std::FILE* f = std::fopen(path.c_str(), "r");
+  if (!f) std::_Exit(2);
+  std::string all;
+  char buf[4096];
+  for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+  std::fclose(f);
+  int warned = 0;
+  for (std::size_t p = 0; (p = all.find("flow.config.deprecated", p)) != std::string::npos; ++p) ++warned;
+  if (!(a && b && m)) std::_Exit(3);
+  if (c.sweepCloseMs != 80u) std::_Exit(4);
+  std::_Exit(warned == 1 ? 0 : 10 + warned);
+}
+} // namespace
+
+TEST(FlowConfigDeathTest, CloseMsIsDeprecatedAndWarnsOnce) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const std::string path = ::testing::TempDir() + "enc1767_closems_warn.log";
+  std::remove(path.c_str());
+  EXPECT_EXIT(closeMsWarnsOnceCase(path), ::testing::ExitedWithCode(0), "");
+  std::remove(path.c_str());
 }
