@@ -116,6 +116,31 @@ void notifyAll(const ObserverList& obs, const FlowObservation& o) {
 
 } // namespace
 
+// ENC-1817 (from ENC-1028): put the book's top on the tick as `bid`/`ask`.
+//
+// No ITCH message type carries a top-of-book field, so the reconstructed book
+// is the only source of a bid/ask on an L3 feed, and this is the one place
+// that holds both the tick and the book. An adapter emits a message's book
+// mutations before its TickEvent, so this is the top of book after the message
+// that produced the tick was applied.
+//
+// Absent stays absent. A side with no resting liquidity, a symbol with no
+// book, and a stale (gap-gated) book all inject nothing, so `bid`/`ask` stay
+// unset in the AtomicStore rather than reading 0 or a pre-gap price. A payload
+// that already carries `bid`/`ask` (a pre-aggregated source) is left alone.
+void IngressApplier::injectTopOfBook(TickEvent& e) const {
+    if (!obManager_ || !e.payload || !e.payload->IsObject()) return;
+    if (obManager_->isStale(e.symbol)) return;
+    auto& doc = *e.payload;
+    auto& alloc = doc.GetAllocator();
+    if (!doc.HasMember("bid")) {
+        if (auto b = obManager_->bestBid(e.symbol)) doc.AddMember("bid", *b, alloc);
+    }
+    if (!doc.HasMember("ask")) {
+        if (auto a = obManager_->bestAsk(e.symbol)) doc.AddMember("ask", *a, alloc);
+    }
+}
+
 IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& frame,
                                                        bool dropBook) {
     FrameResult r;
@@ -170,6 +195,7 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
 
             if constexpr (std::is_same_v<T, TickEvent>) {
                 if (dispatcher_) {
+                    injectTopOfBook(e);
                     Event tick;
                     tick.symbol  = std::move(e.symbol);
                     tick.payload = std::move(e.payload);
