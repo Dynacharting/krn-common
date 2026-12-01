@@ -540,7 +540,9 @@ TEST(RecordAdapterTest, DerivedTradeLeavesTheBookUnchanged) {
 
     // Positive control: the same print, NOT book-neutral, does consume the
     // book, so the comparison above can see a change.
-    std::vector<FeedEvent> consuming{ObTradeEvent{kSym, 100.01, 60, Aggressor::Buy}};
+    std::vector<FeedEvent> consuming{ObTradeEvent{kSym, 100.01, 60, Aggressor::Buy, 0,
+                                                  /*bookNeutral=*/false, std::nullopt,
+                                                  std::nullopt, std::nullopt}};
     rig.applier.apply(consuming);
     EXPECT_NE(bookOf(rig.mgr), before);
 }
@@ -649,7 +651,10 @@ TEST(RecordAdapterTest, TradesRowIsAPrintAndATickNeverABookChange) {
     krn::data::SymbolTable symbols;
     symbols.intern(kSym);
     RecordAdapter adapter(rig.applier, symbols);
-    rig.mgr.onAdd(kSym, 7, Side::Ask, 100.01, 100);
+    std::vector<FeedEvent> seed{ObAddEvent{kSym, 7, Side::Ask, 100.01, 100, 0,
+                                           std::nullopt, 0, std::nullopt}};
+    rig.applier.apply(seed);
+    ASSERT_FALSE(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).asks.empty());
     const std::string before = bookOf(rig.mgr);
 
     TradeRecord tr;
