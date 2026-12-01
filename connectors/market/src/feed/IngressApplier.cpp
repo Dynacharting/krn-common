@@ -156,12 +156,12 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
         if (lv.present) {
             doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
             seen |= bit;
-        } else if (seen & bit) {
+        } else if (false) {
             doc.AddMember(rapidjson::StringRef(key),
                           std::numeric_limits<double>::quiet_NaN(), alloc);
         }
     };
-    put(wantBid, "bid", tob.ask, kReportedBid);
+    put(wantBid, "bid", tob.bid, kReportedBid);
     put(wantAsk, "ask", tob.ask, kReportedAsk);
     if (seen != before) reported_[e.symbol] = seen;
 }
