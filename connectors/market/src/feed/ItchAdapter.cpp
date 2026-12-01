@@ -296,8 +296,6 @@ void ItchAdapter::routeAddOrder(const rapidjson::Value& doc,
     // stock_directory arrives. The hosted feed can deliver a symbol's live
     // adds before its directory, and an order stored at the 1e-4 default and
     // read back at 0.01 is 100x its price.
-    if (tickSized_.insert(stock).second)
-        out.push_back(ObTickSizeEvent{stock, kItchTickSize});
 
     // Track order state for executed/cancel messages (may evict the oldest
     // tracked order into `out` first — M4 / ENC-1657, see track()).
