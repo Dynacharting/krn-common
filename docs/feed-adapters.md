@@ -82,12 +82,23 @@ struct MarketFieldMap {
     std::string name = "default";
     std::vector<std::string> priceFields  = {"lastPrice", "price", "last", "px"};
     std::vector<std::string> volumeFields = {"volume", "vol", "qty", "size"};
-    std::vector<std::string> bidFields;        // empty = not extracted
-    std::vector<std::string> askFields;        // empty = not extracted
+    std::vector<std::string> bidFields = {"bid"};
+    std::vector<std::string> askFields = {"ask"};
     std::string timestampField;                // empty = not extracted
     bool taEnabled = true;                     // false = skip SMA/EMA/RSI/etc.
 };
 ```
+
+> **ENC-1817: bid / ask on an L3 (order-book) feed.** No ITCH message carries
+> a top-of-book field, so `IngressApplier` adds the reconstructed book's best
+> bid and ask to each tick as `bid` / `ask` before dispatch, which the default
+> aliases above then pick up. The book already reflects the message that
+> produced the tick. A side with no liquidity, a symbol with no book and a stale
+> (gap-gated) book add nothing, so the atomic stays absent rather than 0; a
+> payload that already reports `bid` / `ask` is left alone. `MarketTickComputer`
+> writes `bid` / `ask` / `spread` on presence, never on `> 0`: 0 is a price.
+> `timestamp` is not populated on the ITCH path: ITCH stamps nanoseconds since
+> midnight and the feed carries no date.
 
 > **ENC-35:** this replaced the old engine-level `krn::SourceProfile` /
 > `Config::sourceProfile` member. The engine no longer knows about
