@@ -69,6 +69,9 @@ struct DepthView {
     uint32_t epoch = 0;   // from FeedState
     std::vector<LevelView> bids; // ordered best->worse
     std::vector<LevelView> asks; // ordered best->worse
+    // Exchange time (ns since epoch) of the last change applied to the book;
+    // 0 = none seen yet (FeedState::lastChangeTsNs, ENC-1767).
+    uint64_t lastChangeTsNs = 0;
 };
 
 } // namespace krn

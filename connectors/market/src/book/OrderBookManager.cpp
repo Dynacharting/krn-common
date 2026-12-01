@@ -99,6 +99,12 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     if (requestSnapshotFn) requestSnapshotFn(symbol);
 }
 
+void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) {
+    if (tsNs == 0) return;
+    std::lock_guard<std::mutex> lk(feedMx_);
+    feed_[symbol].lastChangeTsNs = tsNs;
+}
+
 bool OrderBookManager::isStale(const std::string& symbol) const {
     std::lock_guard<std::mutex> lk(feedMx_);
     auto it = feed_.find(symbol); if (it == feed_.end()) return false;
@@ -558,6 +564,7 @@ DepthView OrderBookManager::buildDepthView(const std::string& symbol, size_t lev
         std::lock_guard<std::mutex> lk(feedMx_);
         auto it = feed_.find(symbol);
         out.epoch = (it == feed_.end()) ? 0 : it->second.epoch;
+        out.lastChangeTsNs = (it == feed_.end()) ? 0 : it->second.lastChangeTsNs;
     }
     {
         std::lock_guard<std::mutex> lk(subsMx_);
