@@ -1,5 +1,7 @@
 #include "krn/market/MarketConnector.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -22,6 +24,7 @@
 #include "krn/engine/ConfigNamespaceRegistry.hpp"
 #include "krn/engine/EngineRegistries.hpp"
 #include "krn/engine/EventComputerRegistry.hpp"
+#include "krn/engine/FillDeclaration.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/engine/IngressRegistry.hpp"
 #include "krn/engine/ProtocolIngressRegistry.hpp"
@@ -214,11 +217,22 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
 
   _obProvider = std::make_shared<ob::Provider>(_snapSource, 10, 10);
 
+  // Fill declaration (ENC-1769; chart-fill SPEC §2.4 item 1, D-u): NOT
+  // replayable. The book is rebuilt from raw MBO by this plugin, never seeded
+  // from a snapshot, and that rebuild is ENC-1757. Until it lands a replayed
+  // book starts empty and differs from live, so every tree that reads `ob.*`
+  // is unfillable, and the fill walk names this provider.
   auto obProvider = _obProvider;
   AtomicProviderRegistry::registerNamespace("ob",
     [obProvider](const std::string& symbol, const std::string& fullKey) -> double {
       return obProvider->get(symbol, fullKey);
-    });
+    },
+    engine::ComponentFillFn{[](const util::Config&) {
+      return engine::FillDeclaration::notReplayable(
+          "the order book is not rebuilt from raw MBO on replay yet, so a "
+          "replayed book starts empty and differs from live (ENC-1757, "
+          "chart-fill SPEC D-u)");
+    }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
 
@@ -299,10 +313,23 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // registerWith) reach future computer instances.
   auto fieldMapShared = _fieldMap;
   auto marketCfg = _marketCfg;
-  reg.computers->registerFactory("tick",
-    [fieldMapShared, marketCfg](const util::Config& dispatcherCfg) {
-      return std::make_unique<MarketTickComputer>(dispatcherCfg, *fieldMapShared, marketCfg);
-    });
+  //
+  // Fill declaration (ENC-1769; chart-fill SPEC §2.4 item 1, D-p): replayable.
+  // Its output is a function of the symbol's own records in order: no clock,
+  // and per-symbol state only. Depth: `taHistoryMax` records of the stream.
+  // The computer keeps the last taHistoryMax ticks and runs the TA suite over
+  // all of them (the EMA is seeded from the oldest one held, MarketTA.cpp), so
+  // its output matches live only once that many records have been replayed.
+  reg.computers->registerFactory("tick", "market.tick",
+    engine::EventComputerRegistry::Factory{
+      [fieldMapShared, marketCfg](const util::Config& dispatcherCfg) {
+        return std::make_unique<MarketTickComputer>(dispatcherCfg, *fieldMapShared, marketCfg);
+      }},
+    engine::ComponentFillFn{[](const util::Config& c) {
+      engine::HistoryDepth d;
+      d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
+      return engine::FillDeclaration::replayableWith(d);
+    }});
 
   // ENC-31: FeedServer + WsFeedClient construction is no longer the
   // connector's job. The engine driver (main.cpp) instantiates them via
