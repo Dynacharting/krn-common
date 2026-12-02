@@ -92,7 +92,7 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
 
 // Registers one fresh MarketConnector against a computer registry holding
 // nothing else, under `cfg`.
-[[noreturn]] void runCase(int taHistoryMax) {
+[[noreturn]] void runCase(int taHistoryMax, int bookWarmupHours) {
   krn::util::Config cfg;
   cfg.taHistoryMax = taHistoryMax;
   krn::AtomicStore store;
@@ -114,7 +114,9 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
   };
   krn::engine::EventComputerRegistry::clear();
   krn::registerBuiltinNodeTypes();   // and the engine's own fill declarations
-  krn::market::MarketConnector connector;
+  krn::market::MarketConfig marketCfg;
+  marketCfg.bookWarmupHours = bookWarmupHours;
+  krn::market::MarketConnector connector(marketCfg);
   connector.registerWith(regs);
 
   // The plugin registers exactly one computer, and it is the declared one.
@@ -169,8 +171,8 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
   // ENC-1757: the book's warm-up, back to a plain Clear, is declared now as a
   // span of event time (MarketConfig book.warmupHours, 192 h by default), so
   // ENC-1894 only flips the flag.
-  else if (ob(cfg).depth.spanNs != 192LL * 3600 * kNsPerSec || ob(cfg).depth.count != 0)
-    fail("ob provider should declare a 192 h warm-up span, got " +
+  else if (ob(cfg).depth.spanNs != std::int64_t(bookWarmupHours) * 3600 * kNsPerSec || ob(cfg).depth.count != 0)
+    fail("ob provider should declare a " + std::to_string(bookWarmupHours) + " h warm-up span, got " +
          std::to_string(ob(cfg).depth.spanNs) + " ns");
 
   // Every flow.* key, pushed (the request's own field) or stored (read through
@@ -215,12 +217,12 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
 
 TEST(MarketFillDeclarationDeathTest, TradesFillableBookUnfillableDefaultDepth) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(runCase(krn::util::Config{}.taHistoryMax),
+  EXPECT_EXIT(runCase(krn::util::Config{}.taHistoryMax, krn::market::MarketConfig{}.bookWarmupHours),
               ::testing::ExitedWithCode(0), "");
 }
 
 // The computer's depth follows the engine config it is evaluated under.
 TEST(MarketFillDeclarationDeathTest, TickDepthFollowsTaHistoryMax) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(runCase(250), ::testing::ExitedWithCode(0), "");
+  EXPECT_EXIT(runCase(250, 48), ::testing::ExitedWithCode(0), "");
 }
