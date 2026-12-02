@@ -558,6 +558,19 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
     }
   }
   if (lastTradeStragglers < 5) fail("too few last-trade stragglers");
+  // And one near the edge of the lateness (600 s): bucket 0's last trade (56 s)
+  // arrives once the clock is at 616 s, so the clock's floor lies inside bucket
+  // 0. Its remembered levels must still be there to withdraw (found in review:
+  // pruning by bucket START dropped them).
+  {
+    std::size_t i56 = ordered.size(), i616 = ordered.size();
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      if (!ordered[i].book && ordered[i].ms == 56'000) i56 = i;
+      if (i616 == ordered.size() && ordered[i].ms >= 616'000) i616 = i;
+    }
+    if (i56 == ordered.size() || i616 == ordered.size()) fail("lost the 56 s / 616 s events");
+    else delays[i56] = i616 - i56;
+  }
   const auto live = arrivalOrder(ordered, delays);
   const Cells fill  = runDepth(ordered, /*asOf=*/true);
   Cells liveC = runDepth(live, /*asOf=*/true);
@@ -644,29 +657,6 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
 
 } // namespace
 
-
-namespace {
-[[noreturn]] void runPrunedRefire() {
-  const auto ordered = orderedEvents();
-  const auto live = arrivalOrder(ordered, {{20, 193}});
-  const Cells fill = runDepth(ordered, true);
-  const Cells liveC = runDepth(live, true);
-  int stale = 0, zero = 0;
-  for (const auto& [cell, rec] : liveC) {
-    if (rec.second.find("|bid=0|ask=0") != std::string::npos) { ++zero; continue; }
-    auto it = fill.find(cell);
-    if (it == fill.end()) { ++stale; std::fprintf(stderr, "STALE t=%lld p=%f %s\n", (long long)cell.first, cell.second, rec.second.c_str()); }
-    else if (it->second.second != rec.second) std::fprintf(stderr, "DIFF %s vs %s\n", rec.second.c_str(), it->second.second.c_str());
-  }
-  std::fprintf(stderr, "live=%zu fill=%zu stale=%d zero=%d\n", liveC.size(), fill.size(), stale, zero);
-  std::fflush(stderr);
-  std::_Exit(stale == 0 ? 0 : 1);
-}
-}
-TEST(ReviewScratchDeathTest, RefireAfterPrune) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(runPrunedRefire(), ::testing::ExitedWithCode(0), "");
-}
 // ACCEPTANCE (live = fill): with stragglers live equals the event-time-ordered
 // fill, cell for cell, byte for byte; the latest-state control differs.
 TEST(BookDepthLiveFillDeathTest, LiveWithStragglersEqualsTheFillByteForByte) {
