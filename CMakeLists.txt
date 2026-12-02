@@ -15,7 +15,7 @@ endif()
 # krn-common's own options. Never spelled KRN_*: those belong to the engine,
 # and a consumer's cache must not carry values the engine could read.
 option(KRN_COMMON_BUILD_TESTS "Build krn_common_tests and register it with ctest" ON)
-option(KRN_COMMON_BUILD_BENCHMARKS "Build bench_atomic_functions (fetches Google Benchmark)" OFF)
+option(KRN_COMMON_BUILD_BENCHMARKS "Build bench_atomic_functions (fetches Google Benchmark) and bench_itch_replay" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

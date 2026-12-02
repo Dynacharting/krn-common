@@ -4,6 +4,7 @@
 #   krn_server            warnings, LTO (krn gives it no arch flags)
 #   krn_common_tests      warnings (krn's krn_market_tests)
 #   bench_*               warnings
+#   bench_itch_replay     warnings, LTO (as krn_server: it links the same path)
 # Nothing is spelled here. The opt/arch flags are read from krn_engine's
 # COMPILE_OPTIONS and LTO from its INTERPROCEDURAL_OPTIMIZATION, so they follow
 # KRN_ARCH_BASELINE / KRN_NATIVE_ARCH and the build type exactly as the engine
@@ -12,7 +13,8 @@
 if (NOT COMMAND krn_apply_warnings)
   message(FATAL_ERROR "krn-common: the engine no longer defines krn_apply_warnings()")
 endif()
-foreach (_krf_t IN ITEMS krn_connector_market krn_server krn_common_tests bench_atomic_functions)
+foreach (_krf_t IN ITEMS krn_connector_market krn_server krn_common_tests bench_atomic_functions
+                         bench_itch_replay)
   if (TARGET ${_krf_t})
     krn_apply_warnings(${_krf_t})
   endif()
@@ -36,6 +38,9 @@ get_target_property(_krf_ipo krn_engine INTERPROCEDURAL_OPTIMIZATION)
 if (_krf_ipo)
   set_property(TARGET krn_connector_market krn_server
     PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  if (TARGET bench_itch_replay)
+    set_property(TARGET bench_itch_replay PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  endif()
 else()
   set(_krf_ipo FALSE)
 endif()

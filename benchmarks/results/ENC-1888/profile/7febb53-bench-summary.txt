@@ -1,0 +1,1 @@
+summary runs 3 warmup 0 frames 793847 ticks 118416 symbols 30 ticks_per_s_median 37548.3 p10 31370.0 p90 38357.8
