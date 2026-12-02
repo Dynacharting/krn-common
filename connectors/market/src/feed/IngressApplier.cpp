@@ -224,6 +224,10 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
                     Event tick;
                     tick.symbol  = std::move(e.symbol);
                     tick.payload = std::move(e.payload);
+                    // ENC-1768 (chart fill D-f): the tick's own event time,
+                    // when its source has one, is the engine's event time.
+                    // 0 stays "none" (the live ITCH path today, ENC-1817).
+                    tick.eventTimeNs = static_cast<std::int64_t>(e.timestampNs);
                     dispatcher_->onTick(tick);
                 }
             }
