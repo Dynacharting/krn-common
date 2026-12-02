@@ -228,10 +228,12 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       return obProvider->get(symbol, fullKey);
     },
     engine::ComponentFillFn{[](const util::Config&) {
+      // Its L1 source is the book's raw MBO (ENC-1865, D-i), named now so the
+      // planner reads it correctly once ENC-1757 makes the provider replayable.
       return engine::FillDeclaration::notReplayable(
           "the order book is not rebuilt from raw MBO on replay yet, so a "
           "replayed book starts empty and differs from live (ENC-1757, "
-          "chart-fill SPEC D-u)");
+          "chart-fill SPEC D-u)").readingL1("mbo");
     }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
@@ -328,7 +330,10 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
     engine::ComponentFillFn{[](const util::Config& c) {
       engine::HistoryDepth d;
       d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
-      return engine::FillDeclaration::replayableWith(d);
+      // L1 source: trades (ENC-1865, D-i). It reads the trade ticks only,
+      // whether they come from the trades table or are derived from MBO
+      // executions (ENC-1768); it never reads the book.
+      return engine::FillDeclaration::replayableWith(d).readingL1("trades");
     }});
 
   // ENC-31: FeedServer + WsFeedClient construction is no longer the
