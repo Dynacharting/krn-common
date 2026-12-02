@@ -73,6 +73,17 @@
 //     level of the book: quadratic in `levels`, once per handed-out bucket.
 //   * NaN from the provider ends a side; a provider that throws mid-ladder
 //     (caught as NaN by ob::Provider) therefore truncates it.
+//   * a re-fire whose as-of read is not answered (older than the provider
+//     keeps) emits nothing, so the bucket's earlier records stand. The
+//     provider must keep at least the clock's lateness (ENC-1894).
+//   * read at hand-out on a pool worker, a late book event that arrives
+//     between a bucket's close and its delivery is included or not depending
+//     on timing (the bind-time read never saw it): no worse than the first
+//     limit above, but not deterministic run to run.
+//   * withdrawals rely on reaching the consumer: a `Filter` after the depth
+//     that drops zero sizes brings stale cells back.
+//   * one node read by two clocks (a `Let` binding behind two `Ref`s with
+//     different periods) shares its per-bucket memory between them.
 
 #pragma once
 
