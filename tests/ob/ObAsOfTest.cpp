@@ -311,6 +311,118 @@ TEST(ObAsOfAnchor, BeforeTheFirstClearIsNoDataAndBeforeALaterOneIsTheOldBook) {
   EXPECT_DOUBLE_EQ(bp.get(kSym, "ob.best.bid.price"), 93.0);
 }
 
+// ---- Edge cases (ENC-1894 review) ----
+
+namespace {
+std::uint64_t at(std::int64_t ms) { return static_cast<std::uint64_t>(kT0Ns + ms * kMsNs); }
+std::int64_t atI(std::int64_t ms) { return kT0Ns + ms * kMsNs; }
+void addBid(OrderBookManager& m, std::uint64_t id, int ticks, std::int64_t ms) {
+  ASSERT_TRUE(m.onAdd(kSym, id, Side::Bid, ticks * kTick, 10, id));
+  m.noteChangeTime(kSym, at(ms));
+}
+} // namespace
+
+// A change is in the book a moment before IngressApplier stamps its event
+// time. In that window an as-of read must not see it (look-ahead).
+TEST(ObAsOfEdge, AChangeNotYetStampedIsNotReadAhead) {
+  auto m = newBooks(3'600'000'000'000LL);
+  const auto bp = market::makeBookProvider(m);
+  addBid(*m, 1, 9'000, 10'000);
+  ASSERT_TRUE(m->onAdd(kSym, 2, Side::Bid, 99.0, 10, 2));   // stamped below, at 61s
+  EXPECT_DOUBLE_EQ(bp.getAsOf(kSym, "ob.best.bid.price", atI(30'000)), 90.0);
+  EXPECT_DOUBLE_EQ(bp.getAsOf(kSym, "ob.meta.levels.bid", atI(30'000)), 1.0);
+  EXPECT_DOUBLE_EQ(bp.get(kSym, "ob.best.bid.price"), 99.0) << "the live read sees it";
+  m->noteChangeTime(kSym, at(61'000));
+  EXPECT_DOUBLE_EQ(bp.getAsOf(kSym, "ob.best.bid.price", atI(30'000)), 90.0);
+  EXPECT_DOUBLE_EQ(bp.getAsOf(kSym, "ob.best.bid.price", atI(61'000)), 99.0);
+}
+
+// Untimed changes (time 0: ITCH before its session date) are never taken back
+// out for any T > 0, so they are not kept: the journal stays bounded.
+TEST(ObAsOfEdge, UntimedChangesAreNotKept) {
+  auto m = newBooks(60'000 * kMsNs);
+  for (std::uint64_t id = 1; id <= 20'000; ++id) {
+    ASSERT_TRUE(m->onAdd(kSym, id, Side::Bid, 90.0, 10, id));
+    m->noteChangeTime(kSym, 0);
+    ASSERT_TRUE(m->onDelete(kSym, id, FeedScope{}));
+    m->noteChangeTime(kSym, 0);
+  }
+  EXPECT_LE(m->asOfEntryCount(kSym), 2u);
+  // Timed ones after them are kept, and read correctly.
+  addBid(*m, 50'000, 9'100, 1'000);
+  EXPECT_DOUBLE_EQ(market::makeBookProvider(m).getAsOf(kSym, "ob.best.bid.price", atI(1'000)),
+                   91.0);
+}
+
+// A shallow read as of T whose top was changed after T: the as-of top-N comes
+// from below the current top-N (levels added above it, one inside it removed).
+TEST(ObAsOfEdge, AShallowReadBelowTheCurrentTop) {
+  auto m = newBooks(3'600'000'000'000LL);
+  addBid(*m, 1, 10'000, 1);
+  addBid(*m, 2, 9'900, 2);
+  addBid(*m, 3, 9'800, 3);
+  addBid(*m, 4, 10'200, 10);
+  addBid(*m, 5, 10'100, 11);
+  ASSERT_TRUE(m->onDelete(kSym, 2, FeedScope{}));
+  m->noteChangeTime(kSym, at(12));
+  const auto v = m->buildDepthViewAsOf(kSym, 2, LadderView::PerOrder, atI(3));
+  ASSERT_EQ(v.bids.size(), 2u);
+  EXPECT_EQ(v.bids[0].price.ticks, 10'000);
+  EXPECT_EQ(v.bids[1].price.ticks, 9'900);
+  const auto now = m->buildDepthViewAsOf(kSym, 2, LadderView::PerOrder, atI(12));
+  ASSERT_EQ(now.bids.size(), 2u);
+  EXPECT_EQ(now.bids[0].price.ticks, 10'200);
+  EXPECT_EQ(now.bids[1].price.ticks, 10'100);
+}
+
+// An add with the id of a resting order replaces it (OrderBook::addImpl): the
+// level the old order left is journalled too.
+TEST(ObAsOfEdge, AnAddReplacingARestingIdJournalsBothLevels) {
+  auto m = newBooks(3'600'000'000'000LL);
+  addBid(*m, 7, 9'000, 1);
+  addBid(*m, 7, 9'100, 2);   // same id, new price
+  const auto live = liveViews(*m);
+  ASSERT_EQ(live.per.bids.size(), 1u);
+  const auto before = m->buildDepthViewAsOf(kSym, kDeep, LadderView::PerOrder, atI(1));
+  ASSERT_EQ(before.bids.size(), 1u);
+  EXPECT_EQ(before.bids[0].price.ticks, 9'000);
+  expectSameView(live.per, asOfViews(*m, atI(2)).per, "after the re-add");
+}
+
+// Snapshots replace a ladder wholesale (untimed: at the last stamped time).
+TEST(ObAsOfEdge, SnapshotsAreJournalled) {
+  auto m = newBooks(3'600'000'000'000LL);
+  addBid(*m, 1, 9'000, 1);
+  addBid(*m, 2, 9'100, 2);
+  const auto atOne = liveViews(*m);   // reference is rebuilt below
+  (void)atOne;
+  auto ref = newBooks(3'600'000'000'000LL);
+  addBid(*ref, 1, 9'000, 1);
+  const auto wantAtOne = liveViews(*ref);
+
+  Order o; o.id = 9; o.side = Side::Bid; o.price = Price{9'500}; o.size = 30; o.priority = 9;
+  m->onSnapshotPerOrder(kSym, {o});
+  m->onSnapshotAggregated(kSym, {{Side::Ask, 101.0, 70, 3u}});
+  const auto afterSnaps = liveViews(*m);
+  addBid(*m, 3, 9'200, 5);
+  const auto atFive = liveViews(*m);
+
+  expectSameView(wantAtOne.per, asOfViews(*m, atI(1)).per, "before the snapshots", false);
+  expectSameView(wantAtOne.agg, asOfViews(*m, atI(1)).agg, "before the snapshots", false);
+  expectSameView(afterSnaps.per, asOfViews(*m, atI(2)).per, "snapshots at the last time");
+  expectSameView(afterSnaps.agg, asOfViews(*m, atI(2)).agg, "snapshots at the last time");
+  expectSameView(atFive.per, asOfViews(*m, atI(5)).per, "after");
+}
+
+// onReset moves the epoch with no level change; ob.meta.epoch follows it.
+TEST(ObAsOfEdge, AResetsEpochIsReadAsOfTheNewestTime) {
+  auto m = newBooks(3'600'000'000'000LL);
+  addBid(*m, 1, 9'000, 1);
+  m->onReset(kSym, 4);
+  EXPECT_EQ(m->buildDepthViewAsOf(kSym, 1, LadderView::PerOrder, atI(1)).epoch, 4u);
+  EXPECT_EQ(m->buildDepthView(kSym, 1, LadderView::PerOrder).epoch, 4u);
+}
+
 // ---- THE ACCEPTANCE: bars through a real Dispatcher and BucketTime ----
 
 namespace {

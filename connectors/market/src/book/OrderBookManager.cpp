@@ -404,6 +404,13 @@ int64_t OrderBookManager::asOfFloorNs(const std::string& symbol) const {
     return slot.asOf.floorTs;
 }
 
+size_t OrderBookManager::asOfEntryCount(const std::string& symbol) const {
+    SymbolSlot& slot = symbolSlot_(symbol);
+    if (heldByThisThread(&slot.mu)) return slot.asOf.entries.size();
+    std::scoped_lock lk(slot.mu);
+    return slot.asOf.entries.size();
+}
+
 bool OrderBookManager::bookReadableAsOf(const std::string& symbol, int64_t asOfNs) const {
     std::lock_guard<std::mutex> lk(feedMx_);
     if (!requireClearAnchor_) return true;
