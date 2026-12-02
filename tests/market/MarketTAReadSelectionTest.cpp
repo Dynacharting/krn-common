@@ -1,0 +1,357 @@
+// ENC-1896 (chart-fill SPEC D-y): the market tick computer computes only the
+// TA outputs something reads.
+//
+// ENC-1778's B3 put 88% of a fill in the TA suite, recomputed in full on every
+// trade although an OHLC tree reads only `lastPrice`. Now an output is
+// computed and written only while something reads it for that symbol: a
+// Listener on its key, a declared pull read (`AtomicStore::declareRead`), or a
+// clock's lookback. These tests prove:
+//   * the selected suite is bit-for-bit the full suite, restricted to what is
+//     selected, in the full suite's order, for any selection;
+//   * through the computer, in arrival order with stragglers, every read key
+//     holds the same value as of every event time as when every key is read,
+//     and an unread key is never written;
+//   * each of the three ways of reading selects the key, and a read that
+//     arrives mid-stream is written from the symbol's next trade on.
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/INode.hpp"
+#include "krn/StreamValue.hpp"
+#include "krn/engine/IEventComputer.hpp"
+#include "krn/market/MarketTA.hpp"
+#include "krn/util/Config.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <variant>
+#include <vector>
+
+using namespace krn;
+
+namespace {
+
+constexpr std::int64_t kMsNs = 1'000'000;
+constexpr std::int64_t kT0Ms = 1'789'862'400'000LL;
+const std::string kSym = "NVDA";
+
+struct Tick {
+  std::int64_t ms;
+  double       price;
+  double       volume;
+};
+
+// Prices that step up, down and stay flat; some volumes zero; some ticks
+// sharing a time.
+std::vector<Tick> makeTicks(std::size_t n, std::uint64_t seed = 0x2545F4914F6CDD1DULL) {
+  std::vector<Tick> out;
+  std::uint64_t x = seed;
+  auto next = [&x] { x = x * 6364136223846793005ULL + 1442695040888963407ULL; return x >> 33; };
+  double price = 100.0;
+  std::int64_t ms = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto r = next();
+    price += static_cast<double>(static_cast<int>(r % 7) - 3) * 0.25;
+    const double vol = (r >> 4) % 11 == 0 ? 0.0 : static_cast<double>(1 + (r >> 8) % 50);
+    if (i % 17 != 5) ms += 1'000;
+    out.push_back(Tick{ms, price, vol});
+  }
+  return out;
+}
+
+std::vector<Tick> withStragglers(const std::vector<Tick>& ordered,
+                                 const std::map<std::size_t, std::size_t>& delays) {
+  std::vector<std::pair<double, Tick>> keyed;
+  for (std::size_t i = 0; i < ordered.size(); ++i) {
+    auto d = delays.find(i);
+    const double at = static_cast<double>(i) +
+        (d == delays.end() ? 0.0 : static_cast<double>(d->second) + 0.5);
+    keyed.emplace_back(at, ordered[i]);
+  }
+  std::stable_sort(keyed.begin(), keyed.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<Tick> out;
+  for (auto& [at, t] : keyed) out.push_back(t);
+  return out;
+}
+
+market::MarketConfig shortTa() {
+  market::MarketConfig ta;
+  ta.taSMA = {3, 10};
+  ta.taEMA = {5};
+  ta.taRSI = 5;
+  ta.taMACD_fast = 3;
+  ta.taMACD_slow = 6;
+  ta.taMACD_signal = 4;
+  ta.taBBands_n = 5;
+  ta.taMomentum = 4;
+  ta.taATR = 4;
+  ta.taVolAvg = 5;
+  return ta;
+}
+
+// A period listed twice, and invalid entries that are skipped.
+market::MarketConfig oddTa() {
+  market::MarketConfig ta = shortTa();
+  ta.taSMA = {3, -1, 3, 0, 7};
+  ta.taEMA = {5, 5, -2};
+  return ta;
+}
+
+bool sameBits(const ArgType& a, const ArgType& b) {
+  const double* x = std::get_if<double>(&a);
+  const double* y = std::get_if<double>(&b);
+  if (!x || !y) return false;
+  return std::memcmp(x, y, sizeof(double)) == 0;
+}
+
+bool sameValue(const std::optional<ArgType>& a, const std::optional<ArgType>& b) {
+  if (a.has_value() != b.has_value()) return false;
+  return !a || sameBits(*a, *b);
+}
+
+// A selection by key: every slot of a key gets the same flag, as the
+// computer's selection does.
+std::vector<char> maskFor(const market::TASlots& slots, const std::set<std::string>& keys) {
+  std::vector<char> m(slots.names.size(), 0);
+  for (std::size_t i = 0; i < m.size(); ++i) m[i] = keys.count(slots.names[i]) ? 1 : 0;
+  return m;
+}
+
+void expectSelectedEqualsFull(const std::vector<TickEntry>& w,
+                              const market::MarketConfig& ta,
+                              const std::set<std::string>& keys) {
+  const market::TASlots slots(ta);
+  const auto full = computeTAValues(w, ta);
+  const auto sel  = computeTAValues(w, ta, maskFor(slots, keys));
+  std::vector<std::pair<std::string, ArgType>> expected;
+  for (const auto& kv : full)
+    if (keys.count(kv.first)) expected.push_back(kv);
+  ASSERT_EQ(sel.size(), expected.size()) << "window " << w.size();
+  for (std::size_t i = 0; i < sel.size(); ++i) {
+    EXPECT_EQ(sel[i].first, expected[i].first) << "window " << w.size() << " #" << i;
+    EXPECT_TRUE(sameBits(sel[i].second, expected[i].second))
+        << sel[i].first << " window " << w.size();
+  }
+}
+
+std::vector<std::string> allKeys(const market::MarketConfig& ta) {
+  std::vector<std::string> out;
+  for (const auto& n : market::TASlots(ta).names)
+    if (std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
+  return out;
+}
+
+// The tick computer alone, with a Dispatcher to consult for Listeners.
+struct Rig {
+  AtomicStore store;
+  util::Config cfg;
+  std::unique_ptr<Dispatcher> dispatcher;
+  std::unique_ptr<MarketTickComputer> computer;
+
+  Rig(int historyMax, const market::MarketConfig& ta, bool taEnabled = true) {
+    cfg.taHistoryMax = historyMax;
+    dispatcher = std::make_unique<Dispatcher>(nullptr, &store, cfg);
+    market::MarketFieldMap fm;
+    fm.taEnabled = taEnabled;
+    computer = std::make_unique<MarketTickComputer>(cfg, fm, ta);
+  }
+
+  void feed(const std::vector<Tick>& ticks) {
+    for (const Tick& t : ticks) {
+      auto payload = std::make_shared<rapidjson::Document>();
+      payload->SetObject();
+      auto& a = payload->GetAllocator();
+      payload->AddMember("price", rapidjson::Value(t.price), a);
+      payload->AddMember("volume", rapidjson::Value(t.volume), a);
+      Event ev;
+      ev.type = "tick";
+      ev.symbol = kSym;
+      ev.payload = payload;
+      ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+      engine::ComputeContext ctx;
+      ctx.store = &store;
+      ctx.dispatcher = dispatcher.get();
+      ctx.eventTimeNs = ev.eventTimeNs;
+      computer->computeEvent(ev, ctx);
+    }
+  }
+};
+
+class Recorder final : public INode {
+public:
+  void onValue(const StreamValue& sv) override {
+    if (const double* d = std::get_if<double>(&sv.value)) seen.push_back(*d);
+  }
+  void shutdown() noexcept override {}
+  std::vector<double> seen;
+};
+
+const std::map<std::size_t, std::size_t> kDelays = {
+  {7, 5}, {30, 12}, {31, 12}, {32, 3}, {60, 55}, {90, 1}, {124, 9}, {150, 30},
+  {175, 2}, {200, 44}};
+
+} // namespace
+
+// Any selection of the suite is the full suite restricted to it: same bits,
+// same order, same emission conditions (short windows included).
+TEST(MarketTAReadSelection, SelectedSuiteIsTheFullSuiteBitForBit) {
+  for (const auto& ta : {shortTa(), oddTa(), market::MarketConfig{}}) {
+    const auto keys = allKeys(ta);
+    const auto ticks = makeTicks(80, 0x9E3779B97F4A7C15ULL);
+    std::uint64_t x = 12345;
+    auto next = [&x] { x = x * 6364136223846793005ULL + 1442695040888963407ULL; return x >> 33; };
+    for (std::size_t n = 1; n <= ticks.size(); ++n) {
+      std::vector<TickEntry> w;
+      for (std::size_t i = 0; i < n; ++i) w.push_back(TickEntry{ticks[i].price, ticks[i].volume});
+      expectSelectedEqualsFull(w, ta, {});
+      expectSelectedEqualsFull(w, ta, {keys.begin(), keys.end()});
+      for (const auto& k : keys) expectSelectedEqualsFull(w, ta, {k});
+      for (int r = 0; r < 8; ++r) {
+        std::set<std::string> pick;
+        for (const auto& k : keys) if (next() % 3 == 0) pick.insert(k);
+        expectSelectedEqualsFull(w, ta, pick);
+      }
+    }
+  }
+}
+
+// A flat window (RSI's 0/0 branch, a zero stddev) selects the same way.
+TEST(MarketTAReadSelection, FlatWindowSelectsTheSame) {
+  const auto ta = shortTa();
+  std::vector<TickEntry> w(30, TickEntry{50.0, 0.0});
+  for (const auto& k : allKeys(ta)) expectSelectedEqualsFull(w, ta, {k});
+}
+
+// THE ACCEPTANCE CASE through the computer: with stragglers (late ticks
+// rewrite later versions, ENC-1886), each read key holds the same value as of
+// every event time as when every key is read; an unread key is never written.
+TEST(MarketTAReadSelection, ReadKeysMatchTheFullSuiteAsOfEveryTimeAndUnreadOnesAreAbsent) {
+  const auto ta = shortTa();
+  const auto keys = allKeys(ta);
+  const auto ordered = makeTicks(240);
+  const auto live = withStragglers(ordered, kDelays);
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  const std::vector<std::set<std::string>> subsets = {
+    {"lastPrice"}, {"sma_3", "macd_signal"}, {"obv", "volatility_rank", "prevClose"},
+    {"macd_histogram"}, {"median", "rsi_5", "atr_4", "volume_avg_5"}};
+
+  Rig full(40, ta);
+  for (const auto& k : keys) full.store.declareLookback(kSym, k, keepAll);
+  full.feed(live);
+
+  for (const auto& subset : subsets) {
+    Rig sel(40, ta);
+    for (const auto& k : subset) sel.store.declareLookback(kSym, k, keepAll);
+    sel.feed(live);
+    std::size_t valued = 0;
+    for (const auto& k : keys) {
+      for (const Tick& t : ordered) {
+        for (std::int64_t ms : {t.ms, t.ms + 1}) {
+          const std::int64_t ns = (kT0Ms + ms) * kMsNs;
+          const auto s = sel.store.getAsOf(kSym, k, ns);
+          if (subset.count(k)) {
+            const auto f = full.store.getAsOf(kSym, k, ns);
+            EXPECT_TRUE(sameValue(s, f)) << k << " as of +" << ms << "ms";
+            if (f) ++valued;
+          } else {
+            EXPECT_FALSE(s.has_value()) << k << " is read by no one but was written";
+          }
+        }
+      }
+      if (subset.count(k))
+        EXPECT_TRUE(sameValue(sel.store.get(kSym, k), full.store.get(kSym, k))) << "latest " << k;
+      else
+        EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+    }
+    EXPECT_GT(valued, subset.size() * 100) << "vacuous comparison";
+  }
+}
+
+// The lightweight path (TA off) selects the same way.
+TEST(MarketTAReadSelection, TaOffPathWritesOnlyReadKeys) {
+  const auto ordered = makeTicks(120);
+  const auto live = withStragglers(ordered, kDelays);
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  const std::vector<std::string> base = {"lastPrice", "volume", "openPrice", "highPrice", "lowPrice"};
+  Rig full(25, market::MarketConfig{}, false), sel(25, market::MarketConfig{}, false);
+  for (const auto& k : base) full.store.declareLookback(kSym, k, keepAll);
+  sel.store.declareLookback(kSym, "highPrice", keepAll);
+  full.feed(live);
+  sel.feed(live);
+  for (const Tick& t : ordered) {
+    const std::int64_t ns = (kT0Ms + t.ms) * kMsNs;
+    EXPECT_TRUE(sameValue(sel.store.getAsOf(kSym, "highPrice", ns),
+                          full.store.getAsOf(kSym, "highPrice", ns)));
+  }
+  for (const auto& k : base)
+    if (k != "highPrice") EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+}
+
+// Nothing read: nothing written, and the computer still keeps its ticks, so a
+// declared pull read that arrives mid-stream is written from the next trade
+// on, with the full suite's value over the full window.
+TEST(MarketTAReadSelection, APullReadArrivingMidStreamIsWrittenFromTheNextTrade) {
+  const auto ta = shortTa();
+  const auto ticks = makeTicks(60);
+  Rig sel(40, ta), full(40, ta);
+  for (const auto& k : allKeys(ta)) full.store.declareRead(kSym, k);
+
+  sel.feed({ticks.begin(), ticks.begin() + 50});
+  full.feed({ticks.begin(), ticks.begin() + 50});
+  for (const auto& k : allKeys(ta)) EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+
+  sel.store.declareRead(kSym, "ema_5");
+  sel.store.declareRead(kSym, "bollinger_lower");
+  sel.feed({ticks.begin() + 50, ticks.end()});
+  full.feed({ticks.begin() + 50, ticks.end()});
+  for (const auto& k : {"ema_5", "bollinger_lower"}) {
+    ASSERT_TRUE(sel.store.get(kSym, k).has_value()) << k;
+    EXPECT_TRUE(sameValue(sel.store.get(kSym, k), full.store.get(kSym, k))) << k;
+  }
+  EXPECT_FALSE(sel.store.get(kSym, "sma_3").has_value());
+}
+
+// A Listener on a key reads it: it is computed, written and pushed, and a
+// Listener on another key does not make it read.
+TEST(MarketTAReadSelection, AListenerMakesAKeyRead) {
+  const auto ta = shortTa();
+  const auto ticks = makeTicks(40);
+  Rig sel(40, ta), full(40, ta);
+  for (const auto& k : allKeys(ta)) full.store.declareRead(kSym, k);
+  auto rec = std::make_shared<Recorder>();
+  sel.dispatcher->registerListener(kSym, "rsi_5", rec);
+  auto recFull = std::make_shared<Recorder>();
+  full.dispatcher->registerListener(kSym, "rsi_5", recFull);
+
+  sel.feed(ticks);
+  full.feed(ticks);
+  ASSERT_FALSE(rec->seen.empty());
+  ASSERT_EQ(rec->seen.size(), recFull->seen.size());
+  for (std::size_t i = 0; i < rec->seen.size(); ++i)
+    EXPECT_EQ(std::memcmp(&rec->seen[i], &recFull->seen[i], sizeof(double)), 0) << i;
+  EXPECT_TRUE(sameValue(sel.store.get(kSym, "rsi_5"), full.store.get(kSym, "rsi_5")));
+  EXPECT_FALSE(sel.store.get(kSym, "ema_5").has_value());
+  sel.dispatcher->unregisterListener(kSym, "rsi_5", rec);
+  full.dispatcher->unregisterListener(kSym, "rsi_5", recFull);
+}
+
+// Reads are per symbol: a read of one symbol's key does not compute another's.
+TEST(MarketTAReadSelection, ReadsArePerSymbol) {
+  const auto ta = shortTa();
+  Rig sel(40, ta);
+  sel.store.declareRead("OTHER", "sma_3");
+  sel.feed(makeTicks(20));
+  EXPECT_FALSE(sel.store.get(kSym, "sma_3").has_value());
+}
