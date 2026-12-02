@@ -193,7 +193,7 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // `book_snapshots`) is NOT an input: measured on NVDA it always equals the
   // book carried over from the day before, so it adds nothing a longer warm-up
   // does not. The warm-up is therefore "back to a plain Clear", declared as a
-  // span of event time (MarketConfig `book.warmupHours`, default 8 days: the
+  // span of event time (MarketConfig `book.warmupHours`, default 10 days: the
   // NVDA files open every Monday with a plain Clear, 7 days 1 hour apart at
   // most across the DST change). A replay that finds no Clear inside it reads
   // as no data, never a partial book.

@@ -169,7 +169,7 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
   else if (ob(cfg).l1Sources != std::vector<std::string>{"mbo"} || ob(cfg).replayable)
     fail("ob provider should declare not replayable, L1 source 'mbo' only");
   // ENC-1757: the book's warm-up, back to a plain Clear, is declared now as a
-  // span of event time (MarketConfig book.warmupHours, 192 h by default), so
+  // span of event time (MarketConfig book.warmupHours, 240 h by default), so
   // ENC-1894 only flips the flag.
   else if (ob(cfg).depth.spanNs != std::int64_t(bookWarmupHours) * 3600 * kNsPerSec || ob(cfg).depth.count != 0)
     fail("ob provider should declare a " + std::to_string(bookWarmupHours) + " h warm-up span, got " +
