@@ -270,10 +270,11 @@ TEST(MarketTAReadSelection, ReadKeysMatchTheFullSuiteAsOfEveryTimeAndUnreadOnesA
           }
         }
       }
-      if (subset.count(k))
+      if (subset.count(k)) {
         EXPECT_TRUE(sameValue(sel.store.get(kSym, k), full.store.get(kSym, k))) << "latest " << k;
-      else
+      } else {
         EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+      }
     }
     EXPECT_GT(valued, subset.size() * 100) << "vacuous comparison";
   }
@@ -295,8 +296,11 @@ TEST(MarketTAReadSelection, TaOffPathWritesOnlyReadKeys) {
     EXPECT_TRUE(sameValue(sel.store.getAsOf(kSym, "highPrice", ns),
                           full.store.getAsOf(kSym, "highPrice", ns)));
   }
-  for (const auto& k : base)
-    if (k != "highPrice") EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+  for (const auto& k : base) {
+    if (k != "highPrice") {
+      EXPECT_FALSE(sel.store.get(kSym, k).has_value()) << k;
+    }
+  }
 }
 
 // Nothing read: nothing written, and the computer still keeps its ticks, so a
