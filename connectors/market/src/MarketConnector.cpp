@@ -341,12 +341,25 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       [fieldMapShared, marketCfg](const util::Config& dispatcherCfg) {
         return std::make_unique<MarketTickComputer>(dispatcherCfg, *fieldMapShared, marketCfg);
       }},
-    engine::ComponentFillFn{[](const util::Config& c) {
+    engine::ComponentFillFn{[marketCfg](const util::Config& c) {
+      const int H = std::max(1, c.taHistoryMax);
       engine::HistoryDepth d;
-      d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
+      d.count = static_cast<std::uint64_t>(H);
       // L1 source: trades (ENC-1865, D-i): trade ticks from the trades table
       // or derived from MBO executions (ENC-1768).
-      return engine::FillDeclaration::replayableWith(d).readingL1("trades").writingAsOf();
+      auto f = engine::FillDeclaration::replayableWith(d).readingL1("trades").writingAsOf();
+      // Per output field (ENC-1905, krn ENC-1904; chart-fill SPEC D-p): every
+      // key the computer writes or notifies, each with the earlier trades
+      // after which it equals live (market::tickOutputWarmups). So a tree
+      // reading only pass-throughs (lastPrice, volume) waits for no TA
+      // warm-up and fills from the first trade. With the list declared, `d`
+      // above is no longer used; it stays as the whole-window bound.
+      for (auto& [key, count] : market::tickOutputWarmups(marketCfg, static_cast<std::size_t>(H))) {
+        engine::HistoryDepth od;
+        od.count = count;
+        f = f.withOutput(key, od);
+      }
+      return f;
     }});
 
   // Fill declaration (ENC-1769 ruling; chart-fill SPEC §2.4 item 1, D-u):
