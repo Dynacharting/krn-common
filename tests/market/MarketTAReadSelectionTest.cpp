@@ -19,7 +19,9 @@
 #include "krn/Event.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
+#include "LegacyTASuite.hpp"
 #include "krn/market/MarketTA.hpp"
 #include "krn/util/Config.hpp"
 
@@ -133,7 +135,8 @@ void expectSelectedEqualsFull(const std::vector<TickEntry>& w,
                               const market::MarketConfig& ta,
                               const std::set<std::string>& keys) {
   const market::TASlots slots(ta);
-  const auto full = computeTAValues(w, ta);
+  // The reference is the pre-change suite, verbatim (LegacyTASuite.hpp).
+  const auto full = legacy::computeTAValues(w, ta);
   const auto sel  = computeTAValues(w, ta, maskFor(slots, keys));
   std::vector<std::pair<std::string, ArgType>> expected;
   for (const auto& kv : full)
@@ -358,4 +361,124 @@ TEST(MarketTAReadSelection, ReadsArePerSymbol) {
   sel.store.declareRead("OTHER", "sma_3");
   sel.feed(makeTicks(20));
   EXPECT_FALSE(sel.store.get(kSym, "sma_3").has_value());
+}
+
+// The unselected entry point is the pre-change suite, bit for bit.
+TEST(MarketTAReadSelection, FullSuiteIsThePreChangeSuite) {
+  for (const auto& ta : {shortTa(), oddTa(), market::MarketConfig{}}) {
+    const auto ticks = makeTicks(90, 0xD1B54A32D192ED03ULL);
+    for (std::size_t n = 1; n <= ticks.size(); ++n) {
+      std::vector<TickEntry> w;
+      for (std::size_t i = 0; i < n; ++i) w.push_back(TickEntry{ticks[i].price, ticks[i].volume});
+      const auto now = computeTAValues(w, ta);
+      const auto old = legacy::computeTAValues(w, ta);
+      ASSERT_EQ(now.size(), old.size()) << n;
+      for (std::size_t i = 0; i < now.size(); ++i) {
+        EXPECT_EQ(now[i].first, old[i].first);
+        EXPECT_TRUE(sameBits(now[i].second, old[i].second)) << now[i].first << " n=" << n;
+      }
+    }
+  }
+}
+
+// Duplicate and invalid periods through the computer: a period listed twice
+// is one key, read once, and equals the all-read run.
+TEST(MarketTAReadSelection, DuplicateAndInvalidPeriodsThroughTheComputer) {
+  const auto ta = oddTa();
+  const auto ordered = makeTicks(150);
+  const auto live = withStragglers(ordered, kDelays);
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  Rig full(30, ta), sel(30, ta);
+  for (const auto& k : allKeys(ta)) full.store.declareLookback(kSym, k, keepAll);
+  for (const auto& k : {"sma_3", "ema_5"}) sel.store.declareLookback(kSym, k, keepAll);
+  full.feed(live);
+  sel.feed(live);
+  for (const auto& k : {"sma_3", "ema_5"})
+    for (const Tick& t : ordered) {
+      const std::int64_t ns = (kT0Ms + t.ms) * kMsNs;
+      EXPECT_TRUE(sameValue(sel.store.getAsOf(kSym, k, ns), full.store.getAsOf(kSym, k, ns))) << k;
+    }
+  EXPECT_FALSE(sel.store.get(kSym, "sma_7").has_value());
+  EXPECT_FALSE(sel.store.get(kSym, "sma_-1").has_value());
+}
+
+// A Listener's pushes under stragglers equal the all-read run's, in order.
+TEST(MarketTAReadSelection, ListenerPushesWithStragglersMatch) {
+  const auto ta = shortTa();
+  const auto live = withStragglers(makeTicks(200), kDelays);
+  Rig sel(40, ta), full(40, ta);
+  for (const auto& k : allKeys(ta)) full.store.declareRead(kSym, k);
+  auto rec = std::make_shared<Recorder>(), recFull = std::make_shared<Recorder>();
+  sel.dispatcher->registerListener(kSym, "macd_histogram", rec);
+  full.dispatcher->registerListener(kSym, "macd_histogram", recFull);
+  sel.feed(live);
+  full.feed(live);
+  ASSERT_GT(rec->seen.size(), 150u);
+  ASSERT_EQ(rec->seen.size(), recFull->seen.size());
+  for (std::size_t i = 0; i < rec->seen.size(); ++i)
+    EXPECT_EQ(std::memcmp(&rec->seen[i], &recFull->seen[i], sizeof(double)), 0) << i;
+  sel.dispatcher->unregisterListener(kSym, "macd_histogram", rec);
+  full.dispatcher->unregisterListener(kSym, "macd_histogram", recFull);
+}
+
+// Store-write elision's sealed read set is read in place: a key declared
+// before the seal is computed, every other key is not.
+TEST(MarketTAReadSelection, ASealedReadSetSelectsTheSame) {
+  const auto ta = shortTa();
+  const auto ticks = makeTicks(50);
+  Rig sel(40, ta), full(40, ta);
+  for (const auto& k : allKeys(ta)) full.store.declareRead(kSym, k);
+  sel.store.declareRead(kSym, "vwap");
+  sel.store.declareRead("OTHER", "obv");
+  sel.store.sealReads();
+  ASSERT_TRUE(sel.store.readsSealed());
+  sel.feed(ticks);
+  full.feed(ticks);
+  EXPECT_TRUE(sameValue(sel.store.get(kSym, "vwap"), full.store.get(kSym, "vwap")));
+  ASSERT_TRUE(sel.store.get(kSym, "vwap").has_value());
+  EXPECT_FALSE(sel.store.get(kSym, "obv").has_value());
+  // Sealed with no read declared for the symbol at all: nothing computed.
+  Rig none(40, ta);
+  none.store.declareRead("OTHER", "vwap");
+  none.store.sealReads();
+  none.feed(ticks);
+  for (const auto& k : allKeys(ta)) EXPECT_FALSE(none.store.get(kSym, k).has_value()) << k;
+}
+
+// THE ASSUMPTION THE FILL'S EXACTNESS RESTS ON. A GroupSplit/SymbolSplit
+// builds its child when the child's first value arrives, after that trade's
+// compute, so a pull or lookback read inside it is declared too late for
+// that trade (live only). The fill walk refuses such a tree: a lazily built
+// node over any history node, AtomicAccessor and the clocks included. If krn
+// ever accepts it, this test fails and MarketTickComputer's selection must
+// learn of reads before they happen (ENC-1900).
+TEST(MarketTAReadSelection, TheFillRefusesALazyChildThatPullsOrClocks) {
+  util::Config cfg;
+  auto analyze = [&cfg](const std::string& json) {
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    EXPECT_FALSE(d.HasParseError()) << json;
+    return engine::analyzeFill(d, cfg);
+  };
+  // Refused BY THE LAZY-BUILD RULE, named on the split node — not by
+  // anything else a malformed request could trip.
+  auto lazyRefused = [](const engine::FillAnalysis& a, const std::string& split) {
+    for (const auto& r : a.refusals)
+      if (r.culprit.find(split) != std::string::npos &&
+          r.reason.find("builds its children lazily") != std::string::npos)
+        return true;
+    return false;
+  };
+  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
+    const std::string pull = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
+        split + R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
+    const auto a = analyze(pull);
+    EXPECT_FALSE(a.fillable()) << pull;
+    EXPECT_TRUE(lazyRefused(a, split)) << pull;
+    const std::string clock = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
+        split + R"(","child":{"type":"TumblingWindow","periodMs":60000}}})";
+    const auto b = analyze(clock);
+    EXPECT_FALSE(b.fillable()) << clock;
+    EXPECT_TRUE(lazyRefused(b, split)) << clock;
+  }
 }

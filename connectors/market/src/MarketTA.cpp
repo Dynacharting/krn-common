@@ -441,18 +441,28 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
 // or when a clock declared a lookback on it. Those are the only ways the
 // engine reads a stored key, so an output with none of them is computed for
 // no one and is skipped. Rebuilt on every trade from the engine's own state:
-// a subscription that arrives mid-stream is seen at the symbol's next trade.
+// a reader that appears mid-stream is seen at the symbol's next trade. That
+// includes a `GroupSplit`/`SymbolSplit` child, built when its key's first
+// value arrives (after this trade's compute): a pull or lookback read in it
+// finds nothing for that first trade. Live only: the fill walk refuses a
+// lazily built node over any history node, `AtomicAccessor` and the clocks
+// included (krn Fillability `finish`, pinned by MarketTAReadSelectionTest).
+// The engine API this uses has no change signal; ENC-1900 adds one.
 void MarketTickComputer::readMask(const std::string& symbol,
                                   const engine::ComputeContext& ctx,
                                   std::vector<char>& want) const {
   const auto& names = _slots.names;
   want.assign(names.size(), 0);
+  // The seal is read ONCE: sealed, the set is immutable and read in place
+  // (null: this symbol has none); unsealed, a snapshot, which stays correct
+  // if another ingress thread seals the set meanwhile.
+  const bool isSealed = ctx.store && ctx.store->readsSealed();
   const std::unordered_set<std::string>* sealed =
-      ctx.store ? ctx.store->sealedReadFieldsFor(symbol) : nullptr;
+      isSealed ? ctx.store->sealedReadFieldsFor(symbol) : nullptr;
   std::vector<std::pair<std::string, std::string>> reads;
-  if (ctx.store && !ctx.store->readsSealed()) reads = ctx.store->readKeys();
+  if (ctx.store && !isSealed) reads = ctx.store->readKeys();
   auto pulled = [&](const std::string& key) {
-    if (sealed) return sealed->count(key) != 0;
+    if (isSealed) return sealed && sealed->count(key) != 0;
     // `readKeys` is sorted by (streamKey, field).
     return std::binary_search(reads.begin(), reads.end(),
                               std::pair<std::string, std::string>{symbol, key});
