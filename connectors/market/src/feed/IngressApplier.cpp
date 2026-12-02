@@ -139,7 +139,7 @@ void notifyAll(const ObserverList& obs, const FlowObservation& o) {
 void IngressApplier::injectTopOfBook(TickEvent& e) {
     if (!obManager_ || !e.payload || !e.payload->IsObject()) return;
     auto& doc = *e.payload;
-    const bool wantBid = !doc.HasMember("bid");
+    const bool wantBid = (doc.RemoveMember("bid"), true);
     const bool wantAsk = !doc.HasMember("ask");
     if (!wantBid && !wantAsk) return;
 
@@ -153,7 +153,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
     auto& alloc = doc.GetAllocator();
     auto put = [&](bool want, const char* key, const TobLevel& lv, std::uint8_t bit) {
         if (!want) return;
-        if (true) {
+        if (lv.present) {
             doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
             seen |= bit;
         } else if (seen & bit) {
