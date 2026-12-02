@@ -70,6 +70,12 @@ double Provider::get(const std::string& symbol, const std::string& fullKey) cons
 }
 
 double Provider::getImpl(const std::string& symbol, const std::string& fullKey) const {
+  return evalWith(fullKey, [&](std::size_t depth, Mode mode) {
+    return src_->capture(symbol, depth, mode, std::nullopt);
+  });
+}
+
+double Provider::evalWith(const std::string& fullKey, const CaptureFn& capture) const {
   // Parse the full ob.* key, then evaluate it against a freshly captured
   // snapshot via the shared materializer. This resolves EVERY advertised
   // ob.* family (best/mid/spread/level/at/range/cum/vwap/imbalance/meta),
@@ -82,7 +88,7 @@ double Provider::getImpl(const std::string& symbol, const std::string& fullKey) 
   // Capture enough depth for this key (always at least the per-level default,
   // matching the previous fast-path behavior of max(defPer_, N)).
   const std::size_t depth = std::max<std::size_t>(defPer_, neededLevels(k));
-  Snapshot snap = src_->capture(symbol, depth, k.mode, std::nullopt);
+  Snapshot snap = capture(depth, k.mode);
   return eval(snap, k);
 }
 

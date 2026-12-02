@@ -109,6 +109,21 @@ bool MarketConfig::loadFromFile(const std::string& path) {
                         std::to_string(kMaxBookWarmupHours)}});
       }
     }
+    else if (key == "book.asOfHistoryMinutes") {
+      // ENC-1894: a whole number of minutes, 1..kMaxBookAsOfHistoryMinutes,
+      // refused like book.warmupHours otherwise.
+      char* end = nullptr;
+      const long m = std::strtol(val.c_str(), &end, 10);
+      if (!val.empty() && end && *end == '\0' && m >= 1 && m <= kMaxBookAsOfHistoryMinutes) {
+        bookAsOfHistoryMinutes = static_cast<int>(m);
+      } else {
+        used = false;
+        krn::util::logger().log(krn::util::LogLevel::Error, "config.invalid_value",
+            {{"key", key}, {"value", val}, {"kept", std::to_string(bookAsOfHistoryMinutes)},
+             {"reason", "not a whole number of minutes in 1.." +
+                        std::to_string(kMaxBookAsOfHistoryMinutes)}});
+      }
+    }
     else if (key == "itch.sessionTz") {
       if (feed::ItchAdapter::isValidSessionTz(val)) {
         itchSessionTz = val;

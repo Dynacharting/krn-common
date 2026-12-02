@@ -717,30 +717,13 @@ std::string describe(const engine::FillAnalysis& a) {
     return engine::analyzeFill(d, cfg);
   };
 
-  // Today `ob` has no as-of read (ENC-1894): unfillable, naming the provider,
-  // never the node.
-  const auto now = analyze(tree);
-  if (now.fillable()) fail("depth tree should be unfillable until ENC-1894");
-  if (!refusedBy(now, "atomic provider 'ob'", "ENC-1894"))
-    fail("depth tree should name the ob provider and ENC-1894:" + describe(now));
-  for (const auto& r : now.refusals)
-    if (r.culprit.find("BookDepth") != std::string::npos)
-      fail("the BookDepth node itself must not be refused:" + describe(now));
-
-  // Once `ob` reads as of event time and is declared replayable (what
-  // ENC-1894 ships), the same tree is fillable from `mbo`, with the book's
-  // warm-up and the bucket's period.
+  // The plugin's own `ob` reads as of event time and is replayable
+  // (ENC-1894): the depth tree is fillable from `mbo`, with the book's
+  // warm-up and the bucket's period, and the node adds nothing of its own.
   const std::int64_t bookSpan = std::int64_t(marketCfg.bookWarmupHours) * 3600 * kNsPerSec;
-  AtomicProviderRegistry::registerNamespace("ob",
-      [](const std::string&, const std::string&) { return std::nan(""); },
-      [](const std::string&, const std::string&, std::int64_t) { return std::nan(""); },
-      engine::ComponentFillFn{[bookSpan](const util::Config&) {
-        engine::HistoryDepth h;
-        h.spanNs = bookSpan;
-        return engine::FillDeclaration::replayableWith(h).readingL1("mbo");
-      }});
+  if (!AtomicProviderRegistry::hasAsOf("ob")) fail("the plugin's ob provider has no as-of read");
   const auto then = analyze(tree);
-  if (!then.fillable()) fail("depth tree should be fillable with an as-of ob:" + describe(then));
+  if (!then.fillable()) fail("depth tree should be fillable:" + describe(then));
   // `trades` comes from the market tick computer, which the walk judges for
   // every tree; krn-data's planner reads `book_events` only for this union
   // (trades are derived from MBO, L1Planner.hpp).
@@ -748,6 +731,26 @@ std::string describe(const engine::FillAnalysis& a) {
     fail("depth tree's L1 union should be {mbo, trades}");
   if (then.warmup.spanNs != bookSpan + 60 * kNsPerSec)
     fail("depth tree's warm-up span: want book + 60 s, got " + std::to_string(then.warmup.spanNs));
+
+  // Control: the same provider WITHOUT an as-of read (what `ob` was before
+  // ENC-1894) makes the tree unfillable, naming the provider, never the node
+  // (krn ENC-1892): the node's fillability is exactly the provider's.
+  AtomicProviderRegistry::registerNamespace("ob",
+      [](const std::string&, const std::string&) { return std::nan(""); },
+      engine::ComponentFillFn{[bookSpan](const util::Config&) {
+        engine::HistoryDepth h;
+        h.spanNs = bookSpan;
+        return engine::FillDeclaration::replayableWith(h).readingL1("mbo");
+      }});
+  const auto plain = analyze(tree);
+  if (plain.fillable()) fail("depth tree over an ob with no as-of read should be unfillable");
+  bool namesOb = false;
+  for (const auto& r : plain.refusals) {
+    if (r.culprit == "atomic provider 'ob'") namesOb = true;
+    if (r.culprit.find("BookDepth") != std::string::npos)
+      fail("the BookDepth node itself must not be refused:" + describe(plain));
+  }
+  if (!namesOb) fail("the refusal should name the ob provider:" + describe(plain));
 
   // Build: a declared tick the data's tick disagrees with is refused; the
   // matching one builds. No data tick yet: builds (checked per sample).

@@ -34,6 +34,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/flow/FlowSweepTest.cpp
   tests/flow/FlowTestRig.hpp
   tests/flow/FlowVocabularyTest.cpp
+  tests/ob/ObAsOfTest.cpp
   tests/ob/ObCaptureModeTest.cpp
   tests/ob/ObKeyTest.cpp
   tests/ob/ObLastChangeTest.cpp
