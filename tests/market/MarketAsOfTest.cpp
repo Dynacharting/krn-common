@@ -427,3 +427,41 @@ TEST(MarketAsOfChart, AFillOfTheBucketedPriceChartIsAccepted) {
       EXPECT_EQ(r.culprit.find("market.tick"), std::string::npos) << key << why(a);
   }
 }
+
+// SCRATCH (reviewer): a straggler more than H-1 ticks late, with a lookback
+// declared, is the last arrival. Latest read (`get`) vs replay.
+TEST(MarketAsOfReview, LatestAfterDeepStragglerWithLookback) {
+  const std::vector<std::string> keys = {"lastPrice", "volume", "openPrice",
+                                         "highPrice", "lowPrice"};
+  auto ordered = makeTicks(30);
+  auto live = withStragglers(ordered, {{10, 25}});   // tick 10 arrives last
+  ASSERT_EQ(live.back().ms, ordered[10].ms);
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  Rig a(3, market::MarketConfig{}, false, keys, keepAll);
+  Rig b(3, market::MarketConfig{}, false, keys, keepAll);
+  a.feed(live);
+  b.feed(ordered);
+  expectSameAsOf(a.store, b.store, keys, ordered);
+  for (const auto& k : keys)
+    EXPECT_TRUE(sameValue(a.store.get(kSym, k), b.store.get(kSym, k)))
+        << "latest " << k << ": live " << show(a.store.get(kSym, k)) << ", fill "
+        << show(b.store.get(kSym, k));
+}
+
+// Same, lookback declared on ONE key only ("bid", not a TA output): every
+// undeclared TA key's latest read.
+TEST(MarketAsOfReview, LatestAfterDeepStragglerUndeclaredKeys) {
+  const std::vector<std::string> keys = {"lastPrice", "volume", "openPrice",
+                                         "highPrice", "lowPrice"};
+  auto ordered = makeTicks(30);
+  auto live = withStragglers(ordered, {{10, 25}});
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  Rig a(3, market::MarketConfig{}, false, {"bid"}, keepAll);
+  Rig b(3, market::MarketConfig{}, false, {"bid"}, keepAll);
+  a.feed(live);
+  b.feed(ordered);
+  for (const auto& k : keys)
+    EXPECT_TRUE(sameValue(a.store.get(kSym, k), b.store.get(kSym, k)))
+        << "latest " << k << ": live " << show(a.store.get(kSym, k)) << ", fill "
+        << show(b.store.get(kSym, k));
+}
