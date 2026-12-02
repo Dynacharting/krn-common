@@ -236,6 +236,67 @@ TEST(MarketAsOfLateTick, BaseMetricsWithStragglersEqualTheReplay) {
   expectSameAsOf(a.store, b.store, keys, ordered);
 }
 
+// Review finding 1: a straggler later than the window's reach still leaves
+// the latest value (`get`) the newest tick's, with every key declared and with
+// only an unrelated key of the symbol declared.
+TEST(MarketAsOfLateTick, AFarStragglerLeavesTheLatestValueTheNewestTicks) {
+  const std::vector<std::string> keys = {"lastPrice", "volume", "openPrice",
+                                         "highPrice", "lowPrice"};
+  const auto ordered = makeTicks(30);
+  const auto live = withStragglers(ordered, {{10, 100}});   // arrives last
+  ASSERT_EQ(live.back().ms, ordered[10].ms);
+  const std::int64_t keepAll = 10'000'000 * kMsNs;
+  for (const auto& declared : {keys, std::vector<std::string>{"bid"}}) {
+    Rig a(3, market::MarketConfig{}, false, declared, keepAll);
+    Rig b(3, market::MarketConfig{}, false, declared, keepAll);
+    a.feed(live);
+    b.feed(ordered);
+    for (const auto& k : keys)
+      EXPECT_TRUE(sameValue(a.store.get(kSym, k), b.store.get(kSym, k)))
+          << k << " (declared: " << declared.front() << "): live "
+          << show(a.store.get(kSym, k)) << ", fill " << show(b.store.get(kSym, k));
+  }
+}
+
+// Review finding 2: with several ticks per event time the store keeps more
+// ticks' worth of versions than a tick count would; the computer's cap counts
+// times, so a straggler deep in the store's reach is still exact. Two ticks
+// per second for 120,000 s against the store's 100,000-version cap; the
+// straggler lands at +30000.5 s and arrives last.
+TEST(MarketAsOfLateTick, TheCapKeepsEveryTimeTheStoreHolds) {
+  const std::vector<std::string> keys = {"lastPrice", "volume", "openPrice",
+                                         "highPrice", "lowPrice"};
+  std::vector<Tick> ordered;
+  for (std::int64_t s = 0; s < 120'000; ++s) {
+    const double p = 100.0 + static_cast<double>(s % 10);
+    ordered.push_back(Tick{s * 1'000, p, 1.0});
+    ordered.push_back(Tick{s * 1'000, p + 0.5, 1.0});
+  }
+  const Tick late{30'000'500, 555.0, 3.0};
+  auto live = ordered;
+  live.push_back(late);
+  ordered.insert(std::upper_bound(ordered.begin(), ordered.end(), late,
+                     [](const Tick& x, const Tick& y) { return x.ms < y.ms; }),
+                 late);
+  const std::int64_t keepAll = 1'000'000'000LL * kMsNs;
+  Rig a(3, market::MarketConfig{}, false, keys, keepAll);
+  Rig b(3, market::MarketConfig{}, false, keys, keepAll);
+  a.feed(live);
+  b.feed(ordered);
+  for (std::int64_t ms : {late.ms, late.ms + 1, std::int64_t{30'001'000},
+                          std::int64_t{30'002'000}, std::int64_t{30'003'000}}) {
+    const std::int64_t ns = (kT0Ms + ms) * kMsNs;
+    for (const auto& k : keys) {
+      const auto l = a.store.getAsOf(kSym, k, ns);
+      const auto f = b.store.getAsOf(kSym, k, ns);
+      EXPECT_TRUE(sameValue(l, f)) << k << " as of +" << ms << "ms: live " << show(l)
+                                   << ", fill " << show(f);
+    }
+  }
+  EXPECT_TRUE(sameValue(a.store.getAsOf(kSym, "lastPrice", (kT0Ms + late.ms) * kMsNs),
+                        ArgType{555.0}));
+}
+
 // A retention that drops ticks: the computer keeps only what a reader can ask
 // about plus its windows. Inside the retention live still equals the fill;
 // a straggler older than everything kept writes no invented version, and the
