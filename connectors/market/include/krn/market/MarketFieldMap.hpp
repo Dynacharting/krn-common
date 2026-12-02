@@ -28,7 +28,7 @@ struct MarketFieldMap {
   // ITCH path puts the reconstructed book's top on the tick under exactly
   // these names (IngressApplier::injectTopOfBook), and with empty defaults the
   // scan ran zero times on every source that did not configure it.
-  std::vector<std::string> bidFields = {"bid"};
+  std::vector<std::string> bidFields;
   std::vector<std::string> askFields = {"ask"};
 
   // Field name for event timestamp in nanoseconds (empty = not extracted).
