@@ -359,7 +359,9 @@ TEST(BookRebuildParityTest, DeclaredWarmupMatchesTheBookFromTheSessionStart) {
             // Not vacuous: the book at the region start holds orders added on an
             // earlier day, which a replay begun that day would never see (unless
             // the region's first message is itself a Monday's Clear).
-            if (!s[at].clear) EXPECT_GT(s[at].carried, 0u);
+            if (!s[at].clear) {
+                EXPECT_GT(s[at].carried, 0u);
+            }
             const Outcome o = checkRegion(s, regionTs, declaredWarmupNs());
             if (::testing::Test::HasFailure()) return;
             EXPECT_GT(o.compared, 100u);
