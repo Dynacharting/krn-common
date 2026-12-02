@@ -70,6 +70,9 @@ public:
     static bool isValidSessionTz(const std::string& name);
 
     static constexpr uint64_t kNsPerDay = 86'400ULL * 1'000'000'000ULL;
+    /// A since-midnight `timestamp` at or above this is not a time of day
+    /// (the longest day is 25 h, a DST fall-back) and dates nothing.
+    static constexpr uint64_t kMaxSinceMidnightNs = 25ULL * 3'600ULL * 1'000'000'000ULL;
 
     /// The tick size ITCH symbols are booked at (NASDAQ equities: $0.01).
     static constexpr double kItchTickSize = 0.01;
