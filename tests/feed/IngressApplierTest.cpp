@@ -38,14 +38,11 @@ using namespace krn::feed;
 namespace {
 
 constexpr uint64_t kSec      = 1'000'000'000ULL;
-constexpr uint64_t kMidnight = 1'794'873'600ULL * kSec;   // 2026-11-17T00:00:00Z
 constexpr uint64_t kT0       = 34'200 * kSec;             // 09:30:00 since midnight
 
-ItchAdapter clockedAdapter() {
-  ItchAdapter::Options o;
-  o.wallClockNs = [] { return kMidnight + 52'200 * kSec; };
-  return ItchAdapter(std::move(o));
-}
+// ENC-1817: the ITCH adapter reads no clock and the feed has no date, so its
+// events carry no epoch time (0 = unknown) until ENC-1827.
+ItchAdapter plainItchAdapter() { return ItchAdapter{}; }
 
 struct Seen {
   FeedEvent event;
@@ -84,7 +81,7 @@ struct Rig {
   DeltaProbe                            probe;
   std::shared_ptr<Recorder>             rec = std::make_shared<Recorder>(&probe);
   IngressApplier                        applier{nullptr, &mgr, reg};
-  ItchAdapter                           itch = clockedAdapter();
+  ItchAdapter                           itch = plainItchAdapter();
 
   Rig() {
     reg->add(rec);
@@ -164,7 +161,7 @@ TEST(IngressApplierTest, ItchLifecycleObservedInOrderWithCauseAndTob) {
 
   // [0] add 1: empty → bid 1000x100.
   ASSERT_TRUE(std::holds_alternative<ObAddEvent>(s[0].event));
-  EXPECT_EQ(as<ObAddEvent>(s[0]).tsNs, kMidnight + kT0 + 1);
+  EXPECT_EQ(as<ObAddEvent>(s[0]).tsNs, 0u);   // no data date (ENC-1817)
   expectSide(s[0].tob.pre.bid, false, 0, 0, "add1 pre bid");
   expectSide(s[0].tob.post.bid, true, 1000, 100, "add1 post bid");
   EXPECT_DOUBLE_EQ(s[0].tob.post.bid.priceD, 10.00);
@@ -182,7 +179,7 @@ TEST(IngressApplierTest, ItchLifecycleObservedInOrderWithCauseAndTob) {
   // [3] execution update: cause Execution, touch 130 → 90.
   ASSERT_TRUE(std::holds_alternative<ObUpdateEvent>(s[3].event));
   EXPECT_EQ(as<ObUpdateEvent>(s[3]).cause, MutationCause::Execution);
-  EXPECT_EQ(as<ObUpdateEvent>(s[3]).tsNs, kMidnight + kT0 + 4);
+  EXPECT_EQ(as<ObUpdateEvent>(s[3]).tsNs, 0u);
   expectSide(s[3].tob.pre.bid, true, 1000, 130, "exec pre");
   expectSide(s[3].tob.post.bid, true, 1000, 90, "exec post");
   EXPECT_FALSE(s[3].unattributed);
@@ -425,7 +422,7 @@ TEST(IngressApplierTest, NoObserverAppliesIdentically) {
   reg->add(rec);
   IngressApplier plain(nullptr, &a, nullptr);
   IngressApplier watched(nullptr, &b, reg);
-  ItchAdapter ia = clockedAdapter(), ib = clockedAdapter();
+  ItchAdapter ia = plainItchAdapter(), ib = plainItchAdapter();
 
   const std::vector<std::string> msgs = {
     add(1, "B", 100, 10.00, kT0), add(2, "S", 50, 10.01, kT0),
@@ -746,7 +743,6 @@ TEST(IngressApplierTest, ItchTrackingCapOverflowLeavesNoOrphanOnBook) {
   OrderBookManager mgr;
   IngressApplier   applier{nullptr, &mgr};
   ItchAdapter::Options o;
-  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
   o.maxTrackedOrders = 3;
   ItchAdapter itch(std::move(o));
   auto feed = [&](const std::string& m) {
@@ -803,7 +799,6 @@ TEST(IngressApplierTest, ItchEvictionCrossSymbolDoesNotTakeTheSeqGate) {
   OrderBookManager mgr;
   IngressApplier   applier{nullptr, &mgr};
   ItchAdapter::Options o;
-  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
   o.maxTrackedOrders = 1;
   ItchAdapter itch(std::move(o));
   auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };
@@ -822,7 +817,6 @@ TEST(IngressApplierTest, ItchEvictionAppliesEvenWhenItsFrameIsDropped) {
   OrderBookManager mgr;
   IngressApplier   applier{nullptr, &mgr};
   ItchAdapter::Options o;
-  o.wallClockNs      = [] { return kMidnight + 52'200 * kSec; };
   o.maxTrackedOrders = 2;
   ItchAdapter itch(std::move(o));
   auto feed = [&](const std::string& m) { auto f = itch.translate(m); return applier.apply(f); };

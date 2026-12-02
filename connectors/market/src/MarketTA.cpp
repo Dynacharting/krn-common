@@ -363,13 +363,16 @@ void MarketTickComputer::compute(const std::string& symbol,
   for (const auto& vf : _fieldMap.volumeFields) {
     if (fields.tryGetNumber(vf, volume)) break;
   }
+  // ENC-1817: presence is tracked explicitly. A value of 0 is a price, not
+  // "not reported", so it never decides whether bid/ask/spread are written.
   double bid = 0.0, ask = 0.0;
+  bool hasBid = false, hasAsk = false;
   std::uint64_t tsNs = 0;
   for (const auto& bf : _fieldMap.bidFields) {
-    if (fields.tryGetNumber(bf, bid)) break;
+    if (fields.tryGetNumber(bf, bid)) { hasBid = true; break; }
   }
   for (const auto& af : _fieldMap.askFields) {
-    if (fields.tryGetNumber(af, ask)) break;
+    if (fields.tryGetNumber(af, ask)) { hasAsk = true; break; }
   }
   if (!_fieldMap.timestampField.empty()) {
     fields.tryGetUint64(_fieldMap.timestampField, tsNs);
@@ -394,9 +397,9 @@ void MarketTickComputer::compute(const std::string& symbol,
   }
 
   // Symbol admitted — now safe to publish the base atomics.
-  if (bid > 0.0) ctx.store->set(symbol, "bid", bid);
-  if (ask > 0.0) ctx.store->set(symbol, "ask", ask);
-  if (bid > 0.0 && ask > 0.0) ctx.store->set(symbol, "spread", ask - bid);
+  if (hasBid) ctx.store->set(symbol, "bid", bid);
+  if (hasAsk) ctx.store->set(symbol, "ask", ask);
+  if (hasBid && hasAsk) ctx.store->set(symbol, "spread", ask - bid);
   if (tsNs > 0) ctx.store->set(symbol, "timestamp", std::to_string(tsNs));
 
   // Run TA suite or fall back to lightweight base metrics.
