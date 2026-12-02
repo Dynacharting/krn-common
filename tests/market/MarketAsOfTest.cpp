@@ -33,6 +33,7 @@
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <iostream>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -464,4 +465,46 @@ TEST(MarketAsOfReview, LatestAfterDeepStragglerUndeclaredKeys) {
     EXPECT_TRUE(sameValue(a.store.get(kSym, k), b.store.get(kSym, k)))
         << "latest " << k << ": live " << show(a.store.get(kSym, k)) << ", fill "
         << show(b.store.get(kSym, k));
+}
+
+// SCRATCH (reviewer): two ticks per event time, more than kMaxKeptTicks of
+// them. The store's version cap counts TIMES (100k), the computer's tick cap
+// counts TICKS (100k + H), so the store keeps versions the computer has
+// already dropped the inputs of. A straggler landing there.
+TEST(MarketAsOfReview, EqualTimesPastTheTickCap) {
+  const std::vector<std::string> keys = {"lastPrice", "volume", "openPrice",
+                                         "highPrice", "lowPrice"};
+  std::vector<Tick> ordered;
+  const std::int64_t times = 120'000;
+  for (std::int64_t k = 1; k <= times; ++k) {
+    ordered.push_back(Tick{k * 1000, 100.0 + static_cast<double>(k % 13), 1.0});
+    ordered.push_back(Tick{k * 1000, 100.0 + static_cast<double>(k % 7) + 0.5, 2.0});
+  }
+  const Tick late{30'000 * 1000 + 500, 555.0, 3.0};
+  std::vector<Tick> live = ordered;
+  live.push_back(late);
+  std::vector<Tick> replay;
+  for (const Tick& t : ordered) {
+    replay.push_back(t);
+    if (t.ms == 30'000 * 1000 && replay.size() >= 2 && replay[replay.size()-2].ms == t.ms)
+      replay.push_back(late);
+  }
+  ASSERT_EQ(replay.size(), live.size());
+  const std::int64_t keepAll = 10'000'000LL * 1000 * kMsNs;
+  Rig a(3, market::MarketConfig{}, false, keys, keepAll);
+  Rig b(3, market::MarketConfig{}, false, keys, keepAll);
+  a.feed(live);
+  b.feed(replay);
+  for (std::int64_t ms : {late.ms, std::int64_t{30'001 * 1000}}) {
+    const std::int64_t ns = (kT0Ms + ms) * kMsNs;
+    for (const auto& k : keys) {
+      bool ea = false, eb = false;
+      const auto l = a.store.getAsOf(kSym, k, ns, &ea);
+      const auto f = b.store.getAsOf(kSym, k, ns, &eb);
+      EXPECT_TRUE(sameValue(l, f)) << k << " as of " << ms << ": live " << show(l)
+                                   << ", fill " << show(f);
+    }
+  }
+  std::cout << "versions live " << a.store.versionCount(kSym, "openPrice")
+            << " fill " << b.store.versionCount(kSym, "openPrice") << "\n";
 }
