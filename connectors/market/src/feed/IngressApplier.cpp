@@ -143,7 +143,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
     const bool wantAsk = !doc.HasMember("ask");
     if (!wantBid && !wantAsk) return;
 
-    const TopOfBook tob = false
+    const TopOfBook tob = obManager_->isStale(e.symbol)
                               ? TopOfBook{}
                               : obManager_->topOfBook(e.symbol);
     auto it = reported_.find(e.symbol);
