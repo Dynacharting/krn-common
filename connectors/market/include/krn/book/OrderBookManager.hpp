@@ -52,7 +52,7 @@ public:
     // at event time `tsNs` (a `book_events` Clear row). Unlike onReset it
     // needs no snapshot: the book (both ladders, every order, the synthetic-id
     // counters) is emptied and stays live (not stale), the epoch becomes
-    // `newEpoch`, the sequence is unset, `tsNs` (if non-zero) is stamped as the
+    // `newEpoch`, the sequence is unset, `tsNs` (0 for an untimed Clear) becomes the
     // last change, the published-delta sequence (`ob.meta.seq`) restarts at 0,
     // and the symbol is anchored. No delta is published for it, as for an
     // empty snapshot. The tick size is instrument state and is kept.

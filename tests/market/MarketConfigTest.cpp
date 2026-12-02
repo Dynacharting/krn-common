@@ -337,17 +337,17 @@ TEST(MarketConfigTest, ItchSessionTzRejectsAnUnknownZone) {
     std::remove(path);
 }
 
-// ENC-1757: book.warmupHours, the order book's declared warm-up span. 192 h by
+// ENC-1757: book.warmupHours, the order book's declared warm-up span. 240 h by
 // default; a whole number of hours in range is taken and consumed; anything
 // else keeps the previous value and is left unconsumed.
 TEST(MarketConfigTest, BookWarmupHoursParsesAndRefusesBadValues) {
-    EXPECT_EQ(MarketConfig{}.bookWarmupHours, 192);
+    EXPECT_EQ(MarketConfig{}.bookWarmupHours, 240);
     const std::string max = std::to_string(MarketConfig::kMaxBookWarmupHours);
     const std::string over = std::to_string(MarketConfig::kMaxBookWarmupHours + 1);
     struct Case { std::string val; int want; bool consumed; };
     for (const Case& c : {Case{"48", 48, true}, Case{max, MarketConfig::kMaxBookWarmupHours, true},
-                          Case{"0", 192, false}, Case{"-5", 192, false}, Case{"12h", 192, false},
-                          Case{"", 192, false}, Case{over, 192, false}}) {
+                          Case{"0", 240, false}, Case{"-5", 240, false}, Case{"12h", 240, false},
+                          Case{"", 240, false}, Case{over, 240, false}}) {
         SCOPED_TRACE("book.warmupHours=" + c.val);
         const char* path = "test_market_book_warmup.ini";
         {
