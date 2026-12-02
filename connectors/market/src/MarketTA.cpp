@@ -694,25 +694,20 @@ void MarketTickComputer::compute(const std::string& symbol,
     s.retStore = ctx.store;
     s.retGen = ctx.store->lookbackGeneration();
     s.retention = AsOfRetention{};
-    s.lookbackKeys.clear();
-    for (const auto& [field, r] : ctx.store->declaredLookbacks(symbol)) {
+    for (const auto& [field, r] : ctx.store->declaredLookbacks(symbol))
       s.retention.merge(r);
-      s.lookbackKeys.insert(field);
-    }
   }
 
   // ENC-1896: compute only the outputs something reads (see `readMask`); a
-  // key a clock declared a lookback on is read by that clock. ENC-1905: the
-  // mask is re-derived only when the engine's read interest moved (the
-  // generation is loaded before any `isRead`, as krn's contract requires).
+  // key a clock declared a lookback on is read by that clock (`isRead` covers
+  // it). ENC-1905: the mask is re-derived only when the engine's read
+  // interest moved (the generation is loaded before any `isRead`, as krn's
+  // contract requires).
   const std::uint64_t gen = ctx.readInterestGeneration();
   if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher || s.wantGen != gen) {
     readMask(symbol, ctx, s.want);
     s.anyWanted = false;
-    for (std::size_t i = 0; i < s.want.size(); ++i) {
-      if (!s.want[i] && s.lookbackKeys.count(_slots.names[i])) s.want[i] = 1;
-      s.anyWanted = s.anyWanted || s.want[i];
-    }
+    for (char w : s.want) s.anyWanted = s.anyWanted || w;
     s.wantGen = gen;
     s.wantStore = ctx.store;
     s.wantDisp = ctx.dispatcher;

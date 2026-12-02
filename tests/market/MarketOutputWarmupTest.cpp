@@ -74,6 +74,24 @@ market::MarketConfig shortTa() {
   return ta;
 }
 
+// Every period that MarketConfig accepts at its smallest (review finding:
+// an SMA, volume average or Bollinger band of 1 is still emitted only from a
+// two-tick window).
+market::MarketConfig unitTa() {
+  market::MarketConfig ta;
+  ta.taSMA = {1, 2};
+  ta.taEMA = {1, 2};
+  ta.taRSI = 1;
+  ta.taMACD_fast = 1;
+  ta.taMACD_slow = 1;
+  ta.taMACD_signal = 1;
+  ta.taBBands_n = 1;
+  ta.taMomentum = 1;
+  ta.taATR = 1;
+  ta.taVolAvg = 1;
+  return ta;
+}
+
 std::optional<ArgType> valueOf(const std::vector<std::pair<std::string, ArgType>>& r,
                                const std::string& key) {
   std::optional<ArgType> out;
@@ -113,8 +131,10 @@ engine::FillDeclaration marketTickDeclaration(const util::Config& cfg) {
 // Every count is exact: with exactly that many earlier trades the value is
 // live's, and with one fewer it is not (when the output's window fits in
 // `taHistoryMax`; past it the value is the window's, NaN or absent, both ways).
+// From the first trade on: a trade with fewer earlier ones than the count is
+// replayed with all of them, as a fill starting at the data's start is.
 TEST(MarketOutputWarmup, EachDeclaredCountIsExactByTheSuite) {
-  for (const auto& ta : {market::MarketConfig{}, shortTa()}) {
+  for (const auto& ta : {market::MarketConfig{}, shortTa(), unitTa()}) {
     for (std::size_t H : {std::size_t{1}, std::size_t{2}, std::size_t{40}, std::size_t{60}}) {
       const market::TASlots slots(ta);
       const auto warm = market::tickOutputWarmups(ta, H);
@@ -126,11 +146,12 @@ TEST(MarketOutputWarmup, EachDeclaredCountIsExactByTheSuite) {
         const std::size_t c = count[key];
         const bool fits = slots.windowTicks(i, ta, H) <= H;
         int tight = 0;
-        for (std::size_t t = 2 * H + 5; t < hist.size(); ++t) {
+        for (std::size_t t = 0; t < hist.size(); ++t) {
           const auto live = valueAfter(hist, t, t, H, ta, key);
-          EXPECT_TRUE(sameValue(valueAfter(hist, t, c, H, ta, key), live))
+          EXPECT_TRUE(sameValue(valueAfter(hist, t, std::min(c, t), H, ta, key), live))
               << key << " H=" << H << " t=" << t << " count=" << c;
-          if (c > 0 && !sameValue(valueAfter(hist, t, c - 1, H, ta, key), live)) ++tight;
+          if (c > 0 && c <= t && !sameValue(valueAfter(hist, t, c - 1, H, ta, key), live))
+            ++tight;
         }
         if (c > 0 && fits) {
           EXPECT_GT(tight, 0) << key << " H=" << H << ": count " << c << " is not tight";
