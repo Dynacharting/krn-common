@@ -461,27 +461,10 @@ void MarketTickComputer::compute(const std::string& symbol,
       : (kept.empty() ? 0 : kept.back().timeNs);
   const auto pos = std::upper_bound(kept.begin(), kept.end(), t,
       [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
-  const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
-  std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
+  const std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
   kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
-  if (newTime) ++s.times;
-  const std::size_t H = _maxHistory;
-  // Within one event time only the last H ticks can ever enter a window: a
-  // version is written only after a time's last tick, a tick at an existing
-  // time always joins its end, and a later window reaches back at most H - 1.
-  // So the group is trimmed to its last H exactly (no tick a window needs is
-  // lost, so this is not a drop).
-  {
-    const auto g0 = std::lower_bound(kept.begin(), kept.end(), t,
-        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-    const auto gs = static_cast<std::size_t>(g0 - kept.begin());
-    if (idx + 1 - gs > H) {
-      const std::size_t extra = idx + 1 - gs - H;
-      kept.erase(g0, g0 + static_cast<std::ptrdiff_t>(extra));
-      idx -= extra;
-    }
-  }
   const std::size_t n = kept.size();
+  const std::size_t H = _maxHistory;
 
   // The store's retention over this symbol's declared lookbacks. Every
   // declared key of the symbol is merged, not only this computer's outputs: a
@@ -535,17 +518,6 @@ void MarketTickComputer::compute(const std::string& symbol,
     perTick.push_back(std::move(results));
     results.clear();
   }
-  // The newest tick's version is always rewritten with the rest (its value
-  // is unchanged when it lies past the late tick's reach): the store's latest
-  // value (`get`) is the newest one in the versions it is handed, so a batch
-  // ending at an older time would leave that older value as the latest.
-  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, window, results)) {
-    times.push_back(kept[n - 1].timeNs);
-    for (const auto& kv : results)
-      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
-    perTick.push_back(std::move(results));
-    results.clear();
-  }
   // A key written before but absent from every recomputed tick still gets
   // its versions at those times removed (it had no value then).
   for (const auto& k : s.written)
@@ -576,21 +548,12 @@ void MarketTickComputer::compute(const std::string& symbol,
   // Keep what a reader can still ask about and its windows; drop the rest.
   const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
   auto dropFront = [&s, &kept] {
-    const std::int64_t ft = kept.front().timeNs;
-    s.droppedMaxNs = std::max(s.droppedMaxNs, ft);
+    s.droppedMaxNs = std::max(s.droppedMaxNs, kept.front().timeNs);
     ++s.dropped;
     kept.pop_front();
-    if (kept.empty() || kept.front().timeNs != ft) --s.times;
   };
   for (std::size_t k = 0; k < keepFrom; ++k) dropFront();
-  // The hard cap counts event TIMES, not ticks: the store caps each key's
-  // versions (one per time) at maxAsOfVersions(), and every time it may still
-  // hold must keep its window here, or a straggler there would be refused
-  // while the store went on answering with the version it held. H more times
-  // keep at least H ticks before the oldest such time.
-  const std::size_t maxTimes =
-      std::max(kMaxKeptTimes, ctx.store->maxAsOfVersions()) + H;
-  while (s.times > maxTimes) dropFront();
+  while (kept.size() > kMaxKeptTicks + H) dropFront();
 
   symLock.unlock();
   const auto& taResults = ownResults;
