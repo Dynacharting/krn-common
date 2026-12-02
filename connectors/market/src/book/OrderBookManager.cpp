@@ -102,7 +102,7 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     }
     // ENC-1894: the new epoch is ob.meta from here on, as of the last
     // stamped time (the reset is untimed). No level changes.
-    (void)0;
+    if (asOfOn_()) journalEpoch_(symbol, newEpoch);
 }
 
 void OrderBookManager::setRequireClearAnchor(bool on) {
