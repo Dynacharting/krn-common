@@ -139,7 +139,7 @@ void notifyAll(const ObserverList& obs, const FlowObservation& o) {
 void IngressApplier::injectTopOfBook(TickEvent& e) {
     if (!obManager_ || !e.payload || !e.payload->IsObject()) return;
     auto& doc = *e.payload;
-    const bool wantBid = (doc.RemoveMember("bid"), true);
+    const bool wantBid = !doc.HasMember("bid");
     const bool wantAsk = !doc.HasMember("ask");
     if (!wantBid && !wantAsk) return;
 
