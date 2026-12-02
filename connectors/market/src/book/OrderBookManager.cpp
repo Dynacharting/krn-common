@@ -165,11 +165,11 @@ void OrderBookManager::unsubscribeDeltas(const std::string& symbol, uint64_t sub
     it->second.erase(subId);
 }
 
-void OrderBookManager::maybePublishDelta_(const std::string& symbol,
-                                          const std::vector<LevelDelta>& levels,
-                                          std::optional<std::pair<Price,uint64_t>> newBid,
-                                          std::optional<std::pair<Price,uint64_t>> newAsk) {
-    if (levels.empty() && !newBid && !newAsk) return;
+uint64_t OrderBookManager::maybePublishDelta_(const std::string& symbol,
+                                              const std::vector<LevelDelta>& levels,
+                                              std::optional<std::pair<Price,uint64_t>> newBid,
+                                              std::optional<std::pair<Price,uint64_t>> newAsk) {
+    if (levels.empty() && !newBid && !newAsk) return 0;
 
     BookDelta d;
     d.symbol = symbol;
@@ -189,6 +189,7 @@ void OrderBookManager::maybePublishDelta_(const std::string& symbol,
         if (it != subs_.end()) handlersCopy = it->second;
     }
     for (auto& kv : handlersCopy) kv.second(d);
+    return d.seq;
 }
 
 // ENC-1645 review F3: the per-symbol locks this thread holds across a
@@ -254,8 +255,8 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
     if (asOfOn_()) {
         std::vector<AsOfChange> changes;
         diffRaw_(before, RawBook{}, changes);
-        journal_(symbol, symbolSlot_(symbol), std::move(changes),
-                 static_cast<int64_t>(tsNs), /*pending=*/false);
+        journal_(symbolSlot_(symbol), std::move(changes), static_cast<int64_t>(tsNs),
+                 /*pending=*/false, MetaChange{uint64_t{0}, newEpoch, tsNs});
     }
     metrics_.incSeqReset();
 }
@@ -297,8 +298,8 @@ void OrderBookManager::diffRaw_(const RawBook& before, const RawBook& after,
     }
 }
 
-void OrderBookManager::journal_(const std::string& symbol, SymbolSlot& slot,
-                                std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending) {
+void OrderBookManager::journal_(SymbolSlot& slot, std::vector<AsOfChange>&& changes,
+                                int64_t tsNs, bool pending, const MetaChange& meta) {
     AsOfJournal& j = slot.asOf;
     // An entry no stamp came for before this one keeps the time it was given:
     // only the newest entry is ever stamped.
@@ -316,34 +317,36 @@ void OrderBookManager::journal_(const std::string& symbol, SymbolSlot& slot,
     e.changeStart = j.changesBase + j.changes.size();
     e.nChanges = static_cast<uint32_t>(changes.size());
     for (auto& c : changes) j.changes.push_back(c);
-    {
-        std::lock_guard<std::mutex> lk(feedMx_);
-        auto it = feed_.find(symbol);
-        if (it != feed_.end()) { e.epoch = it->second.epoch; e.lastChangeTsNs = it->second.lastChangeTsNs; }
-    }
-    {
-        std::lock_guard<std::mutex> lk(subsMx_);
-        auto it = pubSeq_.find(symbol);
-        e.seq = (it == pubSeq_.end()) ? 0 : it->second;
-    }
+    if (meta.seq) j.curSeq = *meta.seq;
+    if (meta.epoch) j.curEpoch = *meta.epoch;
+    if (meta.lastChangeTsNs) j.curLastChangeTsNs = *meta.lastChangeTsNs;
+    e.seq = j.curSeq;
+    e.epoch = j.curEpoch;
+    e.lastChangeTsNs = j.curLastChangeTsNs;
     j.entries.push_back(e);
     trimAsOf_(j);
 }
 
-void OrderBookManager::journalReplace_(const std::string& symbol, const RawBook& before) {
+void OrderBookManager::journalReplace_(const std::string& symbol, const RawBook& before,
+                                       uint64_t pubSeq) {
     if (!asOfOn_()) return;
     std::vector<AsOfChange> changes;
     diffRaw_(before, captureRaw_(book(symbol)), changes);
-    journal_(symbol, symbolSlot_(symbol), std::move(changes), 0, /*pending=*/true);
+    MetaChange meta;
+    if (pubSeq) meta.seq = pubSeq;
+    journal_(symbolSlot_(symbol), std::move(changes), 0, /*pending=*/false, meta);
 }
 
 void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
-    if (!asOfOn_() || j.newestTs <= 0) return;
-    const int64_t cutoff = j.newestTs - asOfRetentionNs_;
+    if (!asOfOn_()) return;
+    // An untimed entry (time 0: no event time seen yet, e.g. ITCH before its
+    // session date) is never taken back out for any T > 0, so it is always
+    // droppable; a timed one once it is older than the retention.
+    const int64_t cutoff = j.newestTs > 0 ? j.newestTs - asOfRetentionNs_ : 0;
     // The newest entry is never dropped: it may still be awaiting its stamp.
     while (j.entries.size() > 1) {
         const AsOfEntry& f = j.entries.front();
-        if (f.pending || f.ts >= cutoff) break;
+        if (f.pending || (f.ts > 0 && f.ts >= cutoff)) break;
         if (f.ts > j.floorTs) j.floorTs = f.ts;
         j.baseSeq = f.seq; j.baseEpoch = f.epoch; j.baseLastChangeTsNs = f.lastChangeTsNs;
         for (uint32_t i = 0; i < f.nChanges; ++i) j.changes.pop_front();
@@ -359,11 +362,13 @@ void OrderBookManager::stampAsOf_(const std::string& symbol, uint64_t tsNs) {
         const int64_t t = static_cast<int64_t>(tsNs);
         j.lastTs = t;
         if (t > j.newestTs) j.newestTs = t;
+        j.curLastChangeTsNs = tsNs;   // noteChangeTime moves the live value too
         if (!j.entries.empty() && j.entries.back().pending) {
             AsOfEntry& e = j.entries.back();
             e.ts = t;
             e.pending = false;
             e.lastChangeTsNs = tsNs;
+            j.curLastChangeTsNs = tsNs;
             const std::size_t n = j.entries.size();
             e.prefixMax = (n > 1) ? std::max(j.entries[n - 2].prefixMax, t) : t;
         }
