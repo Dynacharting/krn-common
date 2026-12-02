@@ -105,6 +105,9 @@ TEST(MarketFieldMapTest, DefaultFieldMapFallsBackToPrice) {
     AtomicStore store;
     util::Config cfg;
     Dispatcher md(&pool, &store, cfg);
+    // ENC-1896: the tick computer writes only what is read; this test reads
+    // the store directly, so it declares the read, as any embedder does.
+    store.declareRead("FB", "lastPrice");
 
     md.onTick(makeTick("FB", {{"price", 250.0}, {"vol", 1000.0}}));
     pool.shutdown();
@@ -128,6 +131,8 @@ TEST(MarketFieldMapTest, CustomPriceFieldTriggersTA) {
     fm.priceFields  = {"last_trade_price"};
     fm.volumeFields = {"last_trade_volume"};
     auto md = makeDispatcherWithFieldMap(pool, store, cfg, std::move(fm));
+    store.declareRead("BTC", "lastPrice");   // ENC-1896: a direct store read
+    store.declareRead("BTC", "volume");
 
     md->onTick(makeTick("BTC", {{"last_trade_price", 41000.0},
                                  {"last_trade_volume", 1.0}}));
@@ -163,6 +168,8 @@ TEST(MarketFieldMapTest, CustomFieldMapIgnoresUnmappedPayload) {
 
     Dispatcher dummy(&pool, &store, cfg);
     engine::ComputeContext ctx{&store, &dummy, &pool};
+    store.declareRead("ETH_ISO", "lastPrice");   // ENC-1896: a direct store read
+    store.declareRead("ETH_ISO", "mean");
 
     // (1) Payload lacks the mapped price field "trade_px" — the custom computer
     // must extract no price and write NOTHING for this symbol.
@@ -199,6 +206,7 @@ TEST(MarketFieldMapTest, CustomFieldMapPriorityOrder) {
     market::MarketFieldMap fm;
     fm.priceFields = {"px", "trade_price", "lastPrice"};
     auto md = makeDispatcherWithFieldMap(pool, store, cfg, std::move(fm));
+    store.declareRead("TEST", "lastPrice");   // ENC-1896: a direct store read
 
     // Both "px" and "lastPrice" are in the payload. Custom computer uses
     // "px" (first in its list). Default computer uses "lastPrice" (first in
@@ -262,6 +270,11 @@ TEST(MarketFieldMapTest, TaDisabledSkipsTAIndicatorWrites) {
 
     Dispatcher dummy(&pool, &store, cfg);
     engine::ComputeContext ctx{&store, &dummy, &pool};
+    // ENC-1896: every key asserted below is read, so the absent TA keys are
+    // absent because TA is off, not because nothing reads them.
+    for (const char* k : {"lastPrice", "openPrice", "highPrice", "lowPrice", "sma_5",
+                          "rsi_14", "macd_line", "ema_12", "bollinger_upper"})
+        store.declareRead("TA_OFF", k);
 
     for (int i = 1; i <= 15; ++i) {
         Event ev = makeTick("TA_OFF", {{"lastPrice", 100.0 + i}, {"volume", 10.0}});
@@ -300,6 +313,7 @@ TEST(MarketFieldMapTest, MultipleTicksBuildHistoryWithCustomFieldMap) {
     fm.priceFields  = {"mid"};
     fm.volumeFields = {"qty"};
     auto md = makeDispatcherWithFieldMap(pool, store, cfg, std::move(fm), ta);
+    store.declareRead("C", "sma_3");   // ENC-1896: a direct store read
 
     md->onTick(makeTick("C", {{"mid", 10.0}, {"qty", 100.0}}));
     md->onTick(makeTick("C", {{"mid", 20.0}, {"qty", 200.0}}));

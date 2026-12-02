@@ -235,6 +235,7 @@ TEST(GapFixesTest, TaEnabledComputesIndicators) {
     util::Config cfg;
 
     Dispatcher md(&pool, &store, cfg);  // default field-map, taEnabled=true; default taSMA {5,20}
+    store.declareRead("TA_ON", "sma_5");   // ENC-1896: a direct store read
 
     // Send 15 ticks so SMA(5) can compute.
     for (int i = 1; i <= 15; ++i) {

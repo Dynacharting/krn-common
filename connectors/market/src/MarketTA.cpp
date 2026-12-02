@@ -20,11 +20,33 @@ namespace krn {
 // Minimum threshold for denominators to avoid division by near-zero values.
 static constexpr double EPSILON = 1e-6;
 
-static double computeMedian(const std::vector<TickEntry>& prices) {
-    if (prices.empty()) return std::numeric_limits<double>::quiet_NaN();
+namespace {
+
+// A window, oldest first, read in place. `computeTAValues` hands the suite a
+// vector; the tick computer hands it the kept ticks [lo, lo+n) of its deque,
+// so no tick is copied out per trade (ENC-1896: the copy alone was ~12% of a
+// replay, ENC-1778's profile).
+struct VectorWindow {
+  const std::vector<TickEntry>& v;
+  std::size_t size() const { return v.size(); }
+  const TickEntry& operator[](std::size_t i) const { return v[i]; }
+};
+
+template <class Kept>
+struct DequeWindow {
+  const Kept& d;
+  std::size_t lo;
+  std::size_t n;
+  std::size_t size() const { return n; }
+  const TickEntry& operator[](std::size_t i) const { return d[lo + i].entry; }
+};
+
+template <class W>
+double computeMedian(const W& prices) {
+    if (prices.size() == 0) return std::numeric_limits<double>::quiet_NaN();
     std::vector<double> vals;
     vals.reserve(prices.size());
-    for (const auto& e : prices) vals.push_back(e.price);
+    for (std::size_t i = 0; i < prices.size(); ++i) vals.push_back(prices[i].price);
     size_t n = vals.size();
     auto mid = vals.begin() + static_cast<std::ptrdiff_t>(n / 2);
     std::nth_element(vals.begin(), mid, vals.end());
@@ -37,7 +59,7 @@ static double computeMedian(const std::vector<TickEntry>& prices) {
 }
 
 // EMA over a raw double series
-static double emaOverSeries(const std::vector<double>& series, size_t period) {
+double emaOverSeries(const std::vector<double>& series, size_t period) {
     if (series.size() < period || period == 0) return std::numeric_limits<double>::quiet_NaN();
     double k = 2.0 / (period + 1);
     double val = series[series.size() - period];
@@ -46,21 +68,18 @@ static double emaOverSeries(const std::vector<double>& series, size_t period) {
     return val;
 }
 
-std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
-    const std::string& symbol,
-    const std::vector<TickEntry>& hist,
-    AtomicStore& store,
-    const market::MarketConfig& cfg
-) {
-    auto results = computeTAValues(hist, cfg);
-    // Single lock acquisition for all writes
-    if (!results.empty()) store.setBatch(symbol, results);
-    return results;
-}
+using S = market::TASlots;
 
-std::vector<std::pair<std::string, ArgType>> computeTAValues(
-    const std::vector<TickEntry>& hist,
-    const market::MarketConfig& cfg
+// The TA suite over `hist` (oldest first). `want` selects the outputs to
+// compute (ENC-1896); null computes every one. SELECTION NEVER CHANGES A
+// VALUE: each output's arithmetic, operand order and emission condition is
+// the full suite's, an unwanted output is only not computed and not emitted,
+// and the emitted ones keep the full suite's order.
+template <class W>
+std::vector<std::pair<std::string, ArgType>> computeSuite(
+    const W& hist,
+    const market::MarketConfig& cfg,
+    const std::vector<char>* want
 ) {
     const size_t n = hist.size();
     if (n == 0) return {};
@@ -77,40 +96,49 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
       return {};
     }
 
+    auto on = [want](std::size_t slot) { return !want || (*want)[slot] != 0; };
+    // SMA/EMA entries follow the fixed slots, in config order (TASlots).
+    auto smaOn = [&](std::size_t j) { return on(S::kFixed + j); };
+    auto emaOn = [&](std::size_t j) { return on(S::kFixed + cfg.taSMA.size() + j); };
+
     // Accumulate all results locally, then write via a single setBatch call.
     std::vector<std::pair<std::string, ArgType>> results;
     results.reserve(24); // typical max fields
 
     // Basic prices
-    double open = hist.front().price;
-    double last = hist.back().price;
+    double open = hist[0].price;
+    double last = hist[n - 1].price;
     double high = open;
     double low  = open;
     double sum = 0.0;
-    for (const auto& e : hist) {
-        double p = e.price;
-        high = std::max(high, p);
-        low  = std::min(low,  p);
-        sum += p;
+    const bool needBB = on(S::BollingerUpper) || on(S::BollingerLower) || on(S::VolatilityRank);
+    if (on(S::HighPrice) || on(S::LowPrice) || on(S::Mean) || on(S::VolatilityRank)) {
+      for (size_t i = 0; i < n; ++i) {
+          double p = hist[i].price;
+          high = std::max(high, p);
+          low  = std::min(low,  p);
+          sum += p;
+      }
     }
     double mean = sum / static_cast<double>(n);
-    double median = computeMedian(hist);
 
-    results.emplace_back("lastPrice", last);
-    results.emplace_back("openPrice", open);
-    results.emplace_back("highPrice", high);
-    results.emplace_back("lowPrice", low);
-    results.emplace_back("mean", mean);
-    results.emplace_back("median", median);
+    if (on(S::LastPrice))  results.emplace_back("lastPrice", last);
+    if (on(S::OpenPrice))  results.emplace_back("openPrice", open);
+    if (on(S::HighPrice))  results.emplace_back("highPrice", high);
+    if (on(S::LowPrice))   results.emplace_back("lowPrice", low);
+    if (on(S::Mean))       results.emplace_back("mean", mean);
+    if (on(S::Median))     results.emplace_back("median", computeMedian(hist));
 
     if (n == 1) return results;
 
-    results.emplace_back("prevClose", hist[n-2].price);
+    if (on(S::PrevClose)) results.emplace_back("prevClose", hist[n-2].price);
 
     // VWAP
-    double cumPV = 0.0, cumVol = 0.0;
-    for (const auto& e : hist) { cumPV += e.price * e.volume; cumVol += e.volume; }
-    results.emplace_back("vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
+    if (on(S::Vwap)) {
+      double cumPV = 0.0, cumVol = 0.0;
+      for (size_t i = 0; i < n; ++i) { cumPV += hist[i].price * hist[i].volume; cumVol += hist[i].volume; }
+      results.emplace_back("vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
+    }
 
     // SMA helper
     auto sma = [&](size_t period) -> double {
@@ -145,25 +173,27 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 
     // Pre-compute SMA(BBands_n) once for Bollinger and volatility_rank
     const size_t bbandsN = static_cast<size_t>(cfg.taBBands_n);
-    double smaBB = sma(bbandsN);
+    double smaBB = needBB ? sma(bbandsN) : 0.0;
     const bool haveBB = (n >= bbandsN);
 
     // SMA for each configured period (skip invalid entries)
-    for (int period : cfg.taSMA) {
-        if (period <= 0) continue;
+    for (std::size_t j = 0; j < cfg.taSMA.size(); ++j) {
+        const int period = cfg.taSMA[j];
+        if (period <= 0 || !smaOn(j)) continue;
         double val = sma(static_cast<size_t>(period));
         results.emplace_back("sma_" + std::to_string(period), val);
     }
 
     // EMA for each configured period (skip invalid entries)
-    for (int period : cfg.taEMA) {
-        if (period <= 0) continue;
+    for (std::size_t j = 0; j < cfg.taEMA.size(); ++j) {
+        const int period = cfg.taEMA[j];
+        if (period <= 0 || !emaOn(j)) continue;
         results.emplace_back("ema_" + std::to_string(period), ema(static_cast<size_t>(period)));
     }
 
     // RSI
     const size_t rsiP = static_cast<size_t>(cfg.taRSI);
-    if (n >= rsiP + 1) {
+    if (on(S::Rsi) && n >= rsiP + 1) {
         double gain = 0.0, loss = 0.0;
         for (size_t i = n - rsiP; i < n; ++i) {
             double d = hist[i].price - hist[i-1].price;
@@ -189,7 +219,10 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const size_t macdFast = static_cast<size_t>(cfg.taMACD_fast);
     const size_t macdSlow = static_cast<size_t>(cfg.taMACD_slow);
     const size_t macdSig  = static_cast<size_t>(cfg.taMACD_signal);
-    if (n >= macdSlow) {
+    const bool wantLine = on(S::MacdLine), wantSig = on(S::MacdSignal), wantHist = on(S::MacdHistogram);
+    if (!(wantLine || wantSig || wantHist)) {
+        // no MACD output is read
+    } else if (n >= macdSlow) {
         const double kFast = 2.0 / (macdFast + 1);
         const double kSlow = 2.0 / (macdSlow + 1);
 
@@ -215,26 +248,30 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 
         if (!macdSeries.empty()) {
             double macdLine = macdSeries.back();
-            results.emplace_back("macd_line", macdLine);
+            if (wantLine) results.emplace_back("macd_line", macdLine);
 
-            double signal = emaOverSeries(macdSeries, macdSig);
-            results.emplace_back("macd_signal", signal);
-            results.emplace_back("macd_histogram", macdLine - signal);
+            if (wantSig || wantHist) {
+              double signal = emaOverSeries(macdSeries, macdSig);
+              if (wantSig)  results.emplace_back("macd_signal", signal);
+              if (wantHist) results.emplace_back("macd_histogram", macdLine - signal);
+            }
         } else {
-            results.emplace_back("macd_line", 0.0);
-            results.emplace_back("macd_signal", 0.0);
-            results.emplace_back("macd_histogram", 0.0);
+            if (wantLine) results.emplace_back("macd_line", 0.0);
+            if (wantSig)  results.emplace_back("macd_signal", 0.0);
+            if (wantHist) results.emplace_back("macd_histogram", 0.0);
         }
     } else {
-        double macdLine = ema(macdFast) - ema(macdSlow);
-        results.emplace_back("macd_line", macdLine);
-        results.emplace_back("macd_signal", 0.0);
-        results.emplace_back("macd_histogram", 0.0);
+        if (wantLine) {
+          double macdLine = ema(macdFast) - ema(macdSlow);
+          results.emplace_back("macd_line", macdLine);
+        }
+        if (wantSig)  results.emplace_back("macd_signal", 0.0);
+        if (wantHist) results.emplace_back("macd_histogram", 0.0);
     }
 
     // Compute stddev(BBands_n) for Bollinger + volatility_rank (reuses smaBB)
     double stddevBB = 0.0;
-    if (haveBB) {
+    if (haveBB && needBB) {
         double sumSq = 0.0;
         for (size_t i = n - bbandsN; i < n; ++i) {
             double d = hist[i].price - smaBB;
@@ -245,23 +282,25 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 
     // Bollinger Bands
     if (haveBB) {
-        results.emplace_back("bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
-        results.emplace_back("bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerUpper)) results.emplace_back("bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerLower)) results.emplace_back("bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
     }
 
     // Momentum and ROC
     const size_t momP = static_cast<size_t>(cfg.taMomentum);
     if (n >= momP + 1) {
         double prevM = hist[n - momP - 1].price;
-        results.emplace_back("momentum_" + std::to_string(cfg.taMomentum), last - prevM);
-        results.emplace_back("roc_" + std::to_string(cfg.taMomentum),
-            std::abs(prevM) > EPSILON ? 100.0 * (last - prevM) / prevM
-                                      : std::numeric_limits<double>::quiet_NaN());
+        if (on(S::Momentum))
+          results.emplace_back("momentum_" + std::to_string(cfg.taMomentum), last - prevM);
+        if (on(S::Roc))
+          results.emplace_back("roc_" + std::to_string(cfg.taMomentum),
+              std::abs(prevM) > EPSILON ? 100.0 * (last - prevM) / prevM
+                                        : std::numeric_limits<double>::quiet_NaN());
     }
 
     // ATR
     const size_t atrP = static_cast<size_t>(cfg.taATR);
-    if (n >= atrP + 1) {
+    if (on(S::Atr) && n >= atrP + 1) {
         double trSum = 0.0;
         for (size_t i = n - atrP; i < n; ++i)
             trSum += std::abs(hist[i].price - hist[i-1].price);
@@ -270,27 +309,90 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     }
 
     // Volume metrics
-    results.emplace_back("volume", hist.back().volume);
+    if (on(S::Volume)) results.emplace_back("volume", hist[n - 1].volume);
     const size_t volP = static_cast<size_t>(cfg.taVolAvg);
-    if (n >= volP) {
+    if (on(S::VolumeAvg) && n >= volP) {
         double vol = 0.0;
         for (size_t i = n - volP; i < n; ++i) vol += hist[i].volume;
         results.emplace_back("volume_avg_" + std::to_string(cfg.taVolAvg), vol / static_cast<double>(volP));
     }
 
     // On-balance volume
-    double obv = 0.0;
-    for (size_t i = 1; i < n; ++i)
-        obv += (hist[i].price > hist[i-1].price ? hist[i].volume :
-                (hist[i].price < hist[i-1].price ? -hist[i].volume : 0.0));
-    results.emplace_back("obv", obv);
+    if (on(S::Obv)) {
+      double obv = 0.0;
+      for (size_t i = 1; i < n; ++i)
+          obv += (hist[i].price > hist[i-1].price ? hist[i].volume :
+                  (hist[i].price < hist[i-1].price ? -hist[i].volume : 0.0));
+      results.emplace_back("obv", obv);
+    }
 
     // Volatility rank (stddev/mean capped at 1) — reuses smaBB/stddevBB
-    if (mean != 0.0 && haveBB) {
+    if (on(S::VolatilityRank) && mean != 0.0 && haveBB) {
         results.emplace_back("volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
     }
 
     return results;
+}
+
+} // namespace
+
+namespace market {
+
+TASlots::TASlots(const MarketConfig& cfg) {
+  names.assign(kFixed, std::string{});
+  names[LastPrice]      = "lastPrice";
+  names[OpenPrice]      = "openPrice";
+  names[HighPrice]      = "highPrice";
+  names[LowPrice]       = "lowPrice";
+  names[Mean]           = "mean";
+  names[Median]         = "median";
+  names[PrevClose]      = "prevClose";
+  names[Vwap]           = "vwap";
+  names[Rsi]            = "rsi_" + std::to_string(cfg.taRSI);
+  names[MacdLine]       = "macd_line";
+  names[MacdSignal]     = "macd_signal";
+  names[MacdHistogram]  = "macd_histogram";
+  names[BollingerUpper] = "bollinger_upper";
+  names[BollingerLower] = "bollinger_lower";
+  names[Momentum]       = "momentum_" + std::to_string(cfg.taMomentum);
+  names[Roc]            = "roc_" + std::to_string(cfg.taMomentum);
+  names[Atr]            = "atr_" + std::to_string(cfg.taATR);
+  names[Volume]         = "volume";
+  names[VolumeAvg]      = "volume_avg_" + std::to_string(cfg.taVolAvg);
+  names[Obv]            = "obv";
+  names[VolatilityRank] = "volatility_rank";
+  for (int p : cfg.taSMA) names.push_back("sma_" + std::to_string(p));
+  for (int p : cfg.taEMA) names.push_back("ema_" + std::to_string(p));
+  for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
+}
+
+} // namespace market
+
+std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
+    const std::string& symbol,
+    const std::vector<TickEntry>& hist,
+    AtomicStore& store,
+    const market::MarketConfig& cfg
+) {
+    auto results = computeTAValues(hist, cfg);
+    // Single lock acquisition for all writes
+    if (!results.empty()) store.setBatch(symbol, results);
+    return results;
+}
+
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
+    const market::MarketConfig& cfg
+) {
+    return computeSuite(VectorWindow{hist}, cfg, nullptr);
+}
+
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
+    const market::MarketConfig& cfg,
+    const std::vector<char>& want
+) {
+    return computeSuite(VectorWindow{hist}, cfg, &want);
 }
 
 // ---------- MarketTickComputer ----------
@@ -312,6 +414,7 @@ void initSkipFields(std::unordered_set<std::string>& dst) {
 
 MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketConfig ta)
   : _ta(std::move(ta))
+  , _slots(_ta)
   , _fieldMap()  // default field-map (NASDAQ-style names)
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
@@ -323,11 +426,43 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
                                        market::MarketFieldMap fieldMap,
                                        market::MarketConfig ta)
   : _ta(std::move(ta))
+  , _slots(_ta)
   , _fieldMap(std::move(fieldMap))
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
 {
   initSkipFields(_skipFields);
+}
+
+// ENC-1896 (chart-fill SPEC D-y). Which outputs anything reads, for this
+// symbol, right now: a key is read when a Listener is registered on it
+// (push), when a pull read of it was declared on the store
+// (`AtomicStore::declareRead`, which every `AtomicAccessor` makes at build),
+// or when a clock declared a lookback on it. Those are the only ways the
+// engine reads a stored key, so an output with none of them is computed for
+// no one and is skipped. Rebuilt on every trade from the engine's own state:
+// a subscription that arrives mid-stream is seen at the symbol's next trade.
+void MarketTickComputer::readMask(const std::string& symbol,
+                                  const engine::ComputeContext& ctx,
+                                  std::vector<char>& want) const {
+  const auto& names = _slots.names;
+  want.assign(names.size(), 0);
+  const std::unordered_set<std::string>* sealed =
+      ctx.store ? ctx.store->sealedReadFieldsFor(symbol) : nullptr;
+  std::vector<std::pair<std::string, std::string>> reads;
+  if (ctx.store && !ctx.store->readsSealed()) reads = ctx.store->readKeys();
+  auto pulled = [&](const std::string& key) {
+    if (sealed) return sealed->count(key) != 0;
+    // `readKeys` is sorted by (streamKey, field).
+    return std::binary_search(reads.begin(), reads.end(),
+                              std::pair<std::string, std::string>{symbol, key});
+  };
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const std::string& key = names[i];
+    bool read = pulled(key);
+    if (!read && ctx.dispatcher) read = !ctx.dispatcher->listenersFor(symbol, key).empty();
+    want[i] = read ? 1 : 0;
+  }
 }
 
 // The window of the tick at `i` is the `taHistoryMax` ticks ending at it, in
@@ -337,30 +472,33 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
 // event-time order (a dropped tick at an equal time arrived first), so a
 // window starting at or after `droppedMaxNs` holds exactly the right ticks.
 bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
-                                   std::vector<TickEntry>& window,
                                    std::vector<std::pair<std::string, ArgType>>& out) const {
   out.clear();
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
   if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  window.clear();
-  for (std::size_t j = lo; j <= i; ++j) window.push_back(s.kept[j].entry);
+  const DequeWindow<std::deque<KeptTick>> window{s.kept, lo, i + 1 - lo};
+  const std::vector<char>& want = s.want;
 
   if (_fieldMap.taEnabled) {
-    out = computeTAValues(window, _ta);
+    out = computeSuite(window, _ta, &want);
     return true;
   }
   // Lightweight base metrics when the TA suite is off.
-  out.emplace_back("lastPrice", window.back().price);
-  out.emplace_back("volume", window.back().volume);
-  out.emplace_back("openPrice", window.front().price);
-  double high = window.front().price, low = high;
-  for (const auto& e : window) {
-    high = std::max(high, e.price);
-    low  = std::min(low, e.price);
+  using S = market::TASlots;
+  const std::size_t n = window.size();
+  if (want[S::LastPrice]) out.emplace_back("lastPrice", window[n - 1].price);
+  if (want[S::Volume])    out.emplace_back("volume", window[n - 1].volume);
+  if (want[S::OpenPrice]) out.emplace_back("openPrice", window[0].price);
+  if (want[S::HighPrice] || want[S::LowPrice]) {
+    double high = window[0].price, low = high;
+    for (std::size_t j = 0; j < n; ++j) {
+      high = std::max(high, window[j].price);
+      low  = std::min(low, window[j].price);
+    }
+    if (want[S::HighPrice]) out.emplace_back("highPrice", high);
+    if (want[S::LowPrice])  out.emplace_back("lowPrice", low);
   }
-  out.emplace_back("highPrice", high);
-  out.emplace_back("lowPrice", low);
   return true;
 }
 
@@ -491,9 +629,29 @@ void MarketTickComputer::compute(const std::string& symbol,
     s.retStore = ctx.store;
     s.retGen = ctx.store->lookbackGeneration();
     s.retention = AsOfRetention{};
-    for (const auto& [field, r] : ctx.store->declaredLookbacks(symbol))
+    s.lookbackKeys.clear();
+    for (const auto& [field, r] : ctx.store->declaredLookbacks(symbol)) {
       s.retention.merge(r);
+      s.lookbackKeys.insert(field);
+    }
   }
+
+  // ENC-1896: compute only the outputs something reads (see `readMask`); a
+  // key a clock declared a lookback on is read by that clock.
+  readMask(symbol, ctx, s.want);
+  bool anyWanted = false;
+  for (std::size_t i = 0; i < s.want.size(); ++i) {
+    if (!s.want[i] && s.lookbackKeys.count(_slots.names[i])) s.want[i] = 1;
+    anyWanted = anyWanted || s.want[i];
+  }
+  auto isWanted = [this, &s](const std::string& key) {
+    auto it = _slots.bySlotName.find(key);
+    if (it == _slots.bySlotName.end()) return false;
+    for (std::size_t slot : it->second)
+      if (s.want[slot]) return true;
+    return false;
+  };
+
   // `vf`: the oldest tick whose version a reader can still ask about — the
   // newest one before the cutoff (in force at it). With no lookback declared
   // only the newest value is read.
@@ -519,15 +677,14 @@ void MarketTickComputer::compute(const std::string& symbol,
   using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
   std::vector<std::string> keyOrder;
   std::unordered_map<std::string, Versions> byKey;
-  std::vector<TickEntry> window;
   std::vector<std::pair<std::string, ArgType>> results;
   std::vector<std::pair<std::string, ArgType>> ownResults;   // the arriving tick's
   bool ownKnown = false;
   std::vector<std::int64_t> times;
   std::vector<std::vector<std::pair<std::string, ArgType>>> perTick;
-  for (std::size_t i = first; i <= last && first <= last; ++i) {
+  for (std::size_t i = first; anyWanted && i <= last && first <= last; ++i) {
     if (i + 1 < n && kept[i + 1].timeNs == kept[i].timeNs) continue;
-    if (!resultsAt(s, i, window, results)) continue;   // window not known
+    if (!resultsAt(s, i, results)) continue;   // window not known
     times.push_back(kept[i].timeNs);
     if (i == idx) { ownResults = results; ownKnown = true; }
     for (const auto& kv : results)
@@ -539,7 +696,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // is unchanged when it lies past the late tick's reach): the store's latest
   // value (`get`) is the newest one in the versions it is handed, so a batch
   // ending at an older time would leave that older value as the latest.
-  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, window, results)) {
+  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, results)) {
     times.push_back(kept[n - 1].timeNs);
     for (const auto& kv : results)
       if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
@@ -547,9 +704,11 @@ void MarketTickComputer::compute(const std::string& symbol,
     results.clear();
   }
   // A key written before but absent from every recomputed tick still gets
-  // its versions at those times removed (it had no value then).
+  // its versions at those times removed (it had no value then). Only a key
+  // that is read: an unread one was not computed, so its absence says nothing.
   for (const auto& k : s.written)
-    if (!times.empty() && byKey.emplace(k, Versions{}).second) keyOrder.push_back(k);
+    if (!times.empty() && isWanted(k) && byKey.emplace(k, Versions{}).second)
+      keyOrder.push_back(k);
   for (auto& [key, vs] : byKey) vs.reserve(times.size());
   for (std::size_t j = 0; j < times.size(); ++j) {
     for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
@@ -571,7 +730,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // The arriving tick's own outputs, for the listeners below. It may not be
   // among the versions written (a later tick at its time, or older than any
   // reader asks about); its value is still the one replay emits for it.
-  if (!ownKnown) ownKnown = resultsAt(s, idx, window, ownResults);
+  if (!ownKnown && anyWanted) ownKnown = resultsAt(s, idx, ownResults);
 
   // Keep what a reader can still ask about and its windows; drop the rest.
   const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
