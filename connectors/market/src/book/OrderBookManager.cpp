@@ -113,8 +113,11 @@ bool OrderBookManager::bookReadable(const std::string& symbol) const {
 
 void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) {
     if (tsNs == 0) return;
-    std::lock_guard<std::mutex> lk(feedMx_);
-    feed_[symbol].lastChangeTsNs = tsNs;
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        feed_[symbol].lastChangeTsNs = tsNs;
+    }
+    if (asOfOn_()) stampAsOf_(symbol, tsNs);   // ENC-1894
 }
 
 bool OrderBookManager::isStale(const std::string& symbol) const {
@@ -228,10 +231,15 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
     }
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
+    // ENC-1894: the Clear is journalled as every level it removes, so a read
+    // as of a time before it still sees the book it emptied.
+    RawBook before;
+    if (asOfOn_()) before = captureRaw_(book(symbol));
     book(symbol).clearAll();
     {
         std::lock_guard<std::mutex> lk(feedMx_);
         auto& st = feed_[symbol];
+        if (!st.anchored) st.anchorTsNs = tsNs;   // ENC-1894: the first Clear's time
         st.epoch = newEpoch; st.stale = false; st.lastSeq = 0; st.anchored = true;
         // The Clear's own time, or none for an untimed Clear: either way a
         // function of the data from the Clear on, never of where a replay began.

@@ -358,6 +358,8 @@ private:
     void journal_(const std::string& symbol, SymbolSlot& slot,
                   std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending);
     void trimAsOf_(AsOfJournal& j) const;
+    // noteChangeTime's half: stamp the newest pending entry with `tsNs`.
+    void stampAsOf_(const std::string& symbol, uint64_t tsNs);
     static void diffRaw_(const RawBook& before, const RawBook& after,
                          std::vector<AsOfChange>& out);
 
