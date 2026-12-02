@@ -133,20 +133,29 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
          std::to_string(comps.size()));
 
   // Trades-only trees are fillable. The planned warm-up holds the window's
-  // period and the TA computer's taHistoryMax records.
+  // period and, per output field (ENC-1905), only the warm-up of the TA
+  // computer's outputs the tree reads: none for the raw price (a
+  // pass-through), 19 earlier trades for sma_20.
   const auto bars = analyze(kTradeBars, cfg);
   if (!bars.fillable()) fail("trade bars should be fillable:" + describe(bars));
   if (bars.warmup.spanNs != 60 * kNsPerSec)
     fail("trade bars span: want 60s, got " + std::to_string(bars.warmup.spanNs));
-  if (bars.warmup.count != static_cast<std::uint64_t>(taHistoryMax))
-    fail("trade bars count: want " + std::to_string(taHistoryMax) + ", got " +
-         std::to_string(bars.warmup.count));
+  if (bars.warmup.count != 0)
+    fail("trade bars count: want 0, got " + std::to_string(bars.warmup.count));
 
   const auto ta = analyze(kTradeTa, cfg);
   if (!ta.fillable()) fail("trade TA read should be fillable:" + describe(ta));
-  if (ta.warmup.count != static_cast<std::uint64_t>(taHistoryMax))
-    fail("trade TA count: want " + std::to_string(taHistoryMax) + ", got " +
-         std::to_string(ta.warmup.count));
+  if (ta.warmup.count != 19)
+    fail("trade TA count: want 19, got " + std::to_string(ta.warmup.count));
+
+  // An output over the whole window (an EMA, seeded from the oldest tick
+  // held) waits taHistoryMax - 1 earlier trades: it follows the engine config.
+  const auto ema = analyze(R"({"streamKey":"NVDA","field":"lastPrice",
+      "node":{"type":"AtomicAccessor","field":"ema_26"}})", cfg);
+  if (!ema.fillable()) fail("trade EMA read should be fillable:" + describe(ema));
+  if (ema.warmup.count != static_cast<std::uint64_t>(taHistoryMax - 1))
+    fail("trade EMA count: want " + std::to_string(taHistoryMax - 1) + ", got " +
+         std::to_string(ema.warmup.count));
 
   // ENC-1894: a tree reading `ob.*` is fillable now that the provider has an
   // as-of lookup (krn ENC-1892 refuses a replayable provider without one).

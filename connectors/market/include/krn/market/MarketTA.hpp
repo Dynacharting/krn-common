@@ -39,7 +39,28 @@ struct TASlots {
   std::vector<std::string> names;   // the key each slot writes
   // key -> its slots (a period listed twice in `taSMA` is two slots, one key)
   std::unordered_map<std::string, std::vector<std::size_t>> bySlotName;
+  // ENC-1905: how many of the newest ticks slot `slot`'s value needs to be
+  // emitted as live emits it (before capping at the `taHistoryMax`-tick
+  // window): what its arithmetic reads (`readsTicks`), and at least two for
+  // every output the suite emits only past its one-tick return.
+  std::size_t windowTicks(std::size_t slot, const MarketConfig& cfg,
+                          std::size_t taHistoryMax) const;
+  std::size_t readsTicks(std::size_t slot, const MarketConfig& cfg,
+                         std::size_t taHistoryMax) const;
 };
+
+// ENC-1905 (krn ENC-1904; chart-fill SPEC D-p): EVERY key MarketTickComputer
+// writes or notifies, each with the count of the symbol's earlier trades after
+// which its value equals live — the computer's per-field warm-up, in records
+// before the trade (krn `HistoryDepth::count`). A value of the tick alone (a
+// pass-through: lastPrice, bid, ask, spread, timestamp) needs 0; an output
+// over the newest k ticks needs min(k, taHistoryMax) - 1, where k is at least
+// two for every output the suite emits only from a two-tick window (`volume`,
+// and an SMA, volume average or Bollinger band of period 1). The list is
+// complete: krn treats a key missing from it as never warm. A key listed
+// twice (a period repeated in the config) has one depth.
+std::vector<std::pair<std::string, std::uint64_t>>
+tickOutputWarmups(const MarketConfig& cfg, std::size_t taHistoryMax);
 } // namespace market
 
 /**
@@ -118,13 +139,14 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // ONLY WHAT IS READ (ENC-1896, chart-fill SPEC D-y). An output is computed
 // and written only while something reads it for that symbol: a Listener on
 // the key, a pull read declared on the store (`AtomicStore::declareRead`), or
-// a clock's lookback. That set is rebuilt from the engine on every trade, so
-// a fill, whose trees are built before its replay, writes exactly the values
-// it did before for every key it reads. Live, a key a NEW reader reads (a new
-// subscription, or a split child built on its key's first value) gets its
-// first value at the symbol's next trade — except a Listener built by this
+// a clock's lookback. That set is re-derived from the engine whenever its
+// read-interest generation moves (krn ENC-1900; ENC-1905 here), and only then,
+// so a fill, whose trees are built before its replay, writes exactly the
+// values it did before for every key it reads. Live, a key a NEW reader reads
+// (a new subscription, or a split child built on its key's first value) gets
+// its first value at the symbol's next trade — except a Listener built by this
 // computer's own push (a split child, pool-less), which gets the same trade's
-// later keys exactly as before: the read set is re-read after each push.
+// later keys exactly as before: the generation is compared after each push.
 // An embedder that reads
 // the store directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
@@ -169,11 +191,17 @@ private:
     const AtomicStore*              retStore { nullptr };
     std::uint64_t                   retGen { 0 };
     AsOfRetention                   retention {};
-    std::unordered_set<std::string> lookbackKeys;    // keys with a declared lookback
     std::vector<char>               want;            // per TASlots slot: read now
+    bool                            anyWanted { false };
+    // ENC-1905: the engine's read-interest generation `want` was derived at,
+    // and the store and dispatcher it was derived from (null: not yet).
+    std::uint64_t                   wantGen { 0 };
+    const AtomicStore*              wantStore { nullptr };
+    const Dispatcher*               wantDisp { nullptr };
   };
 
-  // One flag per `_slots` slot: read by a Listener or a declared pull read.
+  // One flag per `_slots` slot: read by a Listener, a declared pull read or a
+  // lookback (`ComputeContext::isRead`). Load the generation BEFORE calling.
   void readMask(const std::string& symbol, const engine::ComputeContext& ctx,
                 std::vector<char>& want) const;
 
