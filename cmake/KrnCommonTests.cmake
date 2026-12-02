@@ -1,8 +1,8 @@
 # krn_common_tests: krn's krn_market_tests, imported verbatim from krn at
 # ca544ec (purity SPEC D13, D17). Path mapping: identity. The list mirrors
 # krn's KRN_MARKET_TEST_SOURCES there, plus MarketConfigTest.cpp and
-# MarketRegistrationTest.cpp (ENC-1576), and MarketFillDeclarationTest.cpp
-# (ENC-1769).
+# MarketRegistrationTest.cpp (ENC-1576), MarketFillDeclarationTest.cpp
+# (ENC-1769) and MarketAsOfTest.cpp (ENC-1886).
 # Included from the root CMakeLists.txt when KRN_COMMON_BUILD_TESTS is ON,
 # after KrnEngine.cmake, KrnConnectorMarket.cmake and googletest.
 #
@@ -46,6 +46,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/market/GapFixesTest.cpp
   tests/market/IndicatorsTest.cpp
   tests/market/IntegrationTest.cpp
+  tests/market/MarketAsOfTest.cpp
   tests/market/MarketConfigTest.cpp
   tests/market/MarketFieldMapTest.cpp
   tests/market/MarketFillDeclarationTest.cpp
