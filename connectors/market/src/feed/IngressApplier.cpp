@@ -155,7 +155,6 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
         if (!want) return;
         if (lv.present) {
             doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
-            seen |= bit;
         } else if (seen & bit) {
             doc.AddMember(rapidjson::StringRef(key),
                           std::numeric_limits<double>::quiet_NaN(), alloc);
