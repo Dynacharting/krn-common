@@ -651,7 +651,7 @@ constexpr uint64_t kT0 = 34'200 * kSec;   // 09:30:00 since midnight
 
 } // anonymous namespace
 
-TEST(ItchAdapterTest, AddCarriesEpochTsNs) {
+TEST(ItchAdapterTest, AddCarriesUnknownTsNs) {
     auto adapter = flowAdapter();
     auto events = adapter.translate(addMsg(1, "B", 100, 10.0, kT0 + 17));
 
@@ -661,7 +661,7 @@ TEST(ItchAdapterTest, AddCarriesEpochTsNs) {
     EXPECT_FALSE(add.replacesOrderId.has_value());
 }
 
-TEST(ItchAdapterTest, AddMpidCarriesEpochTsNs) {
+TEST(ItchAdapterTest, AddMpidCarriesUnknownTsNs) {
     auto adapter = flowAdapter();
     auto events = adapter.translate(JsonBuilder().str("type", "add_order_mpid")
         .uint("timestamp", kT0).str("stock", "FLOW").uint("orderRef", 1)
