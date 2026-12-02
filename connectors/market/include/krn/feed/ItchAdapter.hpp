@@ -25,12 +25,16 @@ namespace krn::feed {
 ///   - stockLocate → ticker mapping (ITCH pads to 8 chars)
 ///   - Live order tracking (needed to resolve partial fills / cancels)
 ///
-/// Time. ITCH's `timestamp` is ns since midnight in the *session time zone*
-/// (`Options::sessionTz`), and the feed carries no date. The epoch time of an
-/// event therefore needs a session date from the data, which no message
-/// supplies yet (ENC-1826 adds one on the wire; ENC-1827 reads it). Until then
-/// every emitted `tsNs` / `timestampNs` is 0 = unknown: the adapter never
-/// reads a clock to guess the date (chart fill SPEC D-f, ENC-1817).
+/// Time. ITCH's `timestamp` is ns since midnight of the session date. The
+/// date comes from the data only (ENC-1826 / ENC-1827): a `system_event` that
+/// carries `date` ("YYYY-MM-DD") and optionally `tz` (an IANA name or "UTC";
+/// absent = `Options::sessionTz`) anchors the session at that date's midnight
+/// in that zone. Every later message's epoch time is that midnight + its own
+/// `timestamp`, until the next dated `system_event` re-anchors (a new day).
+/// That one value is every emitted `tsNs` (Ob* events) and the trade tick's
+/// `timestampNs`. Before any date, after a malformed one, and after a
+/// reconnect until the new connection sends one, it is 0 = unknown: the
+/// adapter never reads a clock to guess the date (chart fill SPEC D-f).
 class ItchAdapter : public IFeedAdapter {
 public:
     struct Options {
@@ -48,6 +52,19 @@ public:
     explicit ItchAdapter(Options opts);
 
     std::vector<FeedEvent> translate(const std::string& rawMessage) override;
+
+    /// A new connection is a new session: its date is unknown until that
+    /// connection sends one (the feed sends it first on every subscribe).
+    void onConnected() override;
+
+    /// Epoch ns of midnight of the current session date, or nullopt when no
+    /// date has been seen on this connection.
+    std::optional<uint64_t> sessionMidnightNs() const { return sessionMidnightNs_; }
+
+    /// Epoch ns of midnight starting `date` ("YYYY-MM-DD", a real calendar
+    /// date) in `tz` (nullptr = UTC); nullopt when `date` is malformed.
+    static std::optional<uint64_t> midnightNs(const std::string& date,
+                                              const std::chrono::time_zone* tz);
 
     /// True for "UTC" and for any name the tzdb resolves.
     static bool isValidSessionTz(const std::string& name);
@@ -75,8 +92,8 @@ private:
     static std::optional<uint64_t> parseMatchNumber(const rapidjson::Value& doc);
 
     /// Build a TickEvent with lastPrice + volume fields for TA computation.
-    static TickEvent makeTradeTickEvent(const std::string& symbol,
-                                        double price, uint64_t size);
+    TickEvent makeTradeTickEvent(const std::string& symbol,
+                                 double price, uint64_t size) const;
 
     // ---- ITCH protocol state ----
 
@@ -118,10 +135,13 @@ private:
     void untrack(std::unordered_map<uint64_t, OrderState>::iterator it);
 
     // ---- Session time (ITCH timestamp → epoch ns) ----
-    const std::chrono::time_zone* tz_ = nullptr;   // nullptr = UTC
+    const std::chrono::time_zone* tz_ = nullptr;   // nullptr = UTC; default zone
     std::size_t  maxTrackedOrders_;
-    // Epoch ns of the message being translated: always 0 = unknown until a
-    // data-borne session date exists (ENC-1827).
+    /// Midnight of the session date from the last dated system_event on this
+    /// connection (ENC-1827); nullopt = no date known.
+    std::optional<uint64_t> sessionMidnightNs_;
+    // Epoch ns of the message being translated: session midnight + its
+    // `timestamp`, or 0 = unknown (no date, or no `timestamp` on the message).
     uint64_t     msgTsNs_ = 0;
 };
 

@@ -15,9 +15,9 @@
 //     unset (AtomicStore::get answers nullopt). Conversely a reported 0 is a
 //     value and is stored.
 //
-//  3. NO TIMESTAMP WITHOUT A DATE FROM THE DATA. ITCH stamps nanoseconds since
-//     midnight and the feed carries no date, so the `timestamp` atomic stays
-//     absent on this path until a data-borne date source exists.
+//  3. TIMESTAMP ONLY FROM A DATE IN THE DATA. ITCH stamps nanoseconds since
+//     midnight; the date comes only from the feed's session-date message
+//     (ENC-1826/ENC-1827). Before one, `timestamp` stays absent.
 //
 // `spread` is asserted as `ask - bid` exactly, never `> 0`: feed-simulator
 // publishes crossing add_order frames (see the README).
@@ -97,6 +97,7 @@ std::string typeOf(const std::string& line) {
 struct TickObs {
   std::optional<double> bid, ask;          // what the tick carried
   std::optional<double> bookBid, bookAsk;  // the book at dispatch time
+  std::int64_t eventTimeNs = 0;            // the engine's event time (ENC-1827)
 };
 
 class TickTap : public engine::IEventComputer {
@@ -104,8 +105,9 @@ public:
   explicit TickTap(const OrderBookManager* obm) : obm_(obm) {}
   std::string_view eventType() const override { return "tick"; }
   void compute(const std::string& symbol, const engine::FieldSource& f,
-               engine::ComputeContext&) override {
+               engine::ComputeContext& ctx) override {
     TickObs o;
+    o.eventTimeNs = ctx.eventTimeNs;
     double v = 0.0;
     // NaN is "this side was reported and is now unknown" (test 10).
     if (f.tryGetNumber("bid", v) && !std::isnan(v)) o.bid = v;
@@ -331,8 +333,9 @@ TEST(ItchAtomicsTest, ReportedBidAskWinAndZeroIsAValue) {
   EXPECT_DOUBLE_EQ(std::get<double>(*spr), 5.25);
 }
 
-// 7. The feed carries no date, so no `timestamp` atomic is written on the
-//    ITCH path: absent, never a wall-clock or 1970-based guess.
+// 7. Without a session date from the data, no `timestamp` atomic is written on
+//    the ITCH path: absent, never a wall-clock or 1970-based guess. The
+//    capture predates ENC-1826 and carries no date message.
 TEST(ItchAtomicsTest, TimestampStaysAbsentWithoutADataDate) {
   const auto lines = loadCapture();
   ASSERT_FALSE(lines.empty());
@@ -340,6 +343,212 @@ TEST(ItchAtomicsTest, TimestampStaysAbsentWithoutADataDate) {
   h.feed(lines);
   ASSERT_TRUE(h.store.get(kSymbol, "lastPrice").has_value());
   EXPECT_FALSE(h.store.get(kSymbol, "timestamp").has_value());
+  for (const auto& o : h.tap->snapshot()) EXPECT_EQ(o.eventTimeNs, 0);
+}
+
+// 7b-7f (ENC-1827): the session date on the wire (ENC-1826) dates every ITCH
+// tick. Epoch ns = midnight of `date` in `tz` + the message's since-midnight
+// `timestamp`. The test dates are far from today, so a date taken from a clock
+// instead of the message cannot pass by coincidence.
+namespace {
+
+constexpr std::uint64_t kDay = feed::ItchAdapter::kNsPerDay;
+// 2021-03-15 and 2021-03-16 as days since 1970-01-01.
+constexpr std::uint64_t kDays0315 = 18701;
+constexpr std::uint64_t kDays0316 = 18702;
+
+std::string dateMsg(const char* date, std::uint64_t ts, const char* tz = "UTC") {
+  std::string m = R"({"type":"system_event","eventCode":"O","stockLocate":0,"timestamp":)" +
+                  std::to_string(ts) + R"(,"date":")" + date + "\"";
+  if (tz) m += R"(,"tz":")" + std::string(tz) + "\"";
+  return m + "}";
+}
+
+std::optional<std::uint64_t> wireTs(const std::string& line) {
+  rapidjson::Document d;
+  d.Parse(line.c_str());
+  if (d.HasParseError() || !d.IsObject() || !d.HasMember("timestamp") ||
+      !d["timestamp"].IsUint64())
+    return std::nullopt;
+  return d["timestamp"].GetUint64();
+}
+
+std::optional<std::uint64_t> storedTs(const Harness& h, const char* sym = kSymbol) {
+  auto v = h.store.get(sym, "timestamp");
+  if (!v) return std::nullopt;
+  // Epoch ns exceeds 2^53, so it is stored as a decimal string, never a double.
+  EXPECT_TRUE(std::holds_alternative<std::string>(*v)) << "timestamp is not a string";
+  if (!std::holds_alternative<std::string>(*v)) return std::nullopt;
+  return std::stoull(std::get<std::string>(*v));
+}
+
+// Feeds `lines` one at a time and returns, for every tick a line produced,
+// the tick's event time paired with that line's wire `timestamp`.
+std::vector<std::pair<std::int64_t, std::uint64_t>>
+feedPairs(Harness& h, const std::vector<std::string>& lines) {
+  std::vector<std::pair<std::int64_t, std::uint64_t>> out;
+  std::size_t seen = h.tap->snapshot().size();   // ticks from earlier feeds
+  for (const auto& l : lines) {
+    h.feed({l});
+    const auto obs = h.tap->snapshot();
+    for (; seen < obs.size(); ++seen) {
+      const auto ts = wireTs(l);
+      EXPECT_TRUE(ts.has_value()) << "a tick from a line with no timestamp: " << l;
+      out.emplace_back(obs[seen].eventTimeNs, ts.value_or(0));
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+// 7b. The capture after a date message: every tick's event time, and the
+//     stored `timestamp`, are the message's date at midnight + the wire value.
+TEST(ItchAtomicsTest, TimestampIsTheSessionDatePlusTheWireValue) {
+  const auto capture = loadCapture();
+  ASSERT_FALSE(capture.empty());
+  std::vector<std::string> lines{dateMsg("2021-03-15", 1000)};
+  lines.insert(lines.end(), capture.begin(), capture.end());
+
+  Harness h;
+  const auto pairs = feedPairs(h, lines);
+  ASSERT_GT(pairs.size(), 10u) << "too few ticks from the capture";
+  for (const auto& [ev, wire] : pairs) {
+    ASSERT_GT(ev, 0) << "a tick after the date message is undated";
+    const auto ns = static_cast<std::uint64_t>(ev);
+    EXPECT_EQ(ns % kDay, wire % kDay) << "time of day is not the wire value";
+    EXPECT_EQ(ns / kDay, kDays0315) << "date part is not the message's date";
+    EXPECT_EQ(ns, kDays0315 * kDay + wire);
+  }
+  const auto ts = storedTs(h);
+  ASSERT_TRUE(ts.has_value()) << "no `timestamp` atomic after the date message";
+  EXPECT_EQ(*ts, static_cast<std::uint64_t>(pairs.back().first));
+  EXPECT_GT(*ts, std::uint64_t{1} << 53) << "epoch ns should exceed 2^53";
+}
+
+// 7c. The date arrives mid-stream: ticks before it stay undated and write no
+//     `timestamp`; ticks after it are dated.
+TEST(ItchAtomicsTest, TimestampStaysAbsentBeforeTheDateArrives) {
+  const auto capture = loadCapture();
+  ASSERT_FALSE(capture.empty());
+  const auto mid = capture.begin() + static_cast<std::ptrdiff_t>(capture.size() / 2);
+  const std::vector<std::string> before(capture.begin(), mid), after(mid, capture.end());
+
+  Harness h;
+  const auto pre = feedPairs(h, before);
+  ASSERT_FALSE(pre.empty()) << "no tick in the first half: the case proves nothing";
+  for (const auto& p : pre) EXPECT_EQ(p.first, 0) << "dated before any date message";
+  EXPECT_TRUE(h.store.get(kSymbol, "lastPrice").has_value());
+  EXPECT_FALSE(h.store.get(kSymbol, "timestamp").has_value());
+
+  std::vector<std::string> rest{dateMsg("2021-03-15", 5)};
+  rest.insert(rest.end(), after.begin(), after.end());
+  const auto post = feedPairs(h, rest);
+  ASSERT_FALSE(post.empty()) << "no tick in the second half";
+  for (const auto& [ev, wire] : post)
+    EXPECT_EQ(static_cast<std::uint64_t>(ev), kDays0315 * kDay + wire);
+  ASSERT_TRUE(storedTs(h).has_value());
+}
+
+// Minimal frames for the cases below: one resting ask and executions on it.
+namespace {
+std::string addAsk(std::uint64_t ref, std::uint64_t ts) {
+  return R"({"type":"add_order","stock":"ROLL","timestamp":)" + std::to_string(ts) +
+         R"(,"orderRef":)" + std::to_string(ref) +
+         R"(,"side":"S","shares":1000,"price":"10.00"})";
+}
+std::string exec(std::uint64_t ref, std::uint64_t ts) {
+  return R"({"type":"order_executed","timestamp":)" + std::to_string(ts) +
+         R"(,"orderRef":)" + std::to_string(ref) + R"(,"shares":1,"matchNumber":)" +
+         std::to_string(ts) + "}";
+}
+constexpr std::uint64_t kSec = 1'000'000'000ULL;
+} // namespace
+
+// 7d. Midnight rollover: the feed sends the next day's date and its timestamp
+//     restarts near 0. Time keeps increasing across the boundary, and each
+//     side carries its own date.
+TEST(ItchAtomicsTest, MidnightRolloverReanchorsOnTheNextDate) {
+  const std::uint64_t late = kDay - kSec;   // 23:59:59
+  const std::uint64_t early = 2 * kSec;     // 00:00:02 the next day
+  Harness h;
+  const auto pairs = feedPairs(h, {
+      dateMsg("2021-03-15", 3600 * kSec), addAsk(1, late - 1), exec(1, late),
+      dateMsg("2021-03-16", 1), exec(1, early)});
+  ASSERT_EQ(pairs.size(), 2u);
+  EXPECT_EQ(static_cast<std::uint64_t>(pairs[0].first), kDays0315 * kDay + late);
+  EXPECT_EQ(static_cast<std::uint64_t>(pairs[1].first), kDays0316 * kDay + early);
+  EXPECT_LT(pairs[0].first, pairs[1].first) << "time went backwards at midnight";
+  EXPECT_EQ(storedTs(h, "ROLL"), kDays0316 * kDay + early);
+
+  // The Ob* flow events carry the same data-borne time (one date source).
+  feed::ItchAdapter a;
+  a.translate(dateMsg("2021-03-16", 1));
+  const auto evs = a.translate(addAsk(2, early));
+  bool sawAdd = false;
+  for (const auto& e : evs)
+    if (const auto* add = std::get_if<feed::ObAddEvent>(&e)) {
+      sawAdd = true;
+      EXPECT_EQ(add->tsNs, kDays0316 * kDay + early);
+    }
+  EXPECT_TRUE(sawAdd);
+}
+
+// 7e. Only a readable date anchors. A system_event without `date` (the burst
+//     "Q") keeps the anchor; a malformed date, an unknown tz, or a new
+//     connection drop it, so the next ticks are undated rather than carrying
+//     the previous day.
+TEST(ItchAtomicsTest, OnlyAReadableDateFromThisConnectionAnchors) {
+  const auto dateOf = [](feed::ItchAdapter& a) { return a.sessionMidnightNs(); };
+  feed::ItchAdapter a;
+  EXPECT_FALSE(dateOf(a));
+  a.translate(dateMsg("2021-03-15", 0));
+  ASSERT_EQ(dateOf(a), kDays0315 * kDay);
+
+  a.translate(R"({"type":"system_event","eventCode":"Q","stockLocate":0,"timestamp":9})");
+  EXPECT_EQ(dateOf(a), kDays0315 * kDay) << "an undated system_event dropped the date";
+
+  for (const char* bad : {"2021-02-30", "2021-3-15", "20210315", "2021-03-1x", ""}) {
+    a.translate(dateMsg("2021-03-15", 0));
+    a.translate(dateMsg(bad, 0));
+    EXPECT_FALSE(dateOf(a)) << "malformed date '" << bad << "' kept the old anchor";
+  }
+  a.translate(dateMsg("2021-03-15", 0));
+  a.translate(dateMsg("2021-03-16", 0, "Not/AZone"));
+  EXPECT_FALSE(dateOf(a)) << "an unknown tz kept the old anchor";
+
+  a.translate(dateMsg("2021-03-15", 0));
+  a.onConnected();
+  EXPECT_FALSE(dateOf(a)) << "a reconnect kept the previous connection's date";
+
+  // A tick on an undated connection is undated.
+  Harness h;
+  h.feed({dateMsg("2021-03-15", 0), addAsk(1, 10)});
+  h.adapter.onConnected();
+  h.feed({exec(1, 20)});
+  ASSERT_EQ(h.tap->snapshot().size(), 1u);
+  EXPECT_EQ(h.tap->snapshot()[0].eventTimeNs, 0);
+  EXPECT_FALSE(h.store.get("ROLL", "timestamp").has_value());
+}
+
+// 7f. `tz` names the zone whose midnight the wire time counts from; with no
+//     `tz`, Options::sessionTz. New York midnight on 2021-03-15 (EDT, -4h) is
+//     04:00 UTC; on 2021-03-13 (EST, -5h) 05:00 UTC.
+TEST(ItchAtomicsTest, TheDateIsMidnightInTheMessagesZone) {
+  constexpr std::uint64_t kHour = 3600 * kSec;
+  feed::ItchAdapter a;
+  a.translate(dateMsg("2021-03-15", 0, "America/New_York"));
+  EXPECT_EQ(a.sessionMidnightNs(), kDays0315 * kDay + 4 * kHour);
+  a.translate(dateMsg("2021-03-13", 0, "America/New_York"));
+  EXPECT_EQ(a.sessionMidnightNs(), (kDays0315 - 2) * kDay + 5 * kHour);
+
+  feed::ItchAdapter::Options opts;
+  opts.sessionTz = "America/New_York";
+  feed::ItchAdapter ny(opts);
+  ny.translate(dateMsg("2021-03-15", 0, /*tz=*/nullptr));
+  EXPECT_EQ(ny.sessionMidnightNs(), kDays0315 * kDay + 4 * kHour);
+  ny.translate(dateMsg("2021-03-15", 0, "UTC"));
+  EXPECT_EQ(ny.sessionMidnightNs(), kDays0315 * kDay) << "the message's tz must win";
 }
 
 // 8. Known defect, pinned: bare `spread` collides with the FunctionMap builtin
