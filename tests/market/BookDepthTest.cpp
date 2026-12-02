@@ -223,8 +223,8 @@ TEST(BookDepthRealBook, BestLevelsPerSideAscendingWithSizes) {
   ASSERT_TRUE(b.books->onAdd("DPTH", id++, Side::Bid, 100.00, 5, 0));   // same level: 105
 
   auto sink = std::make_shared<Sink>();
-  market::BookDepth node("DPTH", 0.01, 4, b.books, sink, b.reader());
-  node.onValue(clockAt(30'000));
+  auto node = std::make_shared<market::BookDepth>("DPTH", 0.01, 4, b.books, sink, b.reader());
+  node->onValue(clockAt(30'000));
   ASSERT_EQ(sink->got.size(), 8u);
   std::vector<double> prices;
   for (const auto& sv : sink->got) {
@@ -246,7 +246,7 @@ TEST(BookDepthRealBook, BestLevelsPerSideAscendingWithSizes) {
   EXPECT_EQ(field(sink->got[0], "bidSize"), 103.0);   // 99.97
   EXPECT_EQ(field(sink->got[4], "askSize"), 200.0);   // 100.02
   EXPECT_EQ(field(sink->got[4], "bidSize"), 0.0);
-  EXPECT_EQ(node.refusedSamples(), 0u);
+  EXPECT_EQ(node->refusedSamples(), 0u);
 }
 
 // A book with fewer levels than asked emits what it has; an empty book emits
@@ -254,11 +254,11 @@ TEST(BookDepthRealBook, BestLevelsPerSideAscendingWithSizes) {
 TEST(BookDepthRealBook, ShortAndEmptyBooks) {
   RealBook b(0.01);
   auto sink = std::make_shared<Sink>();
-  market::BookDepth node("DPTH", 0.01, 50, b.books, sink, b.reader());
-  node.onValue(clockAt(1'000));
+  auto node = std::make_shared<market::BookDepth>("DPTH", 0.01, 50, b.books, sink, b.reader());
+  node->onValue(clockAt(1'000));
   EXPECT_TRUE(sink->got.empty());
   ASSERT_TRUE(b.books->onAdd("DPTH", 1, Side::Ask, 50.10, 7, 0));
-  node.onValue(clockAt(2'000));
+  node->onValue(clockAt(2'000));
   ASSERT_EQ(sink->got.size(), 1u);
   EXPECT_EQ(*keyOf(sink->got[0], "price"), 5010.0 * 0.01);
   EXPECT_EQ(field(sink->got[0], "askSize"), 7.0);
@@ -271,10 +271,10 @@ TEST(BookDepthRealBook, TickMismatchAndOffGridRefuseTheSample) {
     RealBook b(0.01);   // the data says 0.01
     ASSERT_TRUE(b.books->onAdd("DPTH", 1, Side::Bid, 10.00, 1, 0));
     auto sink = std::make_shared<Sink>();
-    market::BookDepth node("DPTH", 0.05, 10, b.books, sink, b.reader());
-    node.onValue(clockAt(1'000));
+    auto node = std::make_shared<market::BookDepth>("DPTH", 0.05, 10, b.books, sink, b.reader());
+    node->onValue(clockAt(1'000));
     EXPECT_TRUE(sink->got.empty());
-    EXPECT_EQ(node.refusedSamples(), 1u);
+    EXPECT_EQ(node->refusedSamples(), 1u);
     EXPECT_THROW(market::BookDepth::checkDataTick(b.books.get(), "DPTH", 0.05),
                  std::runtime_error);
     EXPECT_NO_THROW(market::BookDepth::checkDataTick(b.books.get(), "DPTH", 0.01));
@@ -288,19 +288,19 @@ TEST(BookDepthRealBook, TickMismatchAndOffGridRefuseTheSample) {
     ASSERT_TRUE(books->onAdd("DPTH", 1, Side::Bid, 10.00, 1, 0));
     ASSERT_TRUE(books->onAdd("DPTH", 2, Side::Bid, 9.99, 1, 0));
     auto sink = std::make_shared<Sink>();
-    market::BookDepth node("DPTH", 0.05, 10, books, sink,
+    auto node = std::make_shared<market::BookDepth>("DPTH", 0.05, 10, books, sink,
         [provider](const std::string& s, const std::string& k, std::int64_t)
             -> std::optional<double> { return provider.get(s, k); });
-    node.onValue(clockAt(1'000));
+    node->onValue(clockAt(1'000));
     EXPECT_TRUE(sink->got.empty());
-    EXPECT_EQ(node.refusedSamples(), 1u);
+    EXPECT_EQ(node->refusedSamples(), 1u);
     // On a 0.01 grid the same book is accepted, at the default data tick.
-    market::BookDepth ok("DPTH", 0.01, 10, books, sink,
+    auto ok = std::make_shared<market::BookDepth>("DPTH", 0.01, 10, books, sink,
         [provider](const std::string& s, const std::string& k, std::int64_t)
             -> std::optional<double> { return provider.get(s, k); });
-    ok.onValue(clockAt(1'000));
+    ok->onValue(clockAt(1'000));
     EXPECT_EQ(sink->got.size(), 2u);
-    EXPECT_EQ(ok.refusedSamples(), 0u);
+    EXPECT_EQ(ok->refusedSamples(), 0u);
   }
 }
 
@@ -309,6 +309,7 @@ TEST(BookDepthRealBook, TickMismatchAndOffGridRefuseTheSample) {
 // whole sample rather than emitting part of a ladder.
 TEST(BookDepthRealBook, CrossedLevelMergesAndAnUnansweredReadDropsTheSample) {
   std::map<std::string, double> book{
+      {"ob.meta.seq", 1},
       {"ob.level.bid.1.price", 10.00}, {"ob.level.bid.1.size", 3},
       {"ob.level.ask.1.price", 10.00}, {"ob.level.ask.1.size", 4},
       {"ob.level.ask.2.price", 10.01}, {"ob.level.ask.2.size", 5}};
@@ -320,15 +321,55 @@ TEST(BookDepthRealBook, CrossedLevelMergesAndAnUnansweredReadDropsTheSample) {
     return it == book.end() ? std::nan("") : it->second;
   };
   auto sink = std::make_shared<Sink>();
-  market::BookDepth node("DPTH", 0.01, 5, nullptr, sink, reader);
-  node.onValue(clockAt(1'000));
+  auto node = std::make_shared<market::BookDepth>("DPTH", 0.01, 5, nullptr, sink, reader);
+  node->onValue(clockAt(1'000));
   ASSERT_EQ(sink->got.size(), 2u);
   EXPECT_EQ(field(sink->got[0], "bidSize"), 3.0);
   EXPECT_EQ(field(sink->got[0], "askSize"), 4.0);
   answer = false;
   sink->got.clear();
-  node.onValue(clockAt(2'000));
+  node->onValue(clockAt(2'000));
   EXPECT_TRUE(sink->got.empty());
+
+  // The same bucket handed out again without the 10.01 level: it is
+  // withdrawn with a zero-size record (the newer view of that key).
+  answer = true;
+  book.erase("ob.level.ask.2.price");
+  node->onValue(clockAt(3'000));
+  ASSERT_EQ(sink->got.size(), 3u);
+  EXPECT_EQ(*keyOf(sink->got[2], "price"), 1001.0 * 0.01);
+  EXPECT_EQ(field(sink->got[2], "bidSize"), 0.0);
+  EXPECT_EQ(field(sink->got[2], "askSize"), 0.0);
+  // A new bucket withdraws nothing of the old one's.
+  sink->got.clear();
+  node->onValue(clockAt(61'000));
+  EXPECT_EQ(sink->got.size(), 1u);
+
+  // An unreadable book (no `ob.meta.seq`: before the replay's first Clear) is
+  // no answer, never an empty ladder that would withdraw every level.
+  book.erase("ob.meta.seq");
+  sink->got.clear();
+  node->onValue(clockAt(62'000));
+  EXPECT_TRUE(sink->got.empty());
+}
+
+// Several values per time key: a window after the depth would keep one level
+// per bucket, so it is refused at build (member-wise, ENC-1840).
+TEST(BookDepthKeys, AWindowAfterTheDepthIsRefused) {
+  const std::string depth =
+      R"({"type":"BucketTime","ms":60000,"child":{"type":"BookDepth","tick":0.01}})";
+  for (const std::string& after :
+       {std::string(R"({"type":"TumblingWindow","periodMs":300000})"),
+        std::string(R"({"type":"Field","name":"bidSize"},{"type":"TumblingWindow","periodMs":300000})")}) {
+    auto d = parse(R"({"key":1,"streamKey":"NVDA","field":"price","pipeline":[)" + depth +
+                   "," + after + "]}");
+    try {
+      (void)tree::resolveOutputKeys(d);
+      ADD_FAILURE() << "a window after BookDepth built: " << after;
+    } catch (const std::runtime_error& ex) {
+      EXPECT_NE(std::string(ex.what()).find("BookDepth"), std::string::npos) << ex.what();
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +393,7 @@ using Ladder = std::map<std::string, double>;   // ob.level.* key -> value
 
 Ladder ladderOf(double mid, double base) {
   Ladder l;
+  l["ob.meta.seq"] = 1;
   for (int i = 1; i <= 4; ++i) {
     l["ob.level.bid." + std::to_string(i) + ".price"] = mid - 0.01 * i;
     l["ob.level.bid." + std::to_string(i) + ".size"]  = base + i;
