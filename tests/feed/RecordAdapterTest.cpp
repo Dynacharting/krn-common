@@ -25,7 +25,8 @@
 //
 // KNOWN, DELIBERATE DIFFERENCES (asserted, so a change to either is seen):
 //   * the trade tick's event time: replay carries ts_event; the live ITCH path
-//     has none until feed-simulator puts the session date on the wire
+//     has none until the feed sends its session date (ENC-1827), and none is
+//     sent in this test (the dated case is ItchAtomicsTest 7b-7f)
 //     (ENC-1817, Nick 2026-12-01 21:36Z).
 //   * a cancel's cause: live says Cancel/Replace, a book_events row says
 //     nothing, so replay says Unknown. Execution must agree exactly.
@@ -299,7 +300,7 @@ struct Rig {
     }
 };
 
-// ENC-1817: the live ITCH adapter reads no clock and the feed carries no date,
+// ENC-1817: the live ITCH adapter reads no clock and no session date is sent here (ENC-1827),
 // so its events have no epoch time (tsNs 0) until ENC-1827. The parity below
 // therefore compares everything but time, and checks each side's time apart.
 ItchAdapter liveItch() { return ItchAdapter{}; }
@@ -440,7 +441,7 @@ void expectLiveEqualsReplay(const std::vector<VenueEvent>& script, uint32_t shuf
         Observed a = live.rec->seen[i];
         Observed b = replay.rec->seen[i];
         EXPECT_EQ(describe(a), describe(b)) << "observation " << i;
-        EXPECT_EQ(a.tsNs, 0u) << "live ITCH has no date yet (ENC-1817), observation " << i;
+        EXPECT_EQ(a.tsNs, 0u) << "live ITCH is undated without a session date (ENC-1827), observation " << i;
         EXPECT_GT(b.tsNs, kMidnight) << "replay carries the record's event time, observation " << i;
         if (a.kind == "print") {
             ++prints;
@@ -455,7 +456,7 @@ void expectLiveEqualsReplay(const std::vector<VenueEvent>& script, uint32_t shuf
     for (size_t i = 0; i < live.ticks.size(); ++i) {
         EXPECT_EQ(live.ticks[i].field, replay.ticks[i].field) << i;
         EXPECT_EQ(live.ticks[i].value, replay.ticks[i].value) << i;   // bit-equal
-        EXPECT_EQ(live.ticks[i].eventTimeNs, 0) << "live ITCH has no date yet (ENC-1817)";
+        EXPECT_EQ(live.ticks[i].eventTimeNs, 0) << "live ITCH is undated without a session date (ENC-1827)";
         EXPECT_GT(replay.ticks[i].eventTimeNs, static_cast<int64_t>(kMidnight)) << i;
     }
     EXPECT_EQ(adapter.stats().trades * 2, replay.ticks.size());

@@ -270,7 +270,15 @@ Before a date arrives, the date is unknown and every `tsNs` / `timestampNs` is
 as untimed. It is also unknown after a malformed `date` or an unknown `tz`
 (metric `feed_ws.itch_bad_session_date`; the previous day is never carried
 over) and after a reconnect until the new connection sends its own date. The
-adapter never reads a clock to guess one (chart fill SPEC D-f). The binary
+adapter never reads a clock to guess one (chart fill SPEC D-f). A
+since-midnight `timestamp` of 25 h or more is not a time of day and is
+likewise unknown (metric `feed_ws.itch_bad_timestamp`), as is a date outside
+1970–2261, which epoch ns in int64 cannot hold.
+
+Known limit: `AtomicStore` cannot unset a key, so once a symbol's `timestamp`
+atomic is written, an undated tick later (after a reconnect, before the new
+connection's date, or after a bad date) leaves the previous value in place
+rather than removing it. The tick's own event time is 0 in that case. The binary
 feed's plain 12-byte `O` carries no date, so a binary ITCH source stays
 undated.
 
