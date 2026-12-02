@@ -246,22 +246,15 @@ Any IANA name the tzdb resolves is accepted. An unknown one is logged as
 also reports it as `config.unclaimed_key`. Constructing the adapter directly
 with an unknown name throws `std::invalid_argument`.
 
-The adapter carries one session midnight across messages and **re-anchors** it
-against the wall clock (read once per timestamped message) when it has none
-yet, or when the carried date puts the event more than 12 h from the wall clock
-— a midnight wrap, an overnight close-to-open gap, a multi-day gap in either
-direction. While the carried date is within 12 h of now it is already the
-nearest candidate, so reordering and feed lag never move it.
-Re-anchoring picks, of the session-zone dates d−1, d, d+1 around the wall
-clock's local date d, the one that puts the event nearest to now — so a
-23:59:59.9 print received at 00:00:00.1 stays on the previous day, and Tuesday's
-09:30 open after Monday's 16:00 close is dated Tuesday. `WsFeedClient` calls
-`IFeedAdapter::onConnected()` on every (re)connect, and `ItchAdapter` uses it to
-drop the session date (order tracking is kept). The premise is a **live** feed
-within 12 h of the receiving clock: a historical ITCH capture replayed at a
-different time of day is not dated correctly, and a host whose clock is wrong
-by hours misdates everything. Each re-anchor that changes the date counts
-`feed_ws.itch_session_reanchor`.
+**No session date, so no epoch time (ENC-1817).** The `timestamp` is only a
+time of day, and no ITCH message carries the date it belongs to. The adapter
+reads no clock to guess one, so every emitted `tsNs` / `timestampNs` is `0`
+(unknown); the flow pipeline treats such events as untimed (a data gap that
+moves no operator's clock). The wall-clock anchoring that used to supply the
+date was removed under the no-wall-clock rule (chart fill SPEC D-f). ENC-1826
+puts the session date on feed-simulator's wire and ENC-1827 reads it, which
+restores epoch `tsNs` and populates the `timestamp` atomic from data alone.
+`sessionTz` is kept: it is the zone that date's midnight is counted in.
 
 Trades are reported to `OrderBookManager` for book analytics. If you also want TA indicators to fire on this trade, emit a `TickEvent` alongside it.
 

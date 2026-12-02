@@ -23,11 +23,13 @@ struct MarketFieldMap {
   // Field names to try when extracting the volume from a tick payload.
   std::vector<std::string> volumeFields = {"volume", "vol", "qty", "size"};
 
-  // Field names to try for best bid price (empty = not extracted).
-  std::vector<std::string> bidFields;
-
-  // Field names to try for best ask price (empty = not extracted).
-  std::vector<std::string> askFields;
+  // Field names to try for best bid / ask price (empty = not extracted).
+  // ENC-1817: the canonical name leads, as `lastPrice` leads priceFields. The
+  // ITCH path puts the reconstructed book's top on the tick under exactly
+  // these names (IngressApplier::injectTopOfBook), and with empty defaults the
+  // scan ran zero times on every source that did not configure it.
+  std::vector<std::string> bidFields = {"bid"};
+  std::vector<std::string> askFields = {"ask"};
 
   // Field name for event timestamp in nanoseconds (empty = not extracted).
   std::string timestampField;

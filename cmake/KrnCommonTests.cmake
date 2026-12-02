@@ -17,6 +17,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/book/OrderBookTest.cpp
   tests/feed/FeedEventDispatchTest.cpp
   tests/feed/IngressApplierTest.cpp
+  tests/feed/ItchAtomicsTest.cpp
   tests/feed/ItchAdapterTest.cpp
   tests/feed/ItchSemanticTest.cpp
   tests/feed/RecordAdapterTest.cpp
@@ -62,10 +63,18 @@ set(KRN_COMMON_TEST_SCRIPTS
 )
 list(TRANSFORM KRN_COMMON_TEST_SCRIPTS PREPEND "${PROJECT_SOURCE_DIR}/")
 
+# Data files the tests read from the source tree (ENC-1817: the captured ITCH
+# fixture behind ItchAtomicsTest, and its provenance).
+set(KRN_COMMON_TEST_DATA
+  tests/feed/itch_live_capture.README
+  tests/feed/itch_live_capture.ndjson
+)
+list(TRANSFORM KRN_COMMON_TEST_DATA PREPEND "${PROJECT_SOURCE_DIR}/")
+
 # Every file under tests/ is listed, so an imported file the build skips is a
 # configure error, not a silent gap.
 file(GLOB_RECURSE _kct_on_disk LIST_DIRECTORIES false "${PROJECT_SOURCE_DIR}/tests/*")
-set(_kct_listed ${KRN_COMMON_TEST_SOURCES} ${KRN_COMMON_TEST_SCRIPTS})
+set(_kct_listed ${KRN_COMMON_TEST_SOURCES} ${KRN_COMMON_TEST_SCRIPTS} ${KRN_COMMON_TEST_DATA})
 list(SORT _kct_on_disk)
 list(SORT _kct_listed)
 if (NOT _kct_on_disk STREQUAL _kct_listed)
