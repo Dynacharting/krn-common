@@ -92,7 +92,7 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
 
 // Registers one fresh MarketConnector against a computer registry holding
 // nothing else, under `cfg`.
-[[noreturn]] void runCase(int taHistoryMax) {
+[[noreturn]] void runCase(int taHistoryMax, int bookWarmupHours) {
   krn::util::Config cfg;
   cfg.taHistoryMax = taHistoryMax;
   krn::AtomicStore store;
@@ -114,7 +114,9 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
   };
   krn::engine::EventComputerRegistry::clear();
   krn::registerBuiltinNodeTypes();   // and the engine's own fill declarations
-  krn::market::MarketConnector connector;
+  krn::market::MarketConfig marketCfg;
+  marketCfg.bookWarmupHours = bookWarmupHours;
+  krn::market::MarketConnector connector(marketCfg);
   connector.registerWith(regs);
 
   // The plugin registers exactly one computer, and it is the declared one.
@@ -140,12 +142,13 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     fail("trade TA count: want " + std::to_string(taHistoryMax) + ", got " +
          std::to_string(ta.warmup.count));
 
-  // A tree reading `ob.*` is unfillable, and the walk names the provider.
+  // A tree reading `ob.*` is unfillable until the provider has an as-of
+  // lookup (ENC-1894), and the walk names the provider.
   for (const char* rq : {kBook, kBookNested}) {
     const auto book = analyze(rq, cfg);
     if (book.fillable()) fail(std::string("book tree should be unfillable: ") + rq);
-    if (!refusedBy(book, "atomic provider 'ob'", "ENC-1757"))
-      fail(std::string("book tree should name the ob provider and ENC-1757:") +
+    if (!refusedBy(book, "atomic provider 'ob'", "ENC-1894"))
+      fail(std::string("book tree should name the ob provider and ENC-1894:") +
            describe(book));
     for (const auto& r : book.refusals)
       if (r.culprit.find("market.tick") != std::string::npos)
@@ -165,6 +168,12 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     fail("ob provider should be declared");
   else if (ob(cfg).l1Sources != std::vector<std::string>{"mbo"} || ob(cfg).replayable)
     fail("ob provider should declare not replayable, L1 source 'mbo' only");
+  // ENC-1757: the book's warm-up, back to a plain Clear, is declared now as a
+  // span of event time (MarketConfig book.warmupHours, 192 h by default), so
+  // ENC-1894 only flips the flag.
+  else if (ob(cfg).depth.spanNs != std::int64_t(bookWarmupHours) * 3600 * kNsPerSec || ob(cfg).depth.count != 0)
+    fail("ob provider should declare a " + std::to_string(bookWarmupHours) + " h warm-up span, got " +
+         std::to_string(ob(cfg).depth.spanNs) + " ns");
 
   // Every flow.* key, pushed (the request's own field) or stored (read through
   // an AtomicAccessor), is unfillable and names the `flow` prefix and ENC-1757.
@@ -208,12 +217,12 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
 
 TEST(MarketFillDeclarationDeathTest, TradesFillableBookUnfillableDefaultDepth) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(runCase(krn::util::Config{}.taHistoryMax),
+  EXPECT_EXIT(runCase(krn::util::Config{}.taHistoryMax, krn::market::MarketConfig{}.bookWarmupHours),
               ::testing::ExitedWithCode(0), "");
 }
 
 // The computer's depth follows the engine config it is evaluated under.
 TEST(MarketFillDeclarationDeathTest, TickDepthFollowsTaHistoryMax) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(runCase(250), ::testing::ExitedWithCode(0), "");
+  EXPECT_EXIT(runCase(250, 48), ::testing::ExitedWithCode(0), "");
 }

@@ -14,6 +14,7 @@
 # CorpusPath.hpp finds the corpus through KRN_TEST_SOURCE_DIR=${krn_SOURCE_DIR}.
 
 set(KRN_COMMON_TEST_SOURCES
+  tests/book/BookRebuildParityTest.cpp
   tests/book/CrossedBookTest.cpp
   tests/book/OrderBookTest.cpp
   tests/feed/FeedEventDispatchTest.cpp

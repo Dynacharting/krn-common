@@ -7,6 +7,7 @@
 set(_kcm_root "${PROJECT_SOURCE_DIR}/connectors/market")
 
 set(KRN_COMMON_MARKET_SOURCES
+  src/BookProvider.cpp
   src/MarketConfig.cpp
   src/MarketConnector.cpp
   src/MarketIngress.cpp
@@ -61,6 +62,7 @@ set(KRN_COMMON_MARKET_HEADERS
   include/krn/flow/TouchDepletionOperator.hpp
   include/krn/flow/AbsorptionOperator.hpp
   include/krn/market/AtomicFunctions.hpp
+  include/krn/market/BookProvider.hpp
   include/krn/market/FeedServer.hpp
   include/krn/market/MarketConfig.hpp
   include/krn/market/MarketConnector.hpp

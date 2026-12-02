@@ -1,5 +1,6 @@
 #include "krn/feed/RecordAdapter.hpp"
 
+#include "krn/book/OrderBookManager.hpp"
 #include "krn/util/Metrics.hpp"
 
 #include <rapidjson/document.h>
@@ -53,7 +54,16 @@ RecordAdapter::RecordAdapter(IngressApplier& applier, const krn::data::SymbolTab
     : applier_(applier), symbols_(symbols) {}
 
 void RecordAdapter::claim(Kind k) {
-    if (kind_ == Kind::None) { kind_ = k; return; }
+    if (kind_ == Kind::None) {
+        kind_ = k;
+        // ENC-1757: a book rebuilt from book_events is exact only from a Clear
+        // on. Until its symbol's first Clear, its book reads as no data.
+        if (k == Kind::Mbo) {
+            if (OrderBookManager* books = applier_.orderBooks())
+                books->setRequireClearAnchor(true);
+        }
+        return;
+    }
     if (kind_ != k) {
         throw std::logic_error(
             "RecordAdapter: book_events and trades rows in one replay; the same "
@@ -230,7 +240,9 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
                 out.push_back(ObTickSizeEvent{symbol, toDouble(r.price)});
                 break;
             case RecordBookAction::Clear:
-                out.push_back(ObResetEvent{symbol, r.epoch});
+                // ENC-1757: an empty-book reset; the book empties and keeps
+                // applying (see the header).
+                out.push_back(ObResetEvent{symbol, r.epoch, /*emptyBook=*/true, ts});
                 break;
             case RecordBookAction::Trade:
                 break;   // below, after the mutations

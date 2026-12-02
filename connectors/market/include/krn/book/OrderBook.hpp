@@ -122,6 +122,9 @@ public:
     // Snapshots / summaries
     void applySnapshotPerOrder(const std::vector<Order>& orders);
     void applySnapshotAggregated(const std::vector<LevelSnapshotEntry>& levels);
+    // ENC-1757: empty the book entirely: both ladders, every order and the
+    // synthetic-id counters, so nothing from before carries past it.
+    void clearAll();
     bool applyLevelSummary(Side side, Price price, uint64_t totalSize,
                            std::optional<uint32_t> orderCount = std::nullopt);
 
