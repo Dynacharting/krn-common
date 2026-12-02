@@ -374,16 +374,16 @@ struct VersionedBook {
   }
 };
 
-// Ticks every 7 s for 20 minutes; the book changes every 11 s, its ladder
+// Ticks every 7 s for 20 minutes; the book changes every 5 s, its ladder
 // walking with the price, so every bucket's last book differs from the next
 // bucket's first.
 std::vector<Ev> orderedEvents() {
   std::vector<Ev> out;
   double px = 100.00;
   for (std::int64_t ms = 0; ms < 20 * 60'000; ms += 1'000) {
-    if (ms % 11'000 == 0) {
-      px = std::round((px + ((ms / 11'000) % 5 == 2 ? -0.03 : 0.02)) * 100.0) / 100.0;
-      out.push_back(Ev{true, ms, px, 10.0 + static_cast<double>((ms / 11'000) % 7)});
+    if (ms % 5'000 == 0) {
+      px = std::round((px + ((ms / 5'000) % 5 == 2 ? -0.03 : 0.02)) * 100.0) / 100.0;
+      out.push_back(Ev{true, ms, px, 10.0 + static_cast<double>((ms / 5'000) % 7)});
     }
     if (ms % 7'000 == 0) out.push_back(Ev{false, ms, px, 1.0 + static_cast<double>(ms % 13)});
   }
@@ -517,15 +517,15 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   }
 
   // Each bucket is the book as of its LAST event: in bucket 0 the last trade
-  // is at 56 s and the last book version at 55 s; the version at 66 s is the
+  // is at 56 s and the last book version at 55 s; the version at 60 s is the
   // next bucket's.
   const Ev* asOf55 = nullptr;
-  const Ev* at66 = nullptr;
+  const Ev* at60 = nullptr;
   for (const Ev& e : ordered) {
     if (e.book && e.ms == 55'000) asOf55 = &e;
-    if (e.book && e.ms == 66'000) at66 = &e;
+    if (e.book && e.ms == 60'000) at60 = &e;
   }
-  if (!asOf55 || !at66) fail("the scenario lost its 55 s / 66 s book versions");
+  if (!asOf55 || !at60) fail("the scenario lost its 55 s / 60 s book versions");
   else {
     const std::int64_t b0 = kT0Ms / 60'000 * 60'000;
     auto cellOf = [b0](double px) {
@@ -538,17 +538,17 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
                  "|bid=" + std::to_string(static_cast<int>(asOf55->sz + 1)) + "|") ==
              std::string::npos)
       fail("bucket 0's best bid size is not the 55 s book's: " + fill.at(cellOf(want)).second);
-    // The 66 s book's top ask is a different price, and bucket 0 must not
+    // The 60 s book's top ask is a different price, and bucket 0 must not
     // hold it unless the 55 s book does too.
     const Ladder a55 = ladderOf(asOf55->px, asOf55->sz);
-    const double ahead = ladderOf(at66->px, at66->sz).at("ob.level.ask.1.price");
+    const double ahead = ladderOf(at60->px, at60->sz).at("ob.level.ask.1.price");
     bool in55 = false;
     for (int i = 1; i <= 3; ++i)
       if (cellOf(a55.at("ob.level.ask." + std::to_string(i) + ".price")) == cellOf(ahead) ||
           cellOf(a55.at("ob.level.bid." + std::to_string(i) + ".price")) == cellOf(ahead))
         in55 = true;
     if (!in55 && fill.count(cellOf(ahead)))
-      fail("bucket 0 holds a level only the 66 s book has: look-ahead");
+      fail("bucket 0 holds a level only the 60 s book has: look-ahead");
   }
 
   // Control: with no as-of read the node reads the newest book to ARRIVE,

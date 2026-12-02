@@ -227,6 +227,7 @@ void registerBookDepthNode(std::function<std::shared_ptr<const OrderBookManager>
             "BookDepth at " + path + ": needs an event-time key above it (the child "
             "of a BucketTime): its records are keyed by (time, price), and a "
             "stream with no event-time key is unfillable (chart-fill SPEC D-l)");
+      (void)levelsOf(v);   // refused here too, before anything is built
       const OutputKey price = priceKey(tickOf(v));
       validateOutputKey(price, "BookDepth at " + path);
       KeyFlowState out = in;
@@ -241,9 +242,9 @@ void registerBookDepthNode(std::function<std::shared_ptr<const OrderBookManager>
   NodeTypeRegistry::declareFill(BookDepth::kType,
     [](const rapidjson::Value& v, const util::Config&) {
       auto d = engine::FillDeclaration::replayableWith();
-      for (const char* k : {"ob.level.bid.1.price", "ob.level.bid.1.size",
-                            "ob.level.ask.1.price", "ob.level.ask.1.size"})
-        d.reads.emplace_back(k);
+      // ONE read names the provider: the walk adds a provider's warm-up once
+      // per key read, so listing every level key would multiply the book's.
+      d.reads.emplace_back("ob.level.bid.1.price");
       if (auto s = v.FindMember("streamKey"); s != v.MemberEnd() && s->value.IsString())
         d.streams.emplace_back(s->value.GetString());
       d.tracksWarmth = true;   // each value carries its clock's bit
