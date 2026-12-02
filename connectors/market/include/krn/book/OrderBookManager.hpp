@@ -200,6 +200,8 @@ public:
     int64_t asOfRetentionNs() const { return asOfRetentionNs_; }
     // The symbol's history floor (0 while nothing has been dropped).
     int64_t asOfFloorNs(const std::string& symbol) const;
+    // How many changes the symbol's journal holds (observability, tests).
+    size_t asOfEntryCount(const std::string& symbol) const;
     DepthView buildDepthViewAsOf(const std::string& symbol, size_t levels, LadderView view,
                                  int64_t asOfNs) const;
     // bookReadable() as of event time T: with a clear anchor required, the
@@ -257,8 +259,9 @@ private:
     // Helpers
     static int64_t quantizeTicks(double px, double tick);
 
-    // Build & publish a delta if anything changed
-    void maybePublishDelta_(const std::string& symbol,
+    // Build & publish a delta if anything changed. Returns the sequence it
+    // assigned (ob.meta.seq), or 0 when nothing was published.
+    uint64_t maybePublishDelta_(const std::string& symbol,
                             const std::vector<LevelDelta>& levels,
                             std::optional<std::pair<Price,uint64_t>> newBid,
                             std::optional<std::pair<Price,uint64_t>> newAsk);
@@ -304,6 +307,17 @@ private:
         uint64_t baseSeq = 0;
         uint32_t baseEpoch = 0;
         uint64_t baseLastChangeTsNs = 0;
+        // ob.meta as of the newest entry, kept here so journalling a change
+        // takes no other lock (pubSeq_, feed_ mirror it).
+        uint64_t curSeq = 0;
+        uint32_t curEpoch = 0;
+        uint64_t curLastChangeTsNs = 0;
+    };
+    // What a journalled change did to ob.meta; nullopt = unchanged.
+    struct MetaChange {
+        std::optional<uint64_t> seq;
+        std::optional<uint32_t> epoch;
+        std::optional<uint64_t> lastChangeTsNs;
     };
 
     struct SymbolSlot {
@@ -352,15 +366,20 @@ private:
     };
     using RawBook = std::map<RawKey, OrderBook::RawLevel>;
     static RawBook captureRaw_(const OrderBook& b);
-    // Append one entry (caller holds slot.mu). `tsNs` 0 = untimed: the entry
-    // takes the journal's last stamped time and stays `pending` until
-    // noteChangeTime stamps it.
-    void journal_(const std::string& symbol, SymbolSlot& slot,
-                  std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending);
+    // Append one entry (caller holds slot.mu). `pending`: a mutation whose
+    // event time noteChangeTime() is about to give; until then every as-of
+    // read treats it as later than T (taken back out), so the book can never
+    // be read ahead of its stamp. A pending entry no stamp comes for (the
+    // next entry arrives first) keeps the last stamped time. Otherwise `tsNs`
+    // is its time, 0 = untimed (the last stamped time).
+    void journal_(SymbolSlot& slot, std::vector<AsOfChange>&& changes, int64_t tsNs,
+                  bool pending, const MetaChange& meta);
     void trimAsOf_(AsOfJournal& j) const;
-    // Journal a wholesale replacement (a snapshot): `before` against now.
-    // Caller holds the symbol's lock.
-    void journalReplace_(const std::string& symbol, const RawBook& before);
+    // Journal a wholesale replacement (a snapshot): `before` against now, as
+    // an untimed change. Caller holds the symbol's lock.
+    void journalReplace_(const std::string& symbol, const RawBook& before, uint64_t pubSeq);
+    // onReset's half: an untimed entry carrying the new epoch (takes the lock).
+    void journalEpoch_(const std::string& symbol, uint32_t newEpoch);
     std::vector<std::pair<Side,Price>> addCandidates_(const std::string& symbol, const Order& o,
                                                       FeedScope scope, bool idMissing);
     // noteChangeTime's half: stamp the newest pending entry with `tsNs`.
