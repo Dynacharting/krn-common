@@ -82,13 +82,17 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // Older ticks are dropped. A version whose window would need a dropped tick
 // (a late tick below what was dropped) is not known, so it is not written —
 // refused, never approximated; the store answers that time as it answers any
-// time older than it keeps. Hard cap: `kMaxKeptTicks + taHistoryMax` ticks.
+// time older than it keeps. Ticks sharing one event time are trimmed to that
+// time's last `taHistoryMax` (exact: no window reaches further into it).
+// Hard cap: `max(kMaxKeptTimes, store maxAsOfVersions()) + taHistoryMax`
+// distinct event times, so every time whose version the store can still hold
+// keeps its window; with the trim, at most `taHistoryMax` ticks per time.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
-  // A safety cap on kept ticks per symbol beyond the window (an untimed
-  // stream, or one whose reader's floor never advances, never ages out). The
-  // store's own version cap (krn `kMaxAsOfVersions`) is the same size.
-  static constexpr std::size_t kMaxKeptTicks = 100'000;
+  // A safety cap on kept event times per symbol beyond the windows (a reader
+  // whose floor never advances never ages out). At least the store's own
+  // version cap (krn `kMaxAsOfVersions`, the same size by default).
+  static constexpr std::size_t kMaxKeptTimes = 100'000;
 
   // Default field-map (NASDAQ-style names) for callers that don't have a
   // configured one — primarily test code.
@@ -116,6 +120,7 @@ private:
   struct SymbolState {
     std::mutex                      mx;
     std::deque<KeptTick>            kept;
+    std::size_t                     times { 0 };     // distinct event times in `kept`
     std::size_t                     dropped { 0 };   // ticks dropped from the front
     std::int64_t                    droppedMaxNs { std::numeric_limits<std::int64_t>::min() };
     std::unordered_set<std::string> written;         // keys ever written
