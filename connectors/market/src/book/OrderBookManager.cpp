@@ -102,7 +102,7 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     }
     // ENC-1894: the new epoch is ob.meta from here on, as of the last
     // stamped time (the reset is untimed). No level changes.
-    if (asOfOn_()) journalEpoch_(symbol, newEpoch);
+    (void)0;
 }
 
 void OrderBookManager::setRequireClearAnchor(bool on) {
@@ -483,7 +483,7 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         std::map<int64_t, LevelView> lv;
         int64_t count = static_cast<int64_t>(b->rawLevelCount(s, agg));
         if (outLevels) {
-            const size_t want = (n > SIZE_MAX - u.size()) ? SIZE_MAX : n;
+            const size_t want = (n > SIZE_MAX - u.size()) ? SIZE_MAX : n + u.size();
             b->forEachRawLevel(s, want, agg, [&](Price p, const OrderBook::RawLevel& l) {
                 lv[p.ticks] = LevelView{p, l.size, l.orders};
             });
