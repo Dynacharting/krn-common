@@ -2,6 +2,8 @@
 #include "krn/book/OrderBook.hpp"
 #include "krn/book/DepthTypes.hpp"
 #include "krn/book/BookMetrics.hpp"
+#include <deque>
+#include <map>
 #include <unordered_map>
 #include <shared_mutex>
 #include <string>
