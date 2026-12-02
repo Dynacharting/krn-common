@@ -24,6 +24,24 @@
 
 namespace krn {
 
+namespace market {
+// ENC-1896: the TA suite's outputs as numbered slots, for a given config —
+// the fixed outputs, then one per `taSMA` entry, then one per `taEMA` entry,
+// in config order. A selection (`want`) is one flag per slot.
+struct TASlots {
+  enum Fixed : std::size_t {
+    LastPrice, OpenPrice, HighPrice, LowPrice, Mean, Median, PrevClose, Vwap,
+    Rsi, MacdLine, MacdSignal, MacdHistogram, BollingerUpper, BollingerLower,
+    Momentum, Roc, Atr, Volume, VolumeAvg, Obv, VolatilityRank,
+    kFixed
+  };
+  explicit TASlots(const MarketConfig& cfg);
+  std::vector<std::string> names;   // the key each slot writes
+  // key -> its slots (a period listed twice in `taSMA` is two slots, one key)
+  std::unordered_map<std::string, std::vector<std::size_t>> bySlotName;
+};
+} // namespace market
+
 /**
  * Compute a suite of atomic values (statistics/indicators) for the given symbol
  * based on its price/volume history, storing results into AtomicStore.
@@ -46,6 +64,15 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
 std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const std::vector<TickEntry>& hist,
     const market::MarketConfig& cfg = market::MarketConfig{}
+);
+
+// The same suite, computing and returning only the outputs whose slot in
+// `market::TASlots(cfg)` is set in `want` (ENC-1896). Each one is
+// bit-for-bit the full suite's value, in the full suite's order.
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
+    const market::MarketConfig& cfg,
+    const std::vector<char>& want
 );
 
 // Per-symbol TA event computer. Owned by the market connector; one instance
@@ -87,6 +114,19 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // Hard cap: `max(kMaxKeptTimes, store maxAsOfVersions()) + taHistoryMax`
 // distinct event times, so every time whose version the store can still hold
 // keeps its window; with the trim, at most `taHistoryMax` ticks per time.
+//
+// ONLY WHAT IS READ (ENC-1896, chart-fill SPEC D-y). An output is computed
+// and written only while something reads it for that symbol: a Listener on
+// the key, a pull read declared on the store (`AtomicStore::declareRead`), or
+// a clock's lookback. That set is rebuilt from the engine on every trade, so
+// a fill, whose trees are built before its replay, writes exactly the values
+// it did before for every key it reads. Live, a key a NEW reader reads (a new
+// subscription, or a split child built on its key's first value) gets its
+// first value at the symbol's next trade — except a Listener built by this
+// computer's own push (a split child, pool-less), which gets the same trade's
+// later keys exactly as before: the read set is re-read after each push.
+// An embedder that reads
+// the store directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
   // A safety cap on kept event times per symbol beyond the windows (a reader
@@ -129,15 +169,26 @@ private:
     const AtomicStore*              retStore { nullptr };
     std::uint64_t                   retGen { 0 };
     AsOfRetention                   retention {};
+    std::unordered_set<std::string> lookbackKeys;    // keys with a declared lookback
+    std::vector<char>               want;            // per TASlots slot: read now
   };
 
-  // The outputs for the tick at `i`, or false when its window needs a
-  // dropped tick (not known).
+  // One flag per `_slots` slot: read by a Listener or a declared pull read.
+  void readMask(const std::string& symbol, const engine::ComputeContext& ctx,
+                std::vector<char>& want) const;
+
+  // The outputs in `s.want` for the tick at `i`, or false when its window
+  // needs a dropped tick (not known).
   bool resultsAt(const SymbolState& s, std::size_t i,
-                 std::vector<TickEntry>& window,
                  std::vector<std::pair<std::string, ArgType>>& out) const;
 
+  // The outputs selected by `want` over one window (oldest first).
+  template <class W>
+  std::vector<std::pair<std::string, ArgType>>
+  outputsOver(const W& window, const std::vector<char>& want) const;
+
   market::MarketConfig                               _ta;
+  market::TASlots                                    _slots;
   market::MarketFieldMap                             _fieldMap;
   std::unordered_map<std::string, std::unique_ptr<SymbolState>> _symbols;
   std::unordered_set<std::string>                    _skipFields;
