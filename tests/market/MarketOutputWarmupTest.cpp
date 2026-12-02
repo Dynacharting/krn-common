@@ -144,7 +144,11 @@ TEST(MarketOutputWarmup, EachDeclaredCountIsExactByTheSuite) {
         const std::string& key = slots.names[i];
         ASSERT_TRUE(count.count(key)) << key;
         const std::size_t c = count[key];
-        const bool fits = slots.windowTicks(i, ta, H) <= H;
+        // Tightness is asserted where a value really depends on its whole
+        // window: not under unitTa, where an EMA-1 is the last price and a
+        // MACD of equal periods is 0, so the whole-window count is safe but
+        // loose.
+        const bool fits = slots.windowTicks(i, ta, H) <= H && ta.taEMA.front() != 1;
         int tight = 0;
         for (std::size_t t = 0; t < hist.size(); ++t) {
           const auto live = valueAfter(hist, t, t, H, ta, key);
