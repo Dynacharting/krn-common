@@ -387,7 +387,7 @@ std::optional<std::uint64_t> storedTs(const Harness& h, const char* sym = kSymbo
 std::vector<std::pair<std::int64_t, std::uint64_t>>
 feedPairs(Harness& h, const std::vector<std::string>& lines) {
   std::vector<std::pair<std::int64_t, std::uint64_t>> out;
-  std::size_t seen = 0;
+  std::size_t seen = h.tap->snapshot().size();   // ticks from earlier feeds
   for (const auto& l : lines) {
     h.feed({l});
     const auto obs = h.tap->snapshot();
