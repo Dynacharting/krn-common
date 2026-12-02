@@ -508,3 +508,28 @@ TEST(MarketAsOfReview, EqualTimesPastTheTickCap) {
   std::cout << "versions live " << a.store.versionCount(kSym, "openPrice")
             << " fill " << b.store.versionCount(kSym, "openPrice") << "\n";
 }
+
+#include <chrono>
+TEST(MarketAsOfReview, HotPathTiming) {
+  const auto keys = taKeys(market::MarketConfig{});
+  std::vector<Tick> ordered;
+  for (std::int64_t k = 1; k <= 50'000; ++k)
+    ordered.push_back(Tick{k * 1000, 100.0 + static_cast<double>(k % 13), 1.0});
+  for (int mode = 0; mode < 3; ++mode) {
+    util::Config cfg; const int H = cfg.taHistoryMax;
+    auto t0 = std::chrono::steady_clock::now();
+    if (mode == 2) {   // the old path: window + computeAllAtomicValues (one setBatch)
+      AtomicStore st; std::deque<TickEntry> h;
+      for (const Tick& t : ordered) {
+        h.push_back(TickEntry{t.price, t.volume}); if ((int)h.size() > H) h.pop_front();
+        std::vector<TickEntry> v(h.begin(), h.end());
+        computeAllAtomicValues(kSym, v, st, market::MarketConfig{});
+      }
+    } else {
+      Rig r(H, market::MarketConfig{}, true, keys, mode == 0 ? -1 : 10'000'000LL * 1000 * kMsNs);
+      r.feed(ordered);
+    }
+    auto dt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "mode " << mode << " H=" << H << " keys=" << keys.size() << ": " << dt / ordered.size() << " us/tick\n";
+  }
+}
