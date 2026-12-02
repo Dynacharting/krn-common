@@ -132,7 +132,9 @@ TEST(MarketOutputWarmup, EachDeclaredCountIsExactByTheSuite) {
               << key << " H=" << H << " t=" << t << " count=" << c;
           if (c > 0 && !sameValue(valueAfter(hist, t, c - 1, H, ta, key), live)) ++tight;
         }
-        if (c > 0 && fits) EXPECT_GT(tight, 0) << key << " H=" << H << ": count " << c << " is not tight";
+        if (c > 0 && fits) {
+          EXPECT_GT(tight, 0) << key << " H=" << H << ": count " << c << " is not tight";
+        }
       }
     }
   }
