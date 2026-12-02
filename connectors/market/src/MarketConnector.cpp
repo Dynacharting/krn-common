@@ -248,6 +248,19 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   _flowObservers->add(_flow);
   registerFlowNamespace(*reg.configNs, _flow->configSource());
 
+  // Fill declaration (ENC-1769, ENC-1865; chart-fill SPEC §2.4 item 1, D-u):
+  // every `flow.*` key is NOT replayable. The flow component is no provider,
+  // computer or node type. It writes straight into the engine
+  // (FlowPublisher: notifyListeners and AtomicStore::set) from the order
+  // book's changes, and a replayed book starts empty until ENC-1757. So a
+  // tree that reads any `flow.*` key is refused, never approximated. Marked
+  // here, not in start(), and whether or not flow is enabled: the fill
+  // process calls only registerWith.
+  AtomicProviderRegistry::markNotReplayable("flow",
+      "order-flow values are computed from the order book's changes, and the "
+      "book is not rebuilt from raw MBO on replay yet, so a replayed book "
+      "starts empty and differs from live (ENC-1757, chart-fill SPEC D-u)");
+
   // Register the two market ingress factories. Engine driver instantiates
   // each entry of cfg.ingress[] whose kind matches; factories close over
   // the connector-owned OrderBookManager so feed handlers can write into
