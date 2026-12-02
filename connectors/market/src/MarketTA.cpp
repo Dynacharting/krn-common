@@ -693,7 +693,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // mask is re-derived only when the engine's read interest moved (the
   // generation is loaded before any `isRead`, as krn's contract requires).
   const std::uint64_t gen = ctx.readInterestGeneration();
-  if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher || s.wantGen != gen) {
+  if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher) {
     readMask(symbol, ctx, s.want);
     s.anyWanted = false;
     for (std::size_t i = 0; i < s.want.size(); ++i) {
