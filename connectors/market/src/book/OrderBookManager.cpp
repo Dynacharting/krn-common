@@ -251,7 +251,234 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
         std::lock_guard<std::mutex> lk(subsMx_);
         pubSeq_[symbol] = 0;
     }
+    if (asOfOn_()) {
+        std::vector<AsOfChange> changes;
+        diffRaw_(before, RawBook{}, changes);
+        journal_(symbol, symbolSlot_(symbol), std::move(changes),
+                 static_cast<int64_t>(tsNs), /*pending=*/false);
+    }
     metrics_.incSeqReset();
+}
+
+// ---------- As-of history (ENC-1894) ----------
+void OrderBookManager::setAsOfHistory(int64_t retentionNs) {
+    asOfRetentionNs_ = retentionNs > 0 ? retentionNs : 0;
+}
+
+OrderBookManager::RawBook OrderBookManager::captureRaw_(const OrderBook& b) {
+    RawBook out;
+    for (Side s : {Side::Bid, Side::Ask})
+        for (bool agg : {false, true})
+            b.forEachRawLevel(s, SIZE_MAX, agg, [&](Price p, const OrderBook::RawLevel& l) {
+                out.emplace(RawKey{s, agg, p.ticks}, l);
+            });
+    return out;
+}
+
+void OrderBookManager::diffRaw_(const RawBook& before, const RawBook& after,
+                                std::vector<AsOfChange>& out) {
+    auto push = [&](const RawKey& k, const OrderBook::RawLevel& a, const OrderBook::RawLevel& b) {
+        const int64_t ds = static_cast<int64_t>(b.size) - static_cast<int64_t>(a.size);
+        const int64_t dn = static_cast<int64_t>(b.orders) - static_cast<int64_t>(a.orders);
+        if (ds != 0 || dn != 0)
+            out.push_back(AsOfChange{Price{k.ticks}, ds, dn, k.side, k.aggregated});
+    };
+    const OrderBook::RawLevel none{};
+    auto ib = before.begin();
+    auto ia = after.begin();
+    while (ib != before.end() || ia != after.end()) {
+        if (ia == after.end() || (ib != before.end() && ib->first < ia->first)) {
+            push(ib->first, ib->second, none); ++ib;
+        } else if (ib == before.end() || ia->first < ib->first) {
+            push(ia->first, none, ia->second); ++ia;
+        } else {
+            push(ib->first, ib->second, ia->second); ++ib; ++ia;
+        }
+    }
+}
+
+void OrderBookManager::journal_(const std::string& symbol, SymbolSlot& slot,
+                                std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending) {
+    AsOfJournal& j = slot.asOf;
+    AsOfEntry e;
+    if (pending || tsNs == 0) {
+        e.ts = j.lastTs;
+    } else {
+        e.ts = tsNs;
+        j.lastTs = tsNs;
+        if (tsNs > j.newestTs) j.newestTs = tsNs;
+    }
+    e.pending = pending;
+    e.prefixMax = j.entries.empty() ? e.ts : std::max(j.entries.back().prefixMax, e.ts);
+    e.changeStart = j.changesBase + j.changes.size();
+    e.nChanges = static_cast<uint32_t>(changes.size());
+    for (auto& c : changes) j.changes.push_back(c);
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        auto it = feed_.find(symbol);
+        if (it != feed_.end()) { e.epoch = it->second.epoch; e.lastChangeTsNs = it->second.lastChangeTsNs; }
+    }
+    {
+        std::lock_guard<std::mutex> lk(subsMx_);
+        auto it = pubSeq_.find(symbol);
+        e.seq = (it == pubSeq_.end()) ? 0 : it->second;
+    }
+    j.entries.push_back(e);
+    trimAsOf_(j);
+}
+
+void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
+    if (!asOfOn_() || j.newestTs <= 0) return;
+    const int64_t cutoff = j.newestTs - asOfRetentionNs_;
+    // The newest entry is never dropped: it may still be awaiting its stamp.
+    while (j.entries.size() > 1) {
+        const AsOfEntry& f = j.entries.front();
+        if (f.pending || f.ts >= cutoff) break;
+        if (f.ts > j.floorTs) j.floorTs = f.ts;
+        j.baseSeq = f.seq; j.baseEpoch = f.epoch; j.baseLastChangeTsNs = f.lastChangeTsNs;
+        for (uint32_t i = 0; i < f.nChanges; ++i) j.changes.pop_front();
+        j.changesBase += f.nChanges;
+        j.entries.pop_front();
+    }
+}
+
+void OrderBookManager::stampAsOf_(const std::string& symbol, uint64_t tsNs) {
+    SymbolSlot& slot = symbolSlot_(symbol);
+    auto stamp = [&] {
+        AsOfJournal& j = slot.asOf;
+        const int64_t t = static_cast<int64_t>(tsNs);
+        j.lastTs = t;
+        if (t > j.newestTs) j.newestTs = t;
+        if (!j.entries.empty() && j.entries.back().pending) {
+            AsOfEntry& e = j.entries.back();
+            e.ts = t;
+            e.pending = false;
+            e.lastChangeTsNs = tsNs;
+            const std::size_t n = j.entries.size();
+            e.prefixMax = (n > 1) ? std::max(j.entries[n - 2].prefixMax, t) : t;
+        }
+        trimAsOf_(j);
+    };
+    if (heldByThisThread(&slot.mu)) { stamp(); return; }
+    std::scoped_lock lk(slot.mu);
+    stamp();
+}
+
+int64_t OrderBookManager::asOfFloorNs(const std::string& symbol) const {
+    SymbolSlot& slot = symbolSlot_(symbol);
+    if (heldByThisThread(&slot.mu)) return slot.asOf.floorTs;
+    std::scoped_lock lk(slot.mu);
+    return slot.asOf.floorTs;
+}
+
+bool OrderBookManager::bookReadableAsOf(const std::string& symbol, int64_t asOfNs) const {
+    std::lock_guard<std::mutex> lk(feedMx_);
+    if (!requireClearAnchor_) return true;
+    auto it = feed_.find(symbol);
+    if (it == feed_.end() || !it->second.anchored) return false;
+    return static_cast<int64_t>(it->second.anchorTsNs) <= asOfNs;
+}
+
+DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t levels,
+                                               LadderView view, int64_t asOfNs) const {
+    if (!asOfOn_())
+        throw std::logic_error("OrderBookManager: no as-of history is kept (setAsOfHistory)");
+
+    SymbolSlot& slot = symbolSlot_(symbol);
+    std::unique_lock<std::mutex> lk(slot.mu, std::defer_lock);
+    if (!heldByThisThread(&slot.mu)) lk.lock();
+    const AsOfJournal& j = slot.asOf;
+
+    if (asOfNs < j.floorTs)
+        throw std::out_of_range("OrderBookManager: as-of time " + std::to_string(asOfNs) +
+                                " is older than the history kept for '" + symbol +
+                                "' (floor " + std::to_string(j.floorTs) + ")");
+
+    // Undo every entry stamped later than T. prefixMax is non-decreasing, so
+    // once it is <= T nothing earlier is later than T. The newest entry at or
+    // before T (in arrival order) gives ob.meta.
+    struct Undo { int64_t dSize = 0; int64_t dOrders = 0; };
+    std::map<int64_t, Undo> undo[2][2];   // [side][aggregated] by ticks
+    DepthView out;
+    out.symbol = symbol;
+    bool haveMeta = false;
+    auto takeMeta = [&](const AsOfEntry& e) {
+        out.seq = e.seq; out.epoch = e.epoch; out.lastChangeTsNs = e.lastChangeTsNs; haveMeta = true;
+    };
+    std::size_t i = j.entries.size();
+    while (i > 0) {
+        const AsOfEntry& e = j.entries[i - 1];
+        if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
+        if (e.ts > asOfNs) {
+            for (uint32_t c = 0; c < e.nChanges; ++c) {
+                const AsOfChange& ch = j.changes[e.changeStart - j.changesBase + c];
+                Undo& u = undo[ch.side == Side::Bid ? 0 : 1][ch.aggregated ? 1 : 0][ch.price.ticks];
+                u.dSize += ch.dSize;
+                u.dOrders += ch.dOrders;
+            }
+        } else if (!haveMeta) {
+            takeMeta(e);
+        }
+        --i;
+    }
+    if (!haveMeta) {
+        out.seq = j.baseSeq; out.epoch = j.baseEpoch; out.lastChangeTsNs = j.baseLastChangeTsNs;
+    }
+
+    const OrderBook* b = findBook_(symbol);
+    if (!b) return out;
+
+    // One raw ladder as of T: the current top (levels + touched) levels, with
+    // every touched level set to its current state minus the undone changes.
+    // A level no undo touches is the same now and as of T, so the as-of top
+    // `levels` lies within the current top `levels + touched`.
+    auto ladderAsOf = [&](Side s, bool agg, size_t n, std::vector<LevelView>* outLevels) -> bool {
+        const auto& u = undo[s == Side::Bid ? 0 : 1][agg ? 1 : 0];
+        std::map<int64_t, LevelView> lv;
+        int64_t count = static_cast<int64_t>(b->rawLevelCount(s, agg));
+        if (outLevels) {
+            const size_t want = (n > SIZE_MAX - u.size()) ? SIZE_MAX : n + u.size();
+            b->forEachRawLevel(s, want, agg, [&](Price p, const OrderBook::RawLevel& l) {
+                lv[p.ticks] = LevelView{p, l.size, l.orders};
+            });
+        }
+        for (const auto& [ticks, d] : u) {
+            const auto cur = b->rawLevel(s, Price{ticks}, agg);
+            const int64_t size = static_cast<int64_t>(cur.size) - d.dSize;
+            const int64_t ord  = static_cast<int64_t>(cur.orders) - d.dOrders;
+            const bool was = cur.size > 0;
+            const bool is  = size > 0;
+            if (was && !is) --count;
+            if (!was && is) ++count;
+            if (outLevels) {
+                if (is) lv[ticks] = LevelView{Price{ticks}, static_cast<uint64_t>(size),
+                                              static_cast<uint32_t>(ord > 0 ? ord : 0)};
+                else    lv.erase(ticks);
+            }
+        }
+        if (outLevels) {
+            // Best first: bids high to low, asks low to high.
+            if (s == Side::Bid) {
+                for (auto it = lv.rbegin(); it != lv.rend() && outLevels->size() < n; ++it)
+                    outLevels->push_back(it->second);
+            } else {
+                for (auto it = lv.begin(); it != lv.end() && outLevels->size() < n; ++it)
+                    outLevels->push_back(it->second);
+            }
+        }
+        return count > 0;
+    };
+
+    // The view's fallback (OrderBook::forEachLevelView), judged as of T.
+    for (Side s : {Side::Bid, Side::Ask}) {
+        const bool perNonEmpty = ladderAsOf(s, false, 0, nullptr);
+        const bool usePerOrder = (view == LadderView::PerOrder)
+                                     ? perNonEmpty
+                                     : !ladderAsOf(s, true, 0, nullptr);
+        auto& dst = (s == Side::Bid) ? out.bids : out.asks;
+        ladderAsOf(s, !usePerOrder, levels, &dst);
+    }
+    return out;
 }
 
 TopOfBook OrderBookManager::readTob_(const std::string& symbol, const OrderBook& b) const {
@@ -298,11 +525,16 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
     uint64_t preAskSz = b.bestAskSize();
 
     // Probes
-    struct Probe { Side s; Price p; uint64_t before; };
+    // ENC-1894: with as-of history on, each probe also holds both raw
+    // ladders' level before the mutation, for the journal.
+    const bool journalOn = asOfOn_();
+    struct Probe { Side s; Price p; uint64_t before; OrderBook::RawLevel per, agg; };
     std::vector<Probe> probes; probes.reserve(candidates.size());
     auto addProbe = [&](Side s, Price p){
         for (const auto& pr : probes) if (pr.s==s && pr.p.ticks==p.ticks) return;
-        probes.push_back(Probe{s,p,b.levelSize(s,p)});
+        Probe pr{s, p, b.levelSize(s,p), {}, {}};
+        if (journalOn) { pr.per = b.rawLevel(s, p, false); pr.agg = b.rawLevel(s, p, true); }
+        probes.push_back(pr);
     };
     for (auto& c : candidates) addProbe(c.first, c.second);
 
@@ -344,10 +576,37 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
     if (postAsk && askChanged) nask = std::make_pair(*postAsk, postAskSz);
 
     maybePublishDelta_(symbol, levels, nbid, nask);
+
+    if (journalOn) {
+        // Untimed here: IngressApplier stamps it with noteChangeTime().
+        std::vector<AsOfChange> changes;
+        auto push = [&](Side s, Price p, bool agg, const OrderBook::RawLevel& a) {
+            const auto now = b.rawLevel(s, p, agg);
+            const int64_t ds = static_cast<int64_t>(now.size) - static_cast<int64_t>(a.size);
+            const int64_t dn = static_cast<int64_t>(now.orders) - static_cast<int64_t>(a.orders);
+            if (ds != 0 || dn != 0) changes.push_back(AsOfChange{p, ds, dn, s, agg});
+        };
+        for (const auto& pr : probes) { push(pr.s, pr.p, false, pr.per); push(pr.s, pr.p, true, pr.agg); }
+        journal_(symbol, slot, std::move(changes), 0, /*pending=*/true);
+    }
     return true;
 }
 
 // ---------- Adds ----------
+// The levels an add can change: its own, and (ENC-1894) the level of a resting
+// order with the same id, which OrderBook::addImpl cancels first. Without the
+// second the published delta and the as-of journal would miss that level.
+std::vector<std::pair<Side,Price>> OrderBookManager::addCandidates_(
+        const std::string& symbol, const Order& o, FeedScope scope, bool idMissing) {
+    std::vector<std::pair<Side,Price>> c{ {o.side, o.price} };
+    if (!idMissing && o.id != 0) {
+        Side s; Price p;
+        if (book(symbol).locate(OrderKey{o.id, scope.feedId, scope.epoch, false}, s, p))
+            c.emplace_back(s, p);
+    }
+    return c;
+}
+
 OrderKey OrderBookManager::onAddGetKey(const std::string& symbol, uint64_t id, Side side, double price, uint64_t size,
                                        uint64_t priority, FeedScope scope, bool idMissing,
                                        TobChange* tob) {
@@ -356,7 +615,7 @@ OrderKey OrderBookManager::onAddGetKey(const std::string& symbol, uint64_t id, S
     metrics_.incAdds();
 
     Order o; o.id=id; o.side=side; o.price=toTicks(symbol,price); o.size=size; o.priority=priority;
-    auto candidates = std::vector<std::pair<Side,Price>>{ {side, o.price} };
+    auto candidates = addCandidates_(symbol, o, scope, idMissing);
     OrderKey outKey{};
     mutateWithDelta_(symbol, candidates, [&]{
         outKey = book(symbol).applyAddGetKey(o, scope, idMissing);
@@ -373,7 +632,7 @@ bool OrderBookManager::onAdd(const std::string& symbol, uint64_t id, Side side, 
     metrics_.incAdds();
 
     Order o; o.id=id; o.side=side; o.price=toTicks(symbol,price); o.size=size; o.priority=priority;
-    auto candidates = std::vector<std::pair<Side,Price>>{ {side, o.price} };
+    auto candidates = addCandidates_(symbol, o, scope, idMissing);
     return mutateWithDelta_(symbol, candidates, [&]{ return book(symbol).applyAdd(o, scope, idMissing); }, tob);
 }
 
