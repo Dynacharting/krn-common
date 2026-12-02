@@ -22,7 +22,8 @@ namespace krn::feed {
 // and FeedServer (after its JSON translation) both route through it.
 //
 // Routing, per event, in frame order:
-//   TickEvent       -> Dispatcher::onTick (payload moved out of the event)
+//   TickEvent       -> Dispatcher::onTick (payload moved out of the event;
+//                      timestampNs -> Event::eventTimeNs, 0 = none)
 //   ObAddEvent      -> OrderBookManager::onAdd
 //   ObUpdateEvent   -> OrderBookManager::onUpdate
 //   ObDeleteEvent   -> OrderBookManager::onDelete

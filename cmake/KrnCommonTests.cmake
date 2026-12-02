@@ -20,6 +20,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/feed/ItchAtomicsTest.cpp
   tests/feed/ItchAdapterTest.cpp
   tests/feed/ItchSemanticTest.cpp
+  tests/feed/RecordAdapterTest.cpp
   tests/flow/FlowAbsorptionTest.cpp
   tests/flow/FlowConfigTest.cpp
   tests/flow/FlowFleetingTest.cpp

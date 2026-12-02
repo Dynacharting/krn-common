@@ -17,6 +17,7 @@ set(KRN_COMMON_MARKET_SOURCES
   src/feed/IngressApplier.cpp
   src/feed/ItchAdapter.cpp
   src/feed/ObJsonTranslator.cpp
+  src/feed/RecordAdapter.cpp
   src/flow/FleetingOperator.cpp
   src/flow/FlowComponent.cpp
   src/flow/FlowConfig.cpp
@@ -46,6 +47,7 @@ set(KRN_COMMON_MARKET_HEADERS
   include/krn/feed/IngressApplier.hpp
   include/krn/feed/ItchAdapter.hpp
   include/krn/feed/ObJsonTranslator.hpp
+  include/krn/feed/RecordAdapter.hpp
   include/krn/flow/FleetingOperator.hpp
   include/krn/flow/FlowComponent.hpp
   include/krn/flow/FlowConfig.hpp
