@@ -23,6 +23,12 @@ double OrderBookManager::getTickSize(const std::string& symbol) const {
     auto it = tickSize_.find(symbol);
     return (it == tickSize_.end()) ? kDefaultTick : it->second;
 }
+std::optional<double> OrderBookManager::dataTickSize(const std::string& symbol) const {
+    std::shared_lock lk(booksMx_);
+    auto it = tickSize_.find(symbol);
+    if (it == tickSize_.end()) return std::nullopt;
+    return it->second;
+}
 int64_t OrderBookManager::quantizeTicks(double px, double tick) {
     if (tick <= 0.0) return 0;
     double q = px / tick;

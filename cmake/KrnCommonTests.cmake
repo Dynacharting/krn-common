@@ -42,6 +42,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/ob/ObProviderTest.cpp
   tests/market/AtomicFunctionsTest.cpp
   tests/market/AtomicKeyNamespaceMarketTest.cpp
+  tests/market/BookDepthTest.cpp
   tests/market/BootstrapIdempotenceTest.cpp
   tests/market/ClockCoherentCorpusSweepTest.cpp
   tests/market/ConnectorLifecycleRealTest.cpp
