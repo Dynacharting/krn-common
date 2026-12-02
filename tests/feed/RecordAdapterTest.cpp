@@ -299,11 +299,10 @@ struct Rig {
     }
 };
 
-ItchAdapter clockedItch() {
-    ItchAdapter::Options o;
-    o.wallClockNs = [] { return kMidnight + 43'200 * kSec; };   // noon, same day
-    return ItchAdapter(std::move(o));
-}
+// ENC-1817: the live ITCH adapter reads no clock and the feed carries no date,
+// so its events have no epoch time (tsNs 0) until ENC-1827. The parity below
+// therefore compares everything but time, and checks each side's time apart.
+ItchAdapter liveItch() { return ItchAdapter{}; }
 
 // The book as a comparable string: every level, best first, in price units
 // (rounded to 1e-6, so a different tick size cannot hide or fake a match),
@@ -330,9 +329,9 @@ std::string describe(const Observed& o) {
     if (o.kind == "print") {
         os << ' ' << std::llround(o.price * 1e6) << 'x' << o.size << " aggr="
            << int(o.aggressor) << " rest=" << (o.resting ? std::to_string(*o.resting) : "-")
-           << " ts=" << o.tsNs << " neutral=" << o.bookNeutral;
+           << " neutral=" << o.bookNeutral;
     } else {
-        os << " #" << o.orderId << (o.execution ? " exec" : "") << " ts=" << o.tsNs;
+        os << " #" << o.orderId << (o.execution ? " exec" : "");
     }
     return os.str();
 }
@@ -406,7 +405,7 @@ std::vector<VenueEvent> randomSession(uint32_t seed, size_t n) {
 // Drive one script down both paths; compare after every message.
 void expectLiveEqualsReplay(const std::vector<VenueEvent>& script, uint32_t shuffleSeed) {
     Rig live, replay;
-    ItchAdapter itch = clockedItch();
+    ItchAdapter itch = liveItch();
     krn::data::SymbolTable symbols;
     const uint32_t symId = symbols.intern(kSym);
     RecordAdapter adapter(replay.applier, symbols);
@@ -441,6 +440,8 @@ void expectLiveEqualsReplay(const std::vector<VenueEvent>& script, uint32_t shuf
         Observed a = live.rec->seen[i];
         Observed b = replay.rec->seen[i];
         EXPECT_EQ(describe(a), describe(b)) << "observation " << i;
+        EXPECT_EQ(a.tsNs, 0u) << "live ITCH has no date yet (ENC-1817), observation " << i;
+        EXPECT_GT(b.tsNs, kMidnight) << "replay carries the record's event time, observation " << i;
         if (a.kind == "print") {
             ++prints;
             EXPECT_TRUE(b.bookNeutral) << "an MBO-derived trade must be book-neutral";

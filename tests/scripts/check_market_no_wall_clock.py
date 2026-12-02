@@ -72,16 +72,6 @@ ALLOWLIST = [
         "lines": ["boost::asio::steady_timer reconnectTimer_;"],
         "why": "The reconnect backoff timer's declaration (see WsFeedClient.cpp).",
     },
-    {
-        "file": "connectors/market/src/feed/ItchAdapter.cpp",
-        "lines": [
-            "std::chrono::system_clock::now().time_since_epoch()).count());",
-        ],
-        "why": "DEFERRED, not accepted: the ITCH session-date anchor (ITCH times "
-               "are ns since midnight). Its data-driven replacement belongs to "
-               "ENC-1817 and its timestamp question (ENC-1767 manager ruling (a)). "
-               "Remove this entry when ENC-1817 lands.",
-    },
 ]
 
 FORBIDDEN = [

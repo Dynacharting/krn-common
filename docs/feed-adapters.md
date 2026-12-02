@@ -82,12 +82,27 @@ struct MarketFieldMap {
     std::string name = "default";
     std::vector<std::string> priceFields  = {"lastPrice", "price", "last", "px"};
     std::vector<std::string> volumeFields = {"volume", "vol", "qty", "size"};
-    std::vector<std::string> bidFields;        // empty = not extracted
-    std::vector<std::string> askFields;        // empty = not extracted
+    std::vector<std::string> bidFields = {"bid"};
+    std::vector<std::string> askFields = {"ask"};
     std::string timestampField;                // empty = not extracted
     bool taEnabled = true;                     // false = skip SMA/EMA/RSI/etc.
 };
 ```
+
+> **ENC-1817: bid / ask on an L3 (order-book) feed.** No ITCH message carries
+> a top-of-book field, so `IngressApplier` adds the reconstructed book's best
+> bid and ask to each tick as `bid` / `ask` before dispatch, which the default
+> aliases above then pick up. The book already reflects the message that
+> produced the tick; both sides are read under the symbol's lock. A side never
+> reported for the symbol adds nothing, so the atomic stays absent rather than
+> 0. A side that was reported and then empties, or whose book goes stale
+> (gap-gated), is added as NaN, and so `spread` is NaN too: AtomicStore cannot
+> unset a key, NaN is the connector's "unknown" (as for `ob.*`), and clients
+> receive it as JSON `null`. A payload that already reports `bid` / `ask` is
+> left alone. `MarketTickComputer`
+> writes `bid` / `ask` / `spread` on presence, never on `> 0`: 0 is a price.
+> `timestamp` is not populated on the ITCH path: ITCH stamps nanoseconds since
+> midnight and the feed carries no date.
 
 > **ENC-35:** this replaced the old engine-level `krn::SourceProfile` /
 > `Config::sourceProfile` member. The engine no longer knows about
@@ -258,7 +273,7 @@ Exercises every ITCH message type through `ItchAdapter::translate()`:
 - **trade** — ObTradeEvent + TickEvent, aggressor parsing, string price format ("185.2500")
 - **system_event** — logs only, no events emitted
 - **Invalid input** — malformed JSON, missing type field, unknown type
-- **Order-flow fields** — `cause`, epoch `tsNs` (incl. midnight wrap, session-date anchoring and re-anchoring across overnight / multi-day gaps and reconnects, `itch.sessionTz` UTC vs America/New_York incl. DST), `matchNumber`, `restingOrderId`, `replacesOrderId` for every ITCH row; M4 eviction emits nothing; `order_executed_with_price` stays unrouted
+- **Order-flow fields** — `cause`, `tsNs` = 0 (unknown: no session date on the wire and no clock read, ENC-1817), `itch.sessionTz` validation, `matchNumber`, `restingOrderId`, `replacesOrderId` for every ITCH row; M4 eviction emits nothing; `order_executed_with_price` stays unrouted
 - **Full lifecycle** — stateful test: directory → add → partial fill → partial cancel → replace → full fill → verify cleanup
 
 ### MarketFieldMapTest (`tests/connectors/MarketFieldMapTest.cpp`)
