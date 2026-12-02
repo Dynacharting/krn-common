@@ -229,9 +229,9 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
     },
     engine::ComponentFillFn{[](const util::Config&) {
       return engine::FillDeclaration::notReplayable(
-          "mutant "
-          ""
-          "");
+          "the order book is not rebuilt from raw MBO on replay yet, so a "
+          "replayed book starts empty and differs from live (ENC-1757, "
+          "chart-fill SPEC D-u)");
     }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
