@@ -462,7 +462,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   const auto pos = std::upper_bound(kept.begin(), kept.end(), t,
       [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
   const std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
-  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
+  kept.insert(kept.end(), KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
   const std::size_t n = kept.size();
   const std::size_t H = _maxHistory;
 
