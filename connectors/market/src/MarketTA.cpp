@@ -11,7 +11,9 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <type_traits>
+#include <unordered_map>
 
 namespace krn {
 
@@ -328,6 +330,40 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   initSkipFields(_skipFields);
 }
 
+// The window of the tick at `i` is the `taHistoryMax` ticks ending at it, in
+// event-time order. Once ticks were dropped from the front it is known only
+// when it lies wholly in what is kept and no dropped tick belongs inside it:
+// every dropped tick is at or before `droppedMaxNs`, and kept ticks are in
+// event-time order (a dropped tick at an equal time arrived first), so a
+// window starting at or after `droppedMaxNs` holds exactly the right ticks.
+bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
+                                   std::vector<TickEntry>& window,
+                                   std::vector<std::pair<std::string, ArgType>>& out) const {
+  out.clear();
+  const std::size_t H = _maxHistory;
+  const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
+  if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
+  window.clear();
+  for (std::size_t j = lo; j <= i; ++j) window.push_back(s.kept[j].entry);
+
+  if (_fieldMap.taEnabled) {
+    out = computeTAValues(window, _ta);
+    return true;
+  }
+  // Lightweight base metrics when the TA suite is off.
+  out.emplace_back("lastPrice", window.back().price);
+  out.emplace_back("volume", window.back().volume);
+  out.emplace_back("openPrice", window.front().price);
+  double high = window.front().price, low = high;
+  for (const auto& e : window) {
+    high = std::max(high, e.price);
+    low  = std::min(low, e.price);
+  }
+  out.emplace_back("highPrice", high);
+  out.emplace_back("lowPrice", low);
+  return true;
+}
+
 // ENC-1486 — reads its inputs through an `engine::FieldSource` rather than a
 // rapidjson DOM, so this ONE implementation is what both `Dispatcher::onTick`
 // (JSON) and `Dispatcher::onRecord` (a resolved `FieldSource`) reach. SPEC
@@ -408,7 +444,7 @@ void MarketTickComputer::compute(const std::string& symbol,
     statePtr = it->second.get();
   }
   SymbolState& s = *statePtr;
-  std::lock_guard<std::mutex> symLock(s.mx);
+  std::unique_lock<std::mutex> symLock(s.mx);
 
   // Symbol admitted — now safe to publish the base atomics. Each is a value
   // of this tick alone, so it is written at this tick's event time.
@@ -519,6 +555,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   for (std::size_t k = 0; k < keepFrom; ++k) dropFront();
   while (kept.size() > kMaxKeptTicks + H) dropFront();
 
+  symLock.unlock();
   const auto& taResults = ownResults;
   if (!ownKnown || taResults.empty() || !ctx.dispatcher) return;
 
