@@ -552,10 +552,16 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
       fail("bucket 0 holds a level only the 60 s book has: look-ahead");
   }
 
-  // Control: with no as-of read the node reads the newest book to ARRIVE,
-  // which for bucket 0 is the next bucket's (look-ahead), so the cells differ.
-  const Cells plain = runDepth(ordered, /*asOf=*/false);
-  if (plain == fill) fail("a latest-state provider gave the as-of answer: the as-of path is untested");
+  // Control. In event-time order BucketTime samples its child at every tick
+  // and hands out the bucket's last sample, so a latest-state read equals the
+  // as-of one there. With stragglers it does not: a bucket re-fired for a
+  // late trade re-reads the newest book to ARRIVE, a later bucket's
+  // (look-ahead), so live differs from the fill. That is what the as-of read
+  // removes, and it shows the test exercises it.
+  if (runDepth(ordered, /*asOf=*/false) != fill)
+    fail("in event-time order a latest-state read should equal the as-of fill");
+  if (runDepth(live, /*asOf=*/false) == fill)
+    fail("a latest-state provider under stragglers equalled the fill: the as-of path is untested");
 
   std::fflush(stderr);
   std::_Exit(bad == 0 ? 0 : 1);
