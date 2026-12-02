@@ -327,7 +327,7 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       }},
     engine::ComponentFillFn{[](const util::Config& c) {
       engine::HistoryDepth d;
-      d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
+      d.count = 1000; (void)c;
       return engine::FillDeclaration::replayableWith(d);
     }});
 
