@@ -203,6 +203,8 @@ TEST(MarketTANumericTest, MarketTickComputerEndToEndSma) {
   MarketTickComputer computer(cfg, ta);   // default NASDAQ-style field map
   Dispatcher dispatcher(&pool, &store, cfg);
   engine::ComputeContext ctx{&store, &dispatcher, &pool};
+  store.declareRead("E2E", "lastPrice");   // ENC-1896: direct store reads
+  store.declareRead("E2E", "sma_5");
 
   for (double p : {10.0, 20.0, 30.0, 40.0, 50.0}) {
     Event ev = makeTick("E2E", p);

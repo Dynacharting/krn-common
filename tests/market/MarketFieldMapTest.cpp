@@ -270,6 +270,11 @@ TEST(MarketFieldMapTest, TaDisabledSkipsTAIndicatorWrites) {
 
     Dispatcher dummy(&pool, &store, cfg);
     engine::ComputeContext ctx{&store, &dummy, &pool};
+    // ENC-1896: every key asserted below is read, so the absent TA keys are
+    // absent because TA is off, not because nothing reads them.
+    for (const char* k : {"lastPrice", "openPrice", "highPrice", "lowPrice", "sma_5",
+                          "rsi_14", "macd_line", "ema_12", "bollinger_upper"})
+        store.declareRead("TA_OFF", k);
 
     for (int i = 1; i <= 15; ++i) {
         Event ev = makeTick("TA_OFF", {{"lastPrice", 100.0 + i}, {"volume", 10.0}});
@@ -308,6 +313,7 @@ TEST(MarketFieldMapTest, MultipleTicksBuildHistoryWithCustomFieldMap) {
     fm.priceFields  = {"mid"};
     fm.volumeFields = {"qty"};
     auto md = makeDispatcherWithFieldMap(pool, store, cfg, std::move(fm), ta);
+    store.declareRead("C", "sma_3");   // ENC-1896: a direct store read
 
     md->onTick(makeTick("C", {{"mid", 10.0}, {"qty", 100.0}}));
     md->onTick(makeTick("C", {{"mid", 20.0}, {"qty", 200.0}}));
