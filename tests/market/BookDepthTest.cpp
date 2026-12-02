@@ -558,6 +558,19 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
     }
   }
   if (lastTradeStragglers < 5) fail("too few last-trade stragglers");
+  // And one near the edge of the lateness (600 s): bucket 0's last trade (56 s)
+  // arrives once the clock is at 616 s, so the clock's floor lies inside bucket
+  // 0. Its remembered levels must still be there to withdraw (found in review:
+  // pruning by bucket START dropped them).
+  {
+    std::size_t i56 = ordered.size(), i616 = ordered.size();
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      if (!ordered[i].book && ordered[i].ms == 56'000) i56 = i;
+      if (i616 == ordered.size() && ordered[i].ms >= 616'000) i616 = i;
+    }
+    if (i56 == ordered.size() || i616 == ordered.size()) fail("lost the 56 s / 616 s events");
+    else delays[i56] = i616 - i56;
+  }
   const auto live = arrivalOrder(ordered, delays);
   const Cells fill  = runDepth(ordered, /*asOf=*/true);
   Cells liveC = runDepth(live, /*asOf=*/true);
