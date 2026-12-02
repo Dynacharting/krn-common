@@ -17,7 +17,7 @@
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
-#include "krn/INode.hpp"
+#include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/market/MarketTA.hpp"
