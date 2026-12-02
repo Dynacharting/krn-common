@@ -144,7 +144,10 @@ private:
     void add(Message& m, int64_t day) {
         const RecordSide side = rng_() % 2 ? RecordSide::Bid : RecordSide::Ask;
         const int64_t off = 1 + int64_t(rng_() % 25);
-        const int64_t cents = side == RecordSide::Bid ? mid_ - off : mid_ + off;
+        int64_t cents = side == RecordSide::Bid ? mid_ - off : mid_ + off;
+        // One add in ten rests at a whole-dollar wall below/above the market
+        // (what a depth heat map shows, and what `ob.at.*` keys address).
+        if (rng_() % 10 == 0) cents = side == RecordSide::Bid ? 17'900 : 18'100;
         const uint64_t size = 1 + rng_() % 500;
         const uint64_t id = nextId_++;
         m.rows.push_back(rec(RecordBookAction::Add, m.ts, id, side, cents, size));
@@ -236,11 +239,11 @@ const std::vector<std::string>& keys() {
         "ob.spread", "ob.mid",
         "ob.level.bid.1.price", "ob.level.bid.3.size", "ob.level.bid.5.orders",
         "ob.level.ask.2.price", "ob.level.ask.4.size", "ob.level.ask.5.notional",
-        "ob.at.bid.179.95.size", "ob.at.ask.180.05.size", "ob.at.bid.179.90.orders",
+        "ob.at.bid.179.size", "ob.at.ask.181.size", "ob.at.bid.179.orders",
         "ob.cum.bid.levels.10.size", "ob.cum.ask.levels.10.notional",
         "ob.imbalance.levels.1-10", "ob.vwap.bid.levels.1-10", "ob.vwap.ask.levels.1-10",
         "ob.range.bid.levels.1-5.sum.size", "ob.range.ask.levels.1-5.count",
-        "ob.range.bid.price.179.80-180.00.sum.size",
+        "ob.range.bid.price.179-180.sum.size",
         "ob.best.bid.price.agg", "ob.level.ask.3.size.agg",
         "ob.meta.seq", "ob.meta.epoch", "ob.meta.levels.bid", "ob.meta.levels.ask",
         "ob.meta.last_change_ms", "ob.meta.is_stale",
