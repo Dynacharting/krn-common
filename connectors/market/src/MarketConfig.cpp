@@ -94,6 +94,21 @@ bool MarketConfig::loadFromFile(const std::string& path) {
     else if (key == "taVolAvg")       taVolAvg       = std::max(1, std::atoi(val.c_str()));
     else if (key == "feedPort")      { int p = std::atoi(val.c_str()); if (p > 0 && p <= 65535) feedPort = p; }
     else if (key == "allowNegativePrices") { allowNegativePrices = (val == "true" || val == "1" || val == "yes"); }
+    else if (key == "book.warmupHours") {
+      // ENC-1757: a whole number of hours, 1..kMaxBookWarmupHours. Anything
+      // else is reported and the previous value kept, never silently zeroed.
+      char* end = nullptr;
+      const long h = std::strtol(val.c_str(), &end, 10);
+      if (!val.empty() && end && *end == '\0' && h >= 1 && h <= kMaxBookWarmupHours) {
+        bookWarmupHours = static_cast<int>(h);
+      } else {
+        used = false;
+        krn::util::logger().log(krn::util::LogLevel::Error, "config.invalid_value",
+            {{"key", key}, {"value", val}, {"kept", std::to_string(bookWarmupHours)},
+             {"reason", "not a whole number of hours in 1.." +
+                        std::to_string(kMaxBookWarmupHours)}});
+      }
+    }
     else if (key == "itch.sessionTz") {
       if (feed::ItchAdapter::isValidSessionTz(val)) {
         itchSessionTz = val;
