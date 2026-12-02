@@ -48,6 +48,7 @@
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -516,13 +517,39 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   }
 
   // Each bucket is the book as of its LAST event: in bucket 0 the last trade
-  // is at 56 s and the last book version at 55 s (mid 100.12 after five
-  // steps of +0.02 from 100.02); the version at 66 s is the next bucket's.
-  const Ladder want = ladderOf(100.00 + 0.02 * 6, 10.0 + 5);
-  const std::int64_t b0 = kT0Ms / 60'000 * 60'000;
-  const double bid1 = want.at("ob.level.bid.1.price");
-  if (!fill.count({b0, std::round(bid1 * 100.0) * 0.01}))
-    fail("bucket 0 lacks the as-of bid level " + std::to_string(bid1));
+  // is at 56 s and the last book version at 55 s; the version at 66 s is the
+  // next bucket's.
+  const Ev* asOf55 = nullptr;
+  const Ev* at66 = nullptr;
+  for (const Ev& e : ordered) {
+    if (e.book && e.ms == 55'000) asOf55 = &e;
+    if (e.book && e.ms == 66'000) at66 = &e;
+  }
+  if (!asOf55 || !at66) fail("the scenario lost its 55 s / 66 s book versions");
+  else {
+    const std::int64_t b0 = kT0Ms / 60'000 * 60'000;
+    auto cellOf = [b0](double px) {
+      return std::make_pair(b0, static_cast<double>(std::llround(px / 0.01)) * 0.01);
+    };
+    const double want = ladderOf(asOf55->px, asOf55->sz).at("ob.level.bid.1.price");
+    if (!fill.count(cellOf(want)))
+      fail("bucket 0 lacks the as-of bid level " + std::to_string(want));
+    else if (fill.at(cellOf(want)).second.find(
+                 "|bid=" + std::to_string(static_cast<int>(asOf55->sz + 1)) + "|") ==
+             std::string::npos)
+      fail("bucket 0's best bid size is not the 55 s book's: " + fill.at(cellOf(want)).second);
+    // The 66 s book's top ask is a different price, and bucket 0 must not
+    // hold it unless the 55 s book does too.
+    const Ladder a55 = ladderOf(asOf55->px, asOf55->sz);
+    const double ahead = ladderOf(at66->px, at66->sz).at("ob.level.ask.1.price");
+    bool in55 = false;
+    for (int i = 1; i <= 3; ++i)
+      if (cellOf(a55.at("ob.level.ask." + std::to_string(i) + ".price")) == cellOf(ahead) ||
+          cellOf(a55.at("ob.level.bid." + std::to_string(i) + ".price")) == cellOf(ahead))
+        in55 = true;
+    if (!in55 && fill.count(cellOf(ahead)))
+      fail("bucket 0 holds a level only the 66 s book has: look-ahead");
+  }
 
   // Control: with no as-of read the node reads the newest book to ARRIVE,
   // which for bucket 0 is the next bucket's (look-ahead), so the cells differ.
@@ -567,7 +594,7 @@ std::string describe(const engine::FillAnalysis& a) {
   rt::ThreadPool pool(1);
   Dispatcher dispatcher(&pool, &store);
   boost::asio::io_context ioc;
-  runtime::ShutdownCoordinator shutdown;
+  rt::ShutdownCoordinator shutdown;
   engine::EngineRegistries regs{
     &cfg, &pool, &store, &dispatcher, &shutdown, &ioc,
     &engine::EventTypeRegistry::singleton(),
