@@ -122,7 +122,10 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // a fill, whose trees are built before its replay, writes exactly the values
 // it did before for every key it reads. Live, a key a NEW reader reads (a new
 // subscription, or a split child built on its key's first value) gets its
-// first value at the symbol's next trade. An embedder that reads
+// first value at the symbol's next trade — except a Listener built by this
+// computer's own push (a split child, pool-less), which gets the same trade's
+// later keys exactly as before: the read set is re-read after each push.
+// An embedder that reads
 // the store directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
@@ -178,6 +181,11 @@ private:
   // needs a dropped tick (not known).
   bool resultsAt(const SymbolState& s, std::size_t i,
                  std::vector<std::pair<std::string, ArgType>>& out) const;
+
+  // The outputs selected by `want` over one window (oldest first).
+  template <class W>
+  std::vector<std::pair<std::string, ArgType>>
+  outputsOver(const W& window, const std::vector<char>& want) const;
 
   market::MarketConfig                               _ta;
   market::TASlots                                    _slots;

@@ -19,6 +19,7 @@
 #include "krn/Event.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/TreeBuilder.hpp"
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "LegacyTASuite.hpp"
@@ -443,6 +444,84 @@ TEST(MarketTAReadSelection, ASealedReadSetSelectsTheSame) {
   none.store.sealReads();
   none.feed(ticks);
   for (const auto& k : allKeys(ta)) EXPECT_FALSE(none.store.get(kSym, k).has_value()) << k;
+}
+
+namespace {
+struct Sink final : INode {
+  std::vector<double> out;
+  void onValue(const StreamValue& sv) override {
+    if (const double* d = std::get_if<double>(&sv.value)) out.push_back(*d);
+  }
+  void shutdown() noexcept override {}
+};
+
+// A real tree on a pool-less Dispatcher (the fill replay's shape) with the
+// tick computer registered; `preRead` declares every output read first, so
+// the computer computes the full suite (the pre-change behaviour).
+std::vector<double> runTree(const std::string& json, bool preRead) {
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  util::Config cfg;
+  cfg.taHistoryMax = 40;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  disp.addComputer(std::make_unique<MarketTickComputer>(cfg, market::MarketConfig{}), true);
+  if (preRead)
+    for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(kSym, k);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  auto sink = std::make_shared<Sink>();
+  auto chain = tree::buildForRequest(d, deps, sink);
+  for (const Tick& t : makeTicks(60)) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    p->AddMember("price", t.price, p->GetAllocator());
+    p->AddMember("volume", t.volume, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return sink->out;
+}
+} // namespace
+
+// Review finding (94b7717): a split child built DURING the computer's own
+// pushes. Head on one TA key, child listening to another: pool-less, the
+// head's push builds the child inline, and the full suite then pushed it the
+// keys after the head's in the suite's order, the same trade. The tree is
+// fillable, so the selection must do the same: it re-reads the read set
+// after each push and computes a newly read key for that tick.
+TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
+  const market::TASlots slots{market::MarketConfig{}};
+  using S = market::TASlots;
+  const std::vector<std::pair<std::string, std::string>> pairs = {
+    {"macd_line", "macd_signal"}, {"macd_line", "macd_histogram"},
+    {"sma_5", "ema_12"}, {slots.names[S::Momentum], slots.names[S::Roc]},
+    {"rsi_14", "bollinger_lower"},
+    // the child's key BEFORE the head's: the full suite had passed it, so
+    // the child's first value comes from the next trade, in both.
+    {"macd_signal", "macd_line"}};
+  util::Config cfg;
+  for (const auto& [head, child] : pairs) {
+    const std::string json = R"({"streamKey":"NVDA","field":")" + head +
+        R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json;
+    const auto now = runTree(json, false);
+    const auto old = runTree(json, true);
+    ASSERT_GT(old.size(), 40u) << json;
+    ASSERT_EQ(now.size(), old.size()) << json;
+    for (std::size_t i = 0; i < now.size(); ++i)
+      EXPECT_EQ(std::memcmp(&now[i], &old[i], sizeof(double)), 0) << json << " #" << i;
+  }
 }
 
 // THE ASSUMPTION THE FILL'S EXACTNESS RESTS ON. A GroupSplit/SymbolSplit

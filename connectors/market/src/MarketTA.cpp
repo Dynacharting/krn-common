@@ -487,14 +487,17 @@ bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
   if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  const DequeWindow<std::deque<KeptTick>> window{s.kept, lo, i + 1 - lo};
-  const std::vector<char>& want = s.want;
+  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, s.want);
+  return true;
+}
 
-  if (_fieldMap.taEnabled) {
-    out = computeSuite(window, _ta, &want);
-    return true;
-  }
-  // Lightweight base metrics when the TA suite is off.
+// The selected outputs over one window: the TA suite, or with it off the
+// lightweight base metrics.
+template <class W>
+std::vector<std::pair<std::string, ArgType>>
+MarketTickComputer::outputsOver(const W& window, const std::vector<char>& want) const {
+  if (_fieldMap.taEnabled) return computeSuite(window, _ta, &want);
+  std::vector<std::pair<std::string, ArgType>> out;
   using S = market::TASlots;
   const std::size_t n = window.size();
   if (want[S::LastPrice]) out.emplace_back("lastPrice", window[n - 1].price);
@@ -509,7 +512,7 @@ bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
     if (want[S::HighPrice]) out.emplace_back("highPrice", high);
     if (want[S::LowPrice])  out.emplace_back("lowPrice", low);
   }
-  return true;
+  return out;
 }
 
 // ENC-1486 — reads its inputs through an `engine::FieldSource` rather than a
@@ -742,6 +745,26 @@ void MarketTickComputer::compute(const std::string& symbol,
   // reader asks about); its value is still the one replay emits for it.
   if (!ownKnown && anyWanted) ownKnown = resultsAt(s, idx, ownResults);
 
+  // A push below can build a new reader synchronously: a pool-less (fill)
+  // Listener drives its tree inline, and a split child built there may
+  // listen to a key later in the suite's order, which the full suite would
+  // have pushed to it this same trade. So when anything is pushed, the
+  // arriving tick's window is kept (copied before the drops below) to
+  // compute such a key after all.
+  auto pushed = [this](const std::string& key) {
+    return !(_fieldMap.taEnabled && _skipFields.count(key));
+  };
+  std::vector<TickEntry> ownWindow;
+  std::vector<char> ownWant;
+  if (ownKnown && ctx.dispatcher &&
+      std::any_of(ownResults.begin(), ownResults.end(),
+                  [&](const auto& kv) { return pushed(kv.first); })) {
+    const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
+    ownWindow.reserve(idx + 1 - lo);
+    for (std::size_t j = lo; j <= idx; ++j) ownWindow.push_back(kept[j].entry);
+    ownWant = s.want;
+  }
+
   // Keep what a reader can still ask about and its windows; drop the rest.
   const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
   auto dropFront = [&s, &kept] {
@@ -762,21 +785,46 @@ void MarketTickComputer::compute(const std::string& symbol,
   while (s.times > maxTimes) dropFront();
 
   symLock.unlock();
-  const auto& taResults = ownResults;
-  if (!ownKnown || taResults.empty() || !ctx.dispatcher) return;
+  if (!ownKnown || ownResults.empty() || !ctx.dispatcher || ownWindow.empty()) return;
 
   // Notify TA-indicator listeners (sma_N, rsi_N, macd_*, bollinger_*, …).
   // When TA is enabled we skip raw/FunctionMap names to avoid double-notify;
   // when disabled the lightweight path IS the only source, so notify those.
-  for (const auto& [key, val] : taResults) {
-    if (_fieldMap.taEnabled && _skipFields.count(key)) continue;
+  //
+  // After each push the read set is read again. If the push built a reader
+  // of a key not computed (see `ownWindow` above), the tick's outputs are
+  // recomputed with it over the same window and the walk resumes just after
+  // the key it pushed, in the suite's order — so every key after it is
+  // pushed exactly as the full suite pushed it. A key before it was already
+  // passed, as it was by the full suite.
+  auto res = std::move(ownResults);
+  std::vector<char> now;
+  for (std::size_t i = 0; i < res.size(); ++i) {
+    const std::string key = res[i].first;
+    if (!pushed(key)) continue;
     double v = std::visit([](auto&& x) -> double {
       using T = std::decay_t<decltype(x)>;
       if constexpr (std::is_same_v<T, double>) return x;
       else if constexpr (std::is_same_v<T, int>) return static_cast<double>(x);
       else return 0.0;
-    }, val);
+    }, res[i].second);
     ctx.dispatcher->notifyListeners(symbol, key, v);
+
+    readMask(symbol, ctx, now);
+    bool grew = false;
+    for (std::size_t j = 0; j < now.size(); ++j)
+      if (now[j] && !ownWant[j]) { ownWant[j] = 1; grew = true; }
+    if (!grew) continue;
+    // The pushed entry is the c-th one named `key` (a period listed twice is
+    // two entries of one key); find it in the wider, same-ordered result.
+    std::size_t c = 0;
+    for (std::size_t k = 0; k <= i; ++k) c += res[k].first == key;
+    auto wider = outputsOver(VectorWindow{ownWindow}, ownWant);
+    std::size_t at = wider.size();
+    for (std::size_t k = 0; k < wider.size(); ++k)
+      if (wider[k].first == key && --c == 0) { at = k; break; }
+    res = std::move(wider);
+    i = at;   // resume after it (the loop's ++i)
   }
 }
 
