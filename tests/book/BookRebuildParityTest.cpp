@@ -284,6 +284,7 @@ struct Outcome {
     std::size_t compared   = 0;   // messages compared from the region start on
     std::size_t noDataMsgs = 0;   // warm messages read before its first Clear
     std::size_t finite     = 0;   // finite readings among those compared
+    std::vector<std::size_t> finitePerKey = std::vector<std::size_t>(keys().size(), 0);
 };
 
 // Replays the reference from the stream's start and the warm book from
@@ -318,7 +319,7 @@ Outcome checkRegion(const std::vector<Message>& s, int64_t regionTs, int64_t war
         const auto r = ref.read();
         ++out.compared;
         for (std::size_t k = 0; k < r.size(); ++k) {
-            if (!std::isnan(r[k])) ++out.finite;
+            if (!std::isnan(r[k])) { ++out.finite; ++out.finitePerKey[k]; }
             if (!same(r[k], w[k])) {
                 ADD_FAILURE() << "message " << i << " (" << (s[i].ts - kWeek0) / kHour
                               << " h into the stream): " << keys()[k] << " reference "
@@ -353,12 +354,15 @@ TEST(BookRebuildParityTest, DeclaredWarmupMatchesTheBookFromTheSessionStart) {
             const std::size_t at = firstAtOrAfter(s, regionTs);
             ASSERT_LT(at, s.size());
             // Not vacuous: the book at the region start holds orders added on an
-            // earlier day, which a replay begun that day would never see.
-            EXPECT_GT(s[at].carried, 0u);
+            // earlier day, which a replay begun that day would never see (unless
+            // the region's first message is itself a Monday's Clear).
+            if (!s[at].clear) EXPECT_GT(s[at].carried, 0u);
             const Outcome o = checkRegion(s, regionTs, declaredWarmupNs());
             if (::testing::Test::HasFailure()) return;
             EXPECT_GT(o.compared, 100u);
             EXPECT_GT(o.finite, o.compared * keys().size() / 2) << "most readings are real values";
+            for (std::size_t k = 0; k < keys().size(); ++k)
+                EXPECT_GT(o.finitePerKey[k], 0u) << keys()[k] << " never read a value";
         }
     }
 }
