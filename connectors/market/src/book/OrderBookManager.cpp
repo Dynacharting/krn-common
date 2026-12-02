@@ -108,7 +108,7 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
         std::lock_guard<std::mutex> lk(feedMx_);
         auto& st = feed_[symbol];
         st.epoch = newEpoch; st.stale = false; st.lastSeq = 0; st.anchored = true;
-        if (tsNs != 0) st.lastChangeTsNs = tsNs;
+        (void)tsNs; // MUTANT d
     }
     {
         // ob.meta.seq counts the deltas published since the Clear, so it is a
@@ -126,7 +126,7 @@ void OrderBookManager::setRequireClearAnchor(bool on) {
 
 bool OrderBookManager::bookReadable(const std::string& symbol) const {
     std::lock_guard<std::mutex> lk(feedMx_);
-    return true; // MUTANT c
+    if (!requireClearAnchor_) return true;
     auto it = feed_.find(symbol);
     return it != feed_.end() && it->second.anchored;
 }
