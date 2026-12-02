@@ -539,10 +539,42 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   const auto ordered = orderedEvents();
   // Stragglers: book versions and trades arriving late, some across a bucket
   // boundary.
-  const auto live = arrivalOrder(ordered, {{9, 3}, {30, 6}, {31, 2}, {77, 9}, {120, 4},
-                                           {151, 11}, {200, 5}, {260, 7}});
+  std::map<std::size_t, std::size_t> delays{{9, 3}, {30, 6}, {31, 2}, {77, 9}, {120, 4},
+                                            {151, 11}, {200, 5}, {260, 7}};
+  // The ordinary straggler that moves a ladder: a bucket's LAST trade arriving
+  // after the next bucket's first, so the bucket is handed out, then re-fired
+  // as of a later time with a different book (found in review). Every third
+  // bucket's last trade arrives 4 events late.
+  std::size_t lastTradeStragglers = 0;
+  for (std::size_t i = 0; i + 1 < ordered.size(); ++i) {
+    if (ordered[i].book || delays.count(i)) continue;
+    std::size_t j = i + 1;
+    while (j < ordered.size() && ordered[j].book) ++j;
+    if (j < ordered.size() && ordered[j].ms / 60'000 != ordered[i].ms / 60'000 &&
+        (ordered[i].ms / 60'000) % 3 == 0) {
+      delays[i] = 4;
+      ++lastTradeStragglers;
+    }
+  }
+  if (lastTradeStragglers < 5) fail("too few last-trade stragglers");
+  const auto live = arrivalOrder(ordered, delays);
   const Cells fill  = runDepth(ordered, /*asOf=*/true);
-  const Cells liveC = runDepth(live, /*asOf=*/true);
+  Cells liveC = runDepth(live, /*asOf=*/true);
+
+  // A level a re-fire withdrew is a zero-size record: no depth, the same as a
+  // level the fill never emitted. Live must have some (else the stragglers
+  // moved no ladder), the fill none.
+  std::size_t withdrawn = 0;
+  for (auto it = liveC.begin(); it != liveC.end();)
+    if (it->second.second.find("|bid=0|ask=0") != std::string::npos) {
+      it = liveC.erase(it);
+      ++withdrawn;
+    } else {
+      ++it;
+    }
+  if (withdrawn == 0) fail("no live level was withdrawn: the stragglers moved no ladder");
+  for (const auto& [cell, rec] : fill)
+    if (rec.second.find("|bid=0|ask=0") != std::string::npos) fail("the fill withdrew a level");
 
   // 19 closed one-minute buckets (the 20th never closes), 6 levels each.
   if (fill.size() < 19 * 6) fail("fill has " + std::to_string(fill.size()) + " cells");
