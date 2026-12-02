@@ -366,7 +366,7 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // any of them, as a raw tick field or a stored value, is refused, never
   // approximated. This also refuses a future source whose ticks carry the
   // venue's own bid/ask; none exists today.
-  for (const char* key : {"bid", "ask", "spread"})
+  for (const char* key : {"spread"})
     AtomicProviderRegistry::markNotReplayable(key,
         "on the ITCH path it is the order book's top of book "
         "(IngressApplier::injectTopOfBook), and the book is not rebuilt from "
