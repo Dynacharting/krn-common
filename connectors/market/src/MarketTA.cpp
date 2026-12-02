@@ -374,7 +374,12 @@ void MarketTickComputer::compute(const std::string& symbol,
   for (const auto& af : _fieldMap.askFields) {
     if (fields.tryGetNumber(af, ask)) { hasAsk = true; break; }
   }
-  if (!_fieldMap.timestampField.empty()) {
+  // ENC-1827: the tick's event time (Event::eventTimeNs, ENC-1760) is the
+  // timestamp: the ingress put it there from the source's own data. A source
+  // that carries it only in its payload names that field instead.
+  if (ctx.eventTimeNs > 0) {
+    tsNs = static_cast<std::uint64_t>(ctx.eventTimeNs);
+  } else if (!_fieldMap.timestampField.empty()) {
     fields.tryGetUint64(_fieldMap.timestampField, tsNs);
   }
 

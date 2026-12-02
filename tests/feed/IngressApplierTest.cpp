@@ -40,7 +40,7 @@ namespace {
 constexpr uint64_t kSec      = 1'000'000'000ULL;
 constexpr uint64_t kT0       = 34'200 * kSec;             // 09:30:00 since midnight
 
-// ENC-1817: the ITCH adapter reads no clock and the feed has no date, so its
+// ENC-1817: the ITCH adapter reads no clock and these frames carry no session date (ENC-1827), so its
 // events carry no epoch time (0 = unknown) until ENC-1827.
 ItchAdapter plainItchAdapter() { return ItchAdapter{}; }
 
