@@ -300,6 +300,9 @@ void OrderBookManager::diffRaw_(const RawBook& before, const RawBook& after,
 void OrderBookManager::journal_(const std::string& symbol, SymbolSlot& slot,
                                 std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending) {
     AsOfJournal& j = slot.asOf;
+    // An entry no stamp came for before this one keeps the time it was given:
+    // only the newest entry is ever stamped.
+    if (!j.entries.empty()) j.entries.back().pending = false;
     AsOfEntry e;
     if (pending || tsNs == 0) {
         e.ts = j.lastTs;
@@ -325,6 +328,13 @@ void OrderBookManager::journal_(const std::string& symbol, SymbolSlot& slot,
     }
     j.entries.push_back(e);
     trimAsOf_(j);
+}
+
+void OrderBookManager::journalReplace_(const std::string& symbol, const RawBook& before) {
+    if (!asOfOn_()) return;
+    std::vector<AsOfChange> changes;
+    diffRaw_(before, captureRaw_(book(symbol)), changes);
+    journal_(symbol, symbolSlot_(symbol), std::move(changes), 0, /*pending=*/true);
 }
 
 void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
@@ -746,6 +756,16 @@ bool OrderBookManager::onTrade(const std::string& symbol, double tradePrice, uin
 // ---------- Snapshots / summaries ----------
 void OrderBookManager::onSnapshotPerOrder(const std::string& symbol, const std::vector<Order>& tickOrders,
                                           std::optional<uint64_t> snapshotSeq) {
+    // ENC-1894: serialized with the symbol's mutations, and journalled as the
+    // level changes the replacement made (untimed: the last stamped time).
+    std::mutex& symMx = symbolSlot_(symbol).mu;
+    if (heldByThisThread(&symMx))
+        throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
+                               "' re-entered a snapshot of the same symbol");
+    std::scoped_lock symLk(symMx);
+    HeldSymbolLock held(&symMx);
+    RawBook before;
+    if (asOfOn_()) before = captureRaw_(book(symbol));
     book(symbol).applySnapshotPerOrder(tickOrders);
     {
         std::lock_guard<std::mutex> lk(feedMx_);
@@ -760,11 +780,21 @@ void OrderBookManager::onSnapshotPerOrder(const std::string& symbol, const std::
     std::optional<std::pair<Price,uint64_t>> nbid = bb ? std::make_pair(*bb,bbs) : std::optional<std::pair<Price,uint64_t>>{};
     std::optional<std::pair<Price,uint64_t>> nask = ba ? std::make_pair(*ba,bas) : std::optional<std::pair<Price,uint64_t>>{};
     maybePublishDelta_(symbol, {}, nbid, nask);
+    journalReplace_(symbol, before);
 }
 void OrderBookManager::onSnapshotAggregated(const std::string& symbol, const std::vector<LevelSnapshotEntryD>& levelsD,
                                             std::optional<uint64_t> snapshotSeq) {
     std::vector<LevelSnapshotEntry> levels; levels.reserve(levelsD.size());
     for (const auto& e : levelsD) levels.push_back(LevelSnapshotEntry{ e.side, toTicks(symbol, e.price), e.totalSize, e.orderCount });
+    // ENC-1894: as onSnapshotPerOrder.
+    std::mutex& symMx = symbolSlot_(symbol).mu;
+    if (heldByThisThread(&symMx))
+        throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
+                               "' re-entered a snapshot of the same symbol");
+    std::scoped_lock symLk(symMx);
+    HeldSymbolLock held(&symMx);
+    RawBook before;
+    if (asOfOn_()) before = captureRaw_(book(symbol));
     book(symbol).applySnapshotAggregated(levels);
     {
         std::lock_guard<std::mutex> lk(feedMx_);
@@ -777,6 +807,7 @@ void OrderBookManager::onSnapshotAggregated(const std::string& symbol, const std
     std::optional<std::pair<Price,uint64_t>> nbid = bb ? std::make_pair(*bb,bbs) : std::optional<std::pair<Price,uint64_t>>{};
     std::optional<std::pair<Price,uint64_t>> nask = ba ? std::make_pair(*ba,bas) : std::optional<std::pair<Price,uint64_t>>{};
     maybePublishDelta_(symbol, {}, nbid, nask);
+    journalReplace_(symbol, before);
 }
 bool OrderBookManager::onLevelSummary(const std::string& symbol, Side side, double price, uint64_t totalSize,
                                       std::optional<uint32_t> orderCount, TobChange* tob) {

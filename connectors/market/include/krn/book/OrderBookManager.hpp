@@ -358,6 +358,11 @@ private:
     void journal_(const std::string& symbol, SymbolSlot& slot,
                   std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending);
     void trimAsOf_(AsOfJournal& j) const;
+    // Journal a wholesale replacement (a snapshot): `before` against now.
+    // Caller holds the symbol's lock.
+    void journalReplace_(const std::string& symbol, const RawBook& before);
+    std::vector<std::pair<Side,Price>> addCandidates_(const std::string& symbol, const Order& o,
+                                                      FeedScope scope, bool idMissing);
     // noteChangeTime's half: stamp the newest pending entry with `tsNs`.
     void stampAsOf_(const std::string& symbol, uint64_t tsNs);
     static void diffRaw_(const RawBook& before, const RawBook& after,
