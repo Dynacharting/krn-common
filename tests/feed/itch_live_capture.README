@@ -1,0 +1,21 @@
+itch_live_capture.ndjson (ENC-1028, ported by ENC-1817)
+
+296 consecutive ITCH 5.0 JSON messages for one symbol (BLITZ, stockLocate 28),
+captured verbatim off the hosted feed-simulator at wss://feed-sim.v3m.xyz/feed
+on 2026-10-04 at about 12:35:00 UTC. Nothing is hand-written, re-timed,
+re-priced or re-ordered. The lines are the bytes the feed sent, filtered to one
+stockLocate and kept in wire order. Copied unchanged from krn branch
+enc-1028-gma-v3-populate-bid-ask-and-timestamp-on at 1cf7d5b.
+
+Message mix: stock_directory 1, add_order 106, add_order_mpid 29,
+order_executed 42, trade 42, order_delete 49, order_replace 27.
+
+Two properties of this data that the tests rely on, neither a krn-common defect:
+  * 22 order_executed and 18 order_delete messages reference an orderRef added
+    before the capture window, so ItchAdapter drops them. That is correct
+    mid-stream behaviour.
+  * feed-simulator publishes add_order messages that cross the opposite side
+    without a matching execution (12 in this window), so the reconstructed
+    book is sometimes crossed and `spread` is sometimes negative. A crossed
+    book accepted unflagged is pinned by tests/book/CrossedBookTest.cpp. The
+    tests therefore assert `spread == ask - bid` exactly, never `spread > 0`.

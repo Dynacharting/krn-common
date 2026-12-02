@@ -23,7 +23,7 @@ silence.
 
 | Namespace | Source | Path |
 |---|---|---|
-| **bare** (`lastPrice`, `bid`, `ask`, `spread`, `volume`, ...) | `MarketTickComputer::compute` (in the market connector) | **Push.** Fires only when the inbound tick payload carries the JSON field directly (driven by `MarketFieldMap.bidFields`/`askFields`/etc.) — i.e. **pre-aggregated tick connectors**. Reaches subscribers via `Dispatcher::notifyListeners` from `MarketTA.cpp`. |
+| **bare** (`lastPrice`, `bid`, `ask`, `spread`, `volume`, ...) | `MarketTickComputer::compute` (in the market connector) | **Push.** Fires only when the inbound tick payload carries the JSON field directly (driven by `MarketFieldMap.bidFields`/`askFields`/etc.). Pre-aggregated tick connectors carry it themselves; on an order-book feed (ITCH) `IngressApplier` adds the book's best `bid`/`ask` to each tick (ENC-1817), so they fire there too, and `spread` = `ask - bid` is stored. `timestamp` is not populated on ITCH (no date on the wire). A Listener on bare `spread` also triggers the FunctionMap builtin `spread`, which overwrites the stored quote spread unless `atomicKeyNamespaceByField` is on. Reaches subscribers via `Dispatcher::notifyListeners` from `MarketTA.cpp`. |
 | **`ob.*`** (`ob.best.bid.price`, `ob.spread`, `ob.mid`, ...) | `ob::Provider` via `AtomicProviderRegistry::registerNamespace("ob", …)` | **Pull-only.** Always present in the AtomicStore when the market connector is wired and the order book has any state — but `ob::Provider` does **not** call `notifyListeners`. Reachable only via `AtomicAccessor` reading the store. |
 | **injected raw** (any numeric field name on an inbound tick) | the inbound tick payload itself, written by `Dispatcher::onTick` (ENC-1007) | **Both.** Every numeric field of a tick is written into the AtomicStore under its own name, so it is readable via `AtomicAccessor`; if a Listener is bound to that field it is also pushed as before. |
 
@@ -338,7 +338,15 @@ history (parameters from `Config.ta*`):
   no `bollinger_middle`/`bollinger_width` and no `bb.*` keys)
 - `volatility_rank`
 
-All bare keys are **Listener-subscribable**.
+Not every bare key pushes to a Listener. `Dispatcher::onTick` notifies a
+Listener for a numeric **payload member** of that name, and `MarketTA` notifies
+the TA results above. So `lastPrice`, `volume`, `bid` and `ask` push (on ITCH,
+`bid`/`ask` are put on the tick by `IngressApplier`, ENC-1817). `spread` is not
+a payload member: a Listener on bare `spread` receives the FunctionMap builtin
+`spread` over the symbol's other subscribed fields, not `ask - bid`, and makes
+that builtin overwrite the stored quote spread unless `atomicKeyNamespaceByField`
+is on. Read the quote spread with an `AtomicAccessor` on `spread` (clocked by
+`lastPrice`) instead.
 
 ## `ob.*` vocabulary
 
