@@ -63,7 +63,7 @@ Every adapter produces a sequence of these canonical events per raw message:
 | `ObDeleteEvent` | Remove an order from the book | `symbol`, `orderId`, `cause`, `tsNs` |
 | `ObTradeEvent` | A trade executed on the venue | `symbol`, `price`, `size`, `aggressor`, `timestampNs`, `restingOrderId?`, `matchNumber?` |
 | `ObTickSizeEvent` | Set tick size for a symbol | `symbol`, `tickSize` |
-| `ObResetEvent` | Reset/new epoch for a symbol's book | `symbol`, `epoch` |
+| `ObResetEvent` | Reset/new epoch for a symbol's book; `emptyBook` = the data says it is empty (a replayed Clear) | `symbol`, `epoch`, `emptyBook`, `tsNs` |
 
 Defined in `connectors/market/include/krn/feed/FeedEvent.hpp`. `cause` is a
 `MutationCause` (`Unknown`, `Execution`, `Cancel`, `Replace`); `tsNs` /

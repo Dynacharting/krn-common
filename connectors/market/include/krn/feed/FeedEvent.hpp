@@ -111,9 +111,18 @@ struct ObTickSizeEvent {
 };
 
 /// Reset / new epoch for a symbol's order book.
+///
+/// `emptyBook` false (a live FeedServer reset): the book goes stale until a
+/// snapshot resyncs it (OrderBookManager::onReset). `emptyBook` true (ENC-1757,
+/// chart-fill SPEC D-u): the data says the book is EMPTY at this instant, so it
+/// is emptied and keeps applying, with no snapshot (OrderBookManager::onClear).
+/// The record adapter sends this for a `book_events` Clear row. `tsNs` is the
+/// Clear's event time (0 = untimed), stamped as the book's last change.
 struct ObResetEvent {
     std::string symbol;
     uint32_t    epoch = 0;
+    bool        emptyBook = false;
+    uint64_t    tsNs = 0;
 };
 
 /// Union of every event a feed adapter may emit.

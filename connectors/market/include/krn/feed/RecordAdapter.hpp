@@ -63,12 +63,27 @@ namespace krn::feed {
 // not a per-symbol one, and OrderBookManager::onSeq would read every gap in
 // it as a book gap.
 //
-// A CLEAR IS A LIVE RESET. A Clear row becomes ObResetEvent{epoch}, krn-data's
-// documented mirror, and does exactly what a live reset does: new epoch, book
-// stale until a resync. It does not empty the book, and replay sends no
-// snapshot (SPEC D-u), so the book stays gated after it; trade ticks are never
-// gated. How the book rebuilds across a Clear is the book plugin's own startup
-// (ENC-1757), not this adapter's.
+// A CLEAR EMPTIES THE BOOK (ENC-1757, SPEC D-u). A Clear row becomes
+// ObResetEvent{epoch, emptyBook = true, tsNs = its ts_event}: the book is
+// emptied, takes the new epoch and keeps applying. Replay sends no snapshot,
+// ever. This is what the data says: a vendor day file's plain Clear starts an
+// empty book, and every vendor opening block (Clear + resting Adds, flagged
+// F_SNAPSHOT, which ingest moves to `book_snapshots`) equals the book carried
+// over from the day before (measured on NVDA, 2026-10-16..27: 0 orders
+// missing, 0 extra, 0 different). So book_events alone rebuild the book
+// exactly from its last Clear on.
+//
+// THE CLEAR ANCHOR. The first book_events row an adapter takes switches its
+// OrderBookManager to `setRequireClearAnchor(true)`: a symbol's book is not
+// readable (the `ob` provider answers NaN, no data) until the replay has
+// applied a Clear for it, because a replay that starts mid-week holds only the
+// orders added since it started. The market plugin declares how far back its
+// warm-up must reach to find one (MarketConfig `book.warmupHours`).
+//
+// Known limit: a Clear keeps the tick size (instrument state), so a TickSize
+// row sent once, before the replay's start, would be missed and the book would
+// keep the default tick. krn-data's Databento path writes no TickSize rows
+// today, so every replay is on the same tick.
 //
 // NEVER BOTH TABLES (D-i, data-layer C13). One adapter takes either
 // `book_events` rows or `trades` rows; the second kind throws

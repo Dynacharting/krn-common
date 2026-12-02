@@ -99,6 +99,18 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     if (requestSnapshotFn) requestSnapshotFn(symbol);
 }
 
+void OrderBookManager::setRequireClearAnchor(bool on) {
+    std::lock_guard<std::mutex> lk(feedMx_);
+    requireClearAnchor_ = on;
+}
+
+bool OrderBookManager::bookReadable(const std::string& symbol) const {
+    std::lock_guard<std::mutex> lk(feedMx_);
+    if (!requireClearAnchor_) return true;
+    auto it = feed_.find(symbol);
+    return it != feed_.end() && it->second.anchored;
+}
+
 void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) {
     if (tsNs == 0) return;
     std::lock_guard<std::mutex> lk(feedMx_);
@@ -203,6 +215,35 @@ OrderBookManager::SymbolSlot& OrderBookManager::symbolSlot_(const std::string& s
     auto& slot = symbolLocks_[symbol];
     if (!slot) slot = std::make_unique<SymbolSlot>();
     return *slot;
+}
+
+void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uint64_t tsNs) {
+    // Serialized with every mutation of this symbol (M6), so no mutation's
+    // before/after window straddles the clear. Like every mutator, a
+    // subscribeDeltas handler re-entering its own symbol throws, not hangs.
+    std::mutex& symMx = symbolSlot_(symbol).mu;
+    if (heldByThisThread(&symMx)) {
+        throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
+                               "' re-entered a clear of the same symbol");
+    }
+    std::scoped_lock symLk(symMx);
+    HeldSymbolLock held(&symMx);
+    book(symbol).clearAll();
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        auto& st = feed_[symbol];
+        st.epoch = newEpoch; st.stale = false; st.lastSeq = 0; st.anchored = true;
+        // The Clear's own time, or none for an untimed Clear: either way a
+        // function of the data from the Clear on, never of where a replay began.
+        st.lastChangeTsNs = tsNs;
+    }
+    {
+        // ob.meta.seq counts the deltas published since the Clear, so it is a
+        // function of the data from the Clear on, not of where a replay began.
+        std::lock_guard<std::mutex> lk(subsMx_);
+        pubSeq_[symbol] = 0;
+    }
+    metrics_.incSeqReset();
 }
 
 TopOfBook OrderBookManager::readTob_(const std::string& symbol, const OrderBook& b) const {

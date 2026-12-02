@@ -34,6 +34,9 @@ public:
         // applied to the book, as stamped by noteChangeTime(). 0 = no timed
         // change seen yet. Data-driven: never the wall clock (ENC-1767).
         uint64_t lastChangeTsNs = 0;
+        // ENC-1757: an empty-book Clear (onClear) has been applied, so the
+        // book holds every resting order the data has named since.
+        bool     anchored = false;
     };
     bool onSeq(const std::string& symbol, uint64_t seq);      // returns true if you may apply the message
     // Record the event time of a change just applied to `symbol`'s book. The
@@ -45,6 +48,21 @@ public:
     // between the two sees the new book with the previous time.
     void noteChangeTime(const std::string& symbol, uint64_t tsNs);
     void onReset(const std::string& symbol, uint32_t newEpoch);
+    // ENC-1757 (chart-fill SPEC D-u): the data says `symbol`'s book is EMPTY
+    // at event time `tsNs` (a `book_events` Clear row). Unlike onReset it
+    // needs no snapshot: the book (both ladders, every order, the synthetic-id
+    // counters) is emptied and stays live (not stale), the epoch becomes
+    // `newEpoch`, the sequence is unset, `tsNs` (0 for an untimed Clear) becomes the
+    // last change, the published-delta sequence (`ob.meta.seq`) restarts at 0,
+    // and the symbol is anchored. No delta is published for it, as for an
+    // empty snapshot. The tick size is instrument state and is kept.
+    void onClear(const std::string& symbol, uint32_t newEpoch, uint64_t tsNs);
+    // ENC-1757: when set, a symbol's book is readable (bookReadable) only once
+    // it is anchored by onClear. The record adapter sets it for a book_events
+    // replay, which may start mid-week holding only the orders added since. The
+    // live paths never set it, so a live book is always readable.
+    void setRequireClearAnchor(bool on);
+    bool bookReadable(const std::string& symbol) const;
     bool isStale(const std::string& symbol) const;
     FeedState getFeedState(const std::string& symbol) const;
     std::function<void(const std::string& symbol)> requestSnapshotFn; // invoked on gap/reset
@@ -244,6 +262,9 @@ private:
 
     // Allow negative prices for instruments like bonds with negative yields.
     bool allowNegativePrices_ = false;
+
+    // ENC-1757: setRequireClearAnchor (guarded by feedMx_).
+    bool requireClearAnchor_ = false;
 
 public:
     void setAllowNegativePrices(bool allow) { allowNegativePrices_ = allow; }

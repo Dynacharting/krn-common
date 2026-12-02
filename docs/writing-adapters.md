@@ -306,6 +306,12 @@ out.push_back(ObResetEvent{
 
 Triggers OrderBookManager to clear stale state for the symbol and request a fresh snapshot.
 
+When the data itself says the book is **empty** at that instant (a stored
+`book_events` Clear row; ENC-1757), set `.emptyBook = true` and `.tsNs` to the
+Clear's event time instead: the book is emptied and keeps applying, with no
+snapshot (`OrderBookManager::onClear`). `feed::RecordAdapter` does this for
+every Clear it replays.
+
 ## Step 4: Handle stateful protocols
 
 Many feeds require tracking state across messages. Common patterns:
@@ -505,7 +511,7 @@ struct ObTradeEvent     { string symbol; double price; uint64_t size; Aggressor 
                           bool bookNeutral=false; optional<uint64_t> seq;
                           optional<uint64_t> restingOrderId; optional<uint64_t> matchNumber; };
 struct ObTickSizeEvent  { string symbol; double tickSize; };
-struct ObResetEvent     { string symbol; uint32_t epoch=0; };
+struct ObResetEvent     { string symbol; uint32_t epoch=0; bool emptyBook=false; uint64_t tsNs=0; };
 
 using FeedEvent = variant<TickEvent, ObAddEvent, ObUpdateEvent, ObDeleteEvent,
                           ObTradeEvent, ObTickSizeEvent, ObResetEvent>;

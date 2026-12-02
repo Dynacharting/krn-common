@@ -85,6 +85,13 @@ void OrderBook::applySnapshotPerOrder(const std::vector<Order>& orders) {
     for (const auto& o : orders) addImpl(o);
 }
 
+void OrderBook::clearAll() {
+    std::scoped_lock lk(m_);
+    clearPerOrderUnlocked();
+    clearAggregatedUnlocked();
+    synthCounters_.clear();
+}
+
 void OrderBook::applySnapshotAggregated(const std::vector<LevelSnapshotEntry>& levels) {
     std::scoped_lock lk(m_);
     clearAggregatedUnlocked();

@@ -29,7 +29,8 @@ namespace krn::feed {
 //   ObDeleteEvent   -> OrderBookManager::onDelete
 //   ObTradeEvent    -> OrderBookManager::onTrade, unless bookNeutral
 //   ObTickSizeEvent -> OrderBookManager::setTickSize
-//   ObResetEvent    -> OrderBookManager::onReset (+ IFlowObserver::onBookReset)
+//   ObResetEvent    -> OrderBookManager::onReset, or onClear when `emptyBook`
+//                      (ENC-1757) (+ IFlowObserver::onBookReset)
 // A frame whose seq gate says "drop" skips every Ob{Add,Update,Delete,Trade};
 // ticks, tick sizes and resets still apply (unchanged from WsFeedClient M7),
 // and so does an ObDeleteEvent marked `ungated` (an adapter's tracking-cap

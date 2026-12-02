@@ -55,6 +55,19 @@ struct MarketConfig {
   // also reports it unclaimed) and the previous value is kept.
   std::string itchSessionTz = "UTC";
 
+  // book.warmupHours (ENC-1757, chart-fill SPEC D-u, D-p): how far back, in
+  // event time, a replay of the order book must start so that it passes a
+  // plain Clear in `book_events` (the book is exact only from one). Declared
+  // as the `ob` provider's warm-up span. Default 240 (10 days): the NVDA
+  // XNAS.ITCH files open every Monday with a plain Clear (measured 2026-10-19,
+  // 10-26, 11-02, 11-09), 7 days 1 hour apart across the 11-01 DST change. A
+  // Monday holiday moves that Clear to Tuesday, 8 days 1 hour after the last,
+  // so 10 days leaves a day of headroom. A replay that finds no Clear reads as
+  // no data, never a partial book, so a short value costs data, not
+  // correctness; a longer one costs replay time.
+  static constexpr int kMaxBookWarmupHours = 87'600;   // 10 years
+  int bookWarmupHours = 240;
+
   // Every key loadFromFile() used, in file order (ENC-1596). krn_server passes
   // each to util::Config::markConsumed(), so the engine does not log it as
   // config.unclaimed_key (krn ENC-1595). A key it ignores is not listed.

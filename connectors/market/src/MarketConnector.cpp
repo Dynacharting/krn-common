@@ -19,6 +19,7 @@
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
 #include "krn/market/MarketTA.hpp"
+#include "krn/market/BookProvider.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/book/OrderBookManager.hpp"
 #include "krn/engine/ConfigNamespaceRegistry.hpp"
@@ -174,66 +175,48 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   }
 
   auto obManager = _obManager;
-  _snapSource = std::make_shared<ob::FunctionalSnapshotSource>(
-    [obManager](const std::string& symbol,
-                std::size_t maxLevels,
-                ob::Mode mode,
-                std::optional<std::pair<double, double>> /*priceBand*/) -> ob::Snapshot {
-      // ENC-1741: `.agg` keys read the aggregated (L2) ladder, the default
-      // (`.per`) the per-order (L3) one; each level carries its order count
-      // (NaN when the venue's L2 summary gave none).
-      ob::Snapshot snap;
-      const LadderView view = (mode == ob::Mode::Agg) ? LadderView::Aggregated
-                                                      : LadderView::PerOrder;
-      auto ds = obManager->buildDepthView(symbol, maxLevels, view);
-      double tick = obManager->getTickSize(symbol);
-      auto toLevel = [tick](const LevelView& l) -> ob::Level {
-        const double dpx = static_cast<double>(l.price.ticks) * tick;
-        const double dsz = static_cast<double>(l.size);
-        const double orders = l.orders > 0 ? static_cast<double>(l.orders)
-                                           : std::numeric_limits<double>::quiet_NaN();
-        return {dpx, dsz, orders, dpx * dsz};
-      };
-      for (const auto& l : ds.bids) snap.bids.levels.push_back(toLevel(l));
-      for (const auto& l : ds.asks) snap.asks.levels.push_back(toLevel(l));
-      snap.meta.seq = ds.seq;
-      snap.meta.epoch = ds.epoch;
-      snap.meta.bidLevels = snap.bids.levels.size();
-      snap.meta.askLevels = snap.asks.levels.size();
-      // last_change_ms: the exchange event time of the last change applied to
-      // this book, in ms since the Unix epoch. Data-driven, never the wall
-      // clock (chart fill SPEC D-f, ENC-1767); 0 until a timed change arrives.
-      snap.meta.lastChangeMs = static_cast<int64_t>(ds.lastChangeTsNs / 1'000'000ULL);
-      // is_stale: no staleness/heartbeat signal is exposed by DepthSnapshot or
-      // any OrderBookManager public query within this lane's allowlist, so it
-      // stays false. Deriving real staleness needs feed-liveness state from the
-      // order-book layer (out of allowlist) — see ENC-786 L9.
-      snap.meta.stale = false;
-      return snap;
-    },
-    [obManager](const std::string& symbol) -> double {
-      return obManager->getTickSize(symbol);
-    });
 
-  _obProvider = std::make_shared<ob::Provider>(_snapSource, 10, 10);
+  // The `ob.*` reader (BookProvider.hpp). A book_events replay reads as no
+  // data until its symbol's first Clear (ENC-1757).
+  const BookProvider book = makeBookProvider(_obManager);
+  _snapSource = book.source;
+  _obProvider = book.provider;
 
-  // Fill declaration (ENC-1769; chart-fill SPEC §2.4 item 1, D-u): NOT
-  // replayable. The book is rebuilt from raw MBO by this plugin, never seeded
-  // from a snapshot, and that rebuild is ENC-1757. Until it lands a replayed
-  // book starts empty and differs from live, so every tree that reads `ob.*`
-  // is unfillable, and the fill walk names this provider.
-  auto obProvider = _obProvider;
+  // Fill declaration (ENC-1769, ENC-1757; chart-fill SPEC §2.4 item 1, D-u,
+  // D-p).
+  //
+  // THE REBUILD (ENC-1757). The plugin rebuilds its book from raw MBO only,
+  // L1 source `mbo` (`book_events`), never a snapshot: a Clear row empties
+  // the book and it keeps applying (RecordAdapter, OrderBookManager::onClear),
+  // and the book reads as no data until the replay has passed a Clear. The
+  // vendor's opening block (the F_SNAPSHOT Clear + resting Adds ingest moves to
+  // `book_snapshots`) is NOT an input: measured on NVDA it always equals the
+  // book carried over from the day before, so it adds nothing a longer warm-up
+  // does not. The warm-up is therefore "back to a plain Clear", declared as a
+  // span of event time (MarketConfig `book.warmupHours`, default 10 days: the
+  // NVDA files open every Monday with a plain Clear, 7 days 1 hour apart at
+  // most across the DST change; 8 days 1 hour when a Monday holiday moves it
+  // to Tuesday). A replay that finds no Clear inside it reads
+  // as no data, never a partial book.
+  //
+  // STILL NOT REPLAYABLE (ENC-1894). The provider has no as-of lookup yet, so a
+  // bar would read the newest book (look-ahead), and the engine refuses a
+  // replayable provider without one (krn ENC-1892). The depth is declared now
+  // so ENC-1894 only flips the flag.
+  auto bookReader = book;
+  const std::int64_t warmupSpanNs =
+      static_cast<std::int64_t>(_marketCfg.bookWarmupHours) * 3'600'000'000'000LL;
   AtomicProviderRegistry::registerNamespace("ob",
-    [obProvider](const std::string& symbol, const std::string& fullKey) -> double {
-      return obProvider->get(symbol, fullKey);
+    [bookReader](const std::string& symbol, const std::string& fullKey) -> double {
+      return bookReader.get(symbol, fullKey);
     },
-    engine::ComponentFillFn{[](const util::Config&) {
-      // Its L1 source is the book's raw MBO (ENC-1865, D-i), named now so the
-      // planner reads it correctly once ENC-1757 makes the provider replayable.
-      return engine::FillDeclaration::notReplayable(
-          "the order book is not rebuilt from raw MBO on replay yet, so a "
-          "replayed book starts empty and differs from live (ENC-1757, "
-          "chart-fill SPEC D-u)").readingL1("mbo");
+    engine::ComponentFillFn{[warmupSpanNs](const util::Config&) {
+      auto f = engine::FillDeclaration::notReplayable(
+          "the order book is rebuilt from raw MBO (ENC-1757) but the ob provider "
+          "has no as-of lookup yet, so a bar would read the newest book, which is "
+          "look-ahead (ENC-1894, chart-fill SPEC D-u, M6)").readingL1("mbo");
+      f.depth.spanNs = warmupSpanNs;
+      return f;
     }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
@@ -252,14 +235,16 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // every `flow.*` key is NOT replayable. The flow component is no provider,
   // computer or node type. It writes straight into the engine
   // (FlowPublisher: notifyListeners and AtomicStore::set) from the order
-  // book's changes, and a replayed book starts empty until ENC-1757. So a
-  // tree that reads any `flow.*` key is refused, never approximated. Marked
-  // here, not in start(), and whether or not flow is enabled: the fill
-  // process calls only registerWith.
+  // book's changes. The replayed book is rebuilt from raw MBO (ENC-1757), but
+  // only from its first Clear, and flow's operators run on every change before
+  // it too; nothing here makes flow's writes timed or gated. So a tree that
+  // reads any `flow.*` key is refused, never approximated. Marked here, not in
+  // start(), and whether or not flow is enabled: the fill process calls only
+  // registerWith.
   AtomicProviderRegistry::markNotReplayable("flow",
-      "order-flow values are computed from the order book's changes, and the "
-      "book is not rebuilt from raw MBO on replay yet, so a replayed book "
-      "starts empty and differs from live (ENC-1757, chart-fill SPEC D-u)");
+      "order-flow values are computed from the order book's changes, and a "
+      "replayed book is exact only from its first Clear while flow runs on every "
+      "change before it (ENC-1757, chart-fill SPEC D-u)");
 
   // Register the two market ingress factories. Engine driver instantiates
   // each entry of cfg.ingress[] whose kind matches; factories close over
@@ -368,16 +353,17 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // `bid`, `ask` and `spread` are NOT replayable. IngressApplier puts the
   // reconstructed book's best bid/ask on every tick that lacks them (ENC-1817),
   // and the tick computer stores bid, ask and their spread, so all three come
-  // from the book, which a replay starts empty until ENC-1757. A tree reading
+  // from the book. A replayed book is exact only from its first Clear
+  // (ENC-1757), and the injection does not wait for it. A tree reading
   // any of them, as a raw tick field or a stored value, is refused, never
   // approximated. This also refuses a future source whose ticks carry the
   // venue's own bid/ask; none exists today.
   for (const char* key : {"bid", "ask", "spread"})
     AtomicProviderRegistry::markNotReplayable(key,
         "on the ITCH path it is the order book's top of book "
-        "(IngressApplier::injectTopOfBook), and the book is not rebuilt from "
-        "raw MBO on replay yet, so a replayed book starts empty and differs "
-        "from live (ENC-1757, chart-fill SPEC D-u)");
+        "(IngressApplier::injectTopOfBook), and a replayed book is exact only "
+        "from its first Clear, which the injection does not wait for (ENC-1757, "
+        "chart-fill SPEC D-u)");
 
   // ENC-31: FeedServer + WsFeedClient construction is no longer the
   // connector's job. The engine driver (main.cpp) instantiates them via
