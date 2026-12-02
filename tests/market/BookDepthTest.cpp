@@ -497,7 +497,7 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   const auto ordered = orderedEvents();
   // Stragglers: book versions and trades arriving late, some across a bucket
   // boundary.
-  const auto live = arrivalOrder(ordered, {{9, 3}, {30, 6}, {31, 2}, {77, 9}, {120, 4},
+  const auto live = arrivalOrder(ordered, {{20, 3}, {9, 3}, {30, 6}, {31, 2}, {77, 9}, {120, 4},
                                            {151, 11}, {200, 5}, {260, 7}});
   const Cells fill  = runDepth(ordered, /*asOf=*/true);
   const Cells liveC = runDepth(live, /*asOf=*/true);
@@ -697,4 +697,16 @@ std::string describe(const engine::FillAnalysis& a) {
 TEST(BookDepthFillDeathTest, FillableExactlyWhenTheObProviderIsAndTheTickIsChecked) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(runFillAndTick(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(ReviewScratch, WindowAfterDepth) {
+  for (const std::string json : {
+    std::string(R"({"key":1,"streamKey":"NVDA","field":"price","node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000,"child":{"type":"BookDepth","tick":0.01}},{"type":"TumblingWindow","periodMs":300000}]}})"),
+    std::string(R"({"key":1,"streamKey":"NVDA","field":"price","node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000,"child":{"type":"BookDepth","tick":0.01}},{"type":"Field","name":"bidSize"},{"type":"TumblingWindow","periodMs":300000}]}})"),
+    std::string(R"({"key":1,"streamKey":"NVDA","field":"price","node":{"type":"Chain","stages":[{"type":"BucketTime","ms":60000,"child":{"type":"BookDepth","tick":0.01}},{"type":"BucketTime","ms":300000}]}})"),
+  }) {
+    auto d = parse(json);
+    try { auto k = tree::resolveOutputKeys(d); std::printf("ACCEPTED keys=%zu: %s\n", k.size(), json.c_str()); }
+    catch (const std::exception& ex) { std::printf("REFUSED %s\n", ex.what()); }
+  }
 }
