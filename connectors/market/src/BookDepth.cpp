@@ -288,6 +288,10 @@ void registerBookDepthNode(std::function<std::shared_ptr<const OrderBookManager>
       const OutputKey price = priceKey(tickOf(v));
       validateOutputKey(price, "BookDepth at " + path);
       KeyFlowState out = in;
+      // Several values per time key (one per level): a node keeping one
+      // value per bucket key (TumblingWindow, a second BucketTime's sampler,
+      // Worker) would take them for re-sends and keep one (ENC-1840).
+      out.memberwiseAt = "BookDepth at " + path;
       out.keys.push_back(price);
       out.mayKeys.push_back(price);
       out.declaredAt = path;

@@ -44,17 +44,33 @@
 // the provider's as-of lookup (ENC-1894; krn ENC-1892 refuses a provider
 // declared fillable without one). Each value carries its clock's warm bit.
 //
+// RE-FIRES. A bucket handed out again (BucketTime re-fires it for a
+// straggler) is re-emitted, and every level it emitted before and no longer
+// has is withdrawn with a ZERO-SIZE record at that (time, price): the newer
+// view of that key (D-g). A fill, which has no stragglers, never emits one, so
+// live equals fill with an empty level and a zero-size level read as the same
+// thing (both are no depth on the heat map). The node remembers each bucket's
+// levels back to its clock's floor (ENC-1871).
+//
+// WHEN THE BOOK IS READ. With an as-of clock the book is read when the bucket
+// is HANDED OUT, once, not at each of the clock's re-binds of its open bucket
+// (one per tick): the answer as of the bucket's last event does not depend on
+// when it is asked. So the read runs on the delivering thread, and the `ob`
+// provider's as-of read must be safe off the ingress thread. Without an as-of
+// clock it reads at the clock, like AtomicAccessor.
+//
 // KNOWN LIMITS:
-//   * a bucket re-fired for a straggler is re-emitted level by level; a level
-//     present in the first emission and gone from the re-fire keeps its old
-//     record at that (time, price) on a consumer that merges per key. A fill,
-//     which has no stragglers, never emits it.
 //   * krn's provider limit (AtomicProviderRegistry.hpp): a book change at a
 //     past time re-fires no bucket by itself; a bucket re-reads the book only
 //     when it is re-fired for another reason (its clock's straggler). Book
 //     events and trades share one MBO stream, so a late book event is as rare
 //     as a late trade.
-//   * one read per level and attribute (4 x levels provider reads a sample).
+//   * the clock's lookback is not passed on to the provider: the `ob` provider
+//     keeps its own as-of history (ENC-1894), as for AtomicAccessor.
+//   * a sample is 1 + 4 x levels provider reads, each capturing up to that
+//     level of the book: quadratic in `levels`, once per handed-out bucket.
+//   * NaN from the provider ends a side; a provider that throws mid-ladder
+//     (caught as NaN by ob::Provider) therefore truncates it.
 
 #pragma once
 
@@ -63,7 +79,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <optional>
+#include <set>
+#include <utility>
 #include <string>
 
 #include "krn/nodes/INode.hpp"
@@ -74,11 +93,17 @@ class OrderBookManager;
 
 namespace krn::market {
 
-class BookDepth final : public INode {
+// Always held by shared_ptr (its closures keep it alive).
+class BookDepth final : public INode, public std::enable_shared_from_this<BookDepth> {
 public:
   static constexpr const char* kType          = "BookDepth";
   static constexpr int         kDefaultLevels = 50;
   static constexpr int         kMaxLevels     = 1000;
+  // With no clock floor, how many buckets' levels are remembered.
+  static constexpr std::size_t kMaxKeptBuckets = 4096;
+
+  // price index (price / tick) -> (bid size, ask size)
+  using Ladder = std::map<std::int64_t, std::pair<double, double>>;
 
   // Reads one `ob.*` key of `symbol`, as of `asOfNs` when > 0 (the provider's
   // as-of resolve), else its latest state. nullopt = not answered.
@@ -112,6 +137,11 @@ public:
 
 private:
   void refuse(const char* what, const std::string& detail);
+  // The book's best levels as of `asOfNs` (0: latest), or nullopt when the
+  // book then is unknown or the sample is refused.
+  std::optional<Ladder> sample(std::int64_t asOfNs);
+  // Emits `ladder` for the clock's bucket, withdrawing what it no longer has.
+  void deliver(const StreamValue& clock, const Ladder& ladder);
 
   std::string symbol_;
   double      tick_;
@@ -123,7 +153,9 @@ private:
   std::atomic<bool> warned_{false};
   std::atomic<std::uint64_t> refused_{0};
   mutable std::mutex mx_;
-  std::shared_ptr<INode> downstream_;
+  std::shared_ptr<INode> downstream_;                 // under mx_
+  std::shared_ptr<const AsOfFloor> floor_;            // under mx_
+  std::map<std::int64_t, std::set<std::int64_t>> emitted_;   // bucket -> levels; under mx_
 };
 
 // Registers the `BookDepth` node type, its key flow and its fill declaration
