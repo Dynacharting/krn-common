@@ -458,7 +458,7 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         };
         // A change applied but not yet stamped (IngressApplier stamps it just
         // after the mutation) has no event time yet: never read ahead of it.
-        if (false) { takeBack(); --i; continue; }
+        if (e.pending) { takeBack(); --i; continue; }
         if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
         if (e.ts > asOfNs) {
             takeBack();
@@ -483,7 +483,7 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         std::map<int64_t, LevelView> lv;
         int64_t count = static_cast<int64_t>(b->rawLevelCount(s, agg));
         if (outLevels) {
-            const size_t want = (n > SIZE_MAX - u.size()) ? SIZE_MAX : n + u.size();
+            const size_t want = (n > SIZE_MAX - u.size()) ? SIZE_MAX : n;
             b->forEachRawLevel(s, want, agg, [&](Price p, const OrderBook::RawLevel& l) {
                 lv[p.ticks] = LevelView{p, l.size, l.orders};
             });
