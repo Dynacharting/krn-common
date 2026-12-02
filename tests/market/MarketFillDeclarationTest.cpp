@@ -18,6 +18,7 @@
 #include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/Registries.hpp"
+#include "krn/flow/FlowComponent.hpp"
 #include "krn/market/MarketConnector.hpp"
 #include "krn/rt/ThreadPool.hpp"
 #include "krn/runtime/ShutdownCoordinator.hpp"
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 
 namespace {
@@ -50,7 +52,7 @@ constexpr const char* kTradeTa = R"({"streamKey":"NVDA","field":"lastPrice",
 // A tree reading the book: the best bid through the `ob` provider.
 constexpr const char* kBook = R"({"streamKey":"NVDA","field":"lastPrice",
     "node":{"type":"AtomicAccessor","field":"ob.best.bid.price"}})";
-// The same book read nested below a trades window: still unfillable.
+// The same book read nested inside a Pack beside a trade value: still unfillable.
 constexpr const char* kBookNested = R"({"streamKey":"NVDA","field":"lastPrice",
     "node":{"type":"Pack","fields":{
       "px":{"type":"Expr","expr":{"ref":"value"}},
@@ -148,6 +150,39 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     for (const auto& r : book.refusals)
       if (r.culprit.find("market.tick") != std::string::npos)
         fail("the tick computer must not be refused:" + describe(book));
+  }
+
+  // L1 sources (ENC-1865, D-i): the tick computer reads trades, so a trades
+  // tree's union is exactly {trades}; the ob provider names mbo, although it
+  // is refused before its source can join any union (ENC-1757).
+  const std::set<std::string> trades{"trades"};
+  if (bars.l1Sources != trades) fail("trade bars union should be {trades}");
+  if (ta.l1Sources != trades) fail("trade TA union should be {trades}");
+  if (comps.size() == 1 && comps[0].fill &&
+      comps[0].fill(cfg).l1Sources != std::vector<std::string>{"trades"})
+    fail("tick computer should declare L1 source 'trades' only");
+  if (auto ob = krn::AtomicProviderRegistry::fillDeclaration("ob"); !ob)
+    fail("ob provider should be declared");
+  else if (ob(cfg).l1Sources != std::vector<std::string>{"mbo"} || ob(cfg).replayable)
+    fail("ob provider should declare not replayable, L1 source 'mbo' only");
+
+  // Every flow.* key, pushed (the request's own field) or stored (read through
+  // an AtomicAccessor), is unfillable and names the `flow` prefix and ENC-1757.
+  krn::flow::FlowComponent vocab(krn::flow::FlowComponent::Env{});
+  const auto keys = vocab.vocabulary();
+  if (keys.empty()) fail("flow vocabulary is empty");
+  for (const auto& k : keys) {
+    const std::string pushed = R"({"streamKey":"NVDA","field":")" + k.name +
+        R"(","pipeline":[{"type":"TumblingWindow","periodMs":60000},)"
+        R"({"type":"VectorReducer","fn":"sum"}]})";
+    const std::string stored = R"({"streamKey":"NVDA","field":"lastPrice",)"
+        R"("node":{"type":"AtomicAccessor","field":")" + k.name + R"("}})";
+    for (const auto& rq : {pushed, stored}) {
+      const auto a = analyze(rq.c_str(), cfg);
+      if (a.fillable() || !refusedBy(a, "key prefix 'flow'", "ENC-1757"))
+        fail("a flow.* read should be refused naming the flow prefix: " + rq +
+             describe(a));
+    }
   }
 
   pool.shutdown();

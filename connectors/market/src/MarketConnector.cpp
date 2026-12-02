@@ -228,10 +228,12 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       return obProvider->get(symbol, fullKey);
     },
     engine::ComponentFillFn{[](const util::Config&) {
+      // Its L1 source is the book's raw MBO (ENC-1865, D-i), named now so the
+      // planner reads it correctly once ENC-1757 makes the provider replayable.
       return engine::FillDeclaration::notReplayable(
           "the order book is not rebuilt from raw MBO on replay yet, so a "
           "replayed book starts empty and differs from live (ENC-1757, "
-          "chart-fill SPEC D-u)");
+          "chart-fill SPEC D-u)").readingL1("mbo");
     }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
@@ -245,6 +247,19 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       flow::FlowComponent::Env{reg.dispatcher, reg.store, _obManager.get(), reg.io});
   _flowObservers->add(_flow);
   registerFlowNamespace(*reg.configNs, _flow->configSource());
+
+  // Fill declaration (ENC-1769, ENC-1865; chart-fill SPEC §2.4 item 1, D-u):
+  // every `flow.*` key is NOT replayable. The flow component is no provider,
+  // computer or node type. It writes straight into the engine
+  // (FlowPublisher: notifyListeners and AtomicStore::set) from the order
+  // book's changes, and a replayed book starts empty until ENC-1757. So a
+  // tree that reads any `flow.*` key is refused, never approximated. Marked
+  // here, not in start(), and whether or not flow is enabled: the fill
+  // process calls only registerWith.
+  AtomicProviderRegistry::markNotReplayable("flow",
+      "order-flow values are computed from the order book's changes, and the "
+      "book is not rebuilt from raw MBO on replay yet, so a replayed book "
+      "starts empty and differs from live (ENC-1757, chart-fill SPEC D-u)");
 
   // Register the two market ingress factories. Engine driver instantiates
   // each entry of cfg.ingress[] whose kind matches; factories close over
@@ -328,7 +343,10 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
     engine::ComponentFillFn{[](const util::Config& c) {
       engine::HistoryDepth d;
       d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
-      return engine::FillDeclaration::replayableWith(d);
+      // L1 source: trades (ENC-1865, D-i). It reads the trade ticks only,
+      // whether they come from the trades table or are derived from MBO
+      // executions (ENC-1768); it never reads the book.
+      return engine::FillDeclaration::replayableWith(d).readingL1("trades");
     }});
 
   // ENC-31: FeedServer + WsFeedClient construction is no longer the
