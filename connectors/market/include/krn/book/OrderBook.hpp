@@ -161,6 +161,8 @@ public:
     // reported count (0 = unknown). An absent level reads {0, 0}.
     struct RawLevel { uint64_t size = 0; uint32_t orders = 0; };
     RawLevel rawLevel(Side side, Price price, bool aggregated) const;
+    // Both ladders' level at one price, under one lock: {per-order, aggregated}.
+    std::pair<RawLevel, RawLevel> rawLevels(Side side, Price price) const;
     size_t   rawLevelCount(Side side, bool aggregated) const;
     // Top-N levels of one raw ladder, best first. n == SIZE_MAX: every level.
     void forEachRawLevel(Side side, size_t n, bool aggregated,

@@ -337,6 +337,30 @@ TEST(MarketConfigTest, ItchSessionTzRejectsAnUnknownZone) {
     std::remove(path);
 }
 
+// ENC-1894: book.asOfHistoryMinutes, how far back the ob provider keeps book
+// history for its as-of lookup. 60 by default; refused like book.warmupHours.
+TEST(MarketConfigTest, BookAsOfHistoryMinutesParsesAndRefusesBadValues) {
+    EXPECT_EQ(MarketConfig{}.bookAsOfHistoryMinutes, 60);
+    const std::string max = std::to_string(MarketConfig::kMaxBookAsOfHistoryMinutes);
+    const std::string over = std::to_string(MarketConfig::kMaxBookAsOfHistoryMinutes + 1);
+    struct Case { std::string val; int want; bool consumed; };
+    for (const Case& c : {Case{"5", 5, true}, Case{max, MarketConfig::kMaxBookAsOfHistoryMinutes, true},
+                          Case{"0", 60, false}, Case{"-5", 60, false}, Case{"10m", 60, false},
+                          Case{"", 60, false}, Case{over, 60, false}}) {
+        SCOPED_TRACE("book.asOfHistoryMinutes=" + c.val);
+        const char* path = "test_market_book_asof_history.ini";
+        {
+            std::ofstream f(path);
+            f << "book.asOfHistoryMinutes=" << c.val << "\n";
+        }
+        MarketConfig market;
+        ASSERT_TRUE(market.loadFromFile(path));
+        EXPECT_EQ(market.bookAsOfHistoryMinutes, c.want);
+        EXPECT_EQ(market.consumedKeys.size(), c.consumed ? 1u : 0u);
+        std::remove(path);
+    }
+}
+
 // ENC-1757: book.warmupHours, the order book's declared warm-up span. 240 h by
 // default; a whole number of hours in range is taken and consumed; anything
 // else keeps the previous value and is left unconsumed.

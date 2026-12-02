@@ -235,6 +235,24 @@ OrderBook::RawLevel OrderBook::rawLevel(Side side, Price price, bool aggregated)
     return r;
 }
 
+std::pair<OrderBook::RawLevel, OrderBook::RawLevel>
+OrderBook::rawLevels(Side side, Price price) const {
+    std::scoped_lock lk(m_);
+    std::pair<RawLevel, RawLevel> r;
+    if (side == Side::Bid) {
+        if (auto it = bids_.find(price); it != bids_.end())
+            r.first = {it->second.totalSize, static_cast<uint32_t>(it->second.orders.size())};
+        if (auto it = bidsAgg_.find(price); it != bidsAgg_.end())
+            r.second = {it->second.totalSize, it->second.orderCount};
+    } else {
+        if (auto it = asks_.find(price); it != asks_.end())
+            r.first = {it->second.totalSize, static_cast<uint32_t>(it->second.orders.size())};
+        if (auto it = asksAgg_.find(price); it != asksAgg_.end())
+            r.second = {it->second.totalSize, it->second.orderCount};
+    }
+    return r;
+}
+
 size_t OrderBook::rawLevelCount(Side side, bool aggregated) const {
     std::scoped_lock lk(m_);
     if (aggregated) return side == Side::Bid ? bidsAgg_.size() : asksAgg_.size();
