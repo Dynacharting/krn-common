@@ -351,8 +351,8 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       // Per output field (ENC-1905, krn ENC-1904; chart-fill SPEC D-p): every
       // key the computer writes or notifies, each with the earlier trades
       // after which it equals live (market::tickOutputWarmups). So a tree
-      // reading only pass-throughs (lastPrice, volume) waits for no TA
-      // warm-up and fills from the first trade. With the list declared, `d`
+      // reading only the trade price (lastPrice, a pass-through) waits for no
+      // TA warm-up and fills from the first trade. With the list declared, `d`
       // above is no longer used; it stays as the whole-window bound.
       for (auto& [key, count] : market::tickOutputWarmups(marketCfg, static_cast<std::size_t>(H))) {
         engine::HistoryDepth od;

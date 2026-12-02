@@ -49,8 +49,9 @@ struct TASlots {
 // writes or notifies, each with the count of the symbol's earlier trades after
 // which its value equals live — the computer's per-field warm-up, in records
 // before the trade (krn `HistoryDepth::count`). A value of the tick alone (a
-// pass-through: lastPrice, volume, bid, ask, spread, timestamp) needs 0; an
-// output over the newest k ticks needs min(k, taHistoryMax) - 1. The list is
+// pass-through: lastPrice, bid, ask, spread, timestamp) needs 0; an output
+// over the newest k ticks needs min(k, taHistoryMax) - 1 (`volume` counts as
+// two: the suite emits it only from a two-tick window). The list is
 // complete: krn treats a key missing from it as never warm. A key listed
 // twice (a period repeated in the config) has one depth.
 std::vector<std::pair<std::string, std::uint64_t>>

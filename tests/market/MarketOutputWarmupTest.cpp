@@ -154,7 +154,7 @@ TEST(MarketOutputWarmup, TheDeclarationListsExactlyWhatTheComputerWrites) {
     listed[o.field] = std::max(listed[o.field], o.depth.count);
   }
   EXPECT_EQ(listed["lastPrice"], 0u);
-  EXPECT_EQ(listed["volume"], 0u);
+  EXPECT_EQ(listed["volume"], 1u);   // emitted from a two-tick window
   EXPECT_EQ(listed["bid"], 0u);
   EXPECT_EQ(listed["timestamp"], 0u);
   EXPECT_EQ(listed["prevClose"], 1u);
@@ -213,7 +213,7 @@ TEST(MarketOutputWarmup, TheFillWalkPlansOnlyWhatTheTreeReads) {
     return a.warmup;
   };
   EXPECT_EQ(plan("lastPrice").count, 0u);
-  EXPECT_EQ(plan("volume").count, 0u);
+  EXPECT_EQ(plan("volume").count, 1u);
   EXPECT_EQ(plan("sma_20").count, 19u);
   EXPECT_EQ(plan("rsi_14").count, 14u);
   EXPECT_EQ(plan("macd_signal").count, 999u);

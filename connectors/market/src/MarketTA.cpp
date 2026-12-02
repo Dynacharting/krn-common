@@ -381,8 +381,11 @@ std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
     return j < cfg.taSMA.size() ? p(cfg.taSMA[j]) : H;
   }
   switch (static_cast<Fixed>(slot)) {
-    case LastPrice:
-    case Volume:         return 1;
+    case LastPrice:      return 1;
+    // The tick's own volume, but the suite emits it only from a two-tick
+    // window on (`n == 1` returns before it); the TA-off path emits it from
+    // one, where this is one trade early.
+    case Volume:
     case PrevClose:      return 2;
     case Rsi:            return p(cfg.taRSI) + 1;
     case Momentum:
