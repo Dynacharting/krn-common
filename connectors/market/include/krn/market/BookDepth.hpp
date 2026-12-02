@@ -52,6 +52,12 @@
 // thing (both are no depth on the heat map). The node remembers each bucket's
 // levels back to its clock's floor (ENC-1871).
 //
+// RULED (manager, 2026-12-02, on ENC-1907): a zero-size record MEANS "no
+// level", a withdrawal. A fill may omit such cells. Live is compared with a
+// fill on the MERGED VIEW STATE (per key, the newest view wins), where a zero
+// cell equals an empty one, so a consumer that compares or renders treats
+// zero size as empty.
+//
 // WHEN THE BOOK IS READ. With an as-of clock AND a provider that answers as of
 // a time (`AtomicProviderRegistry::hasAsOf("ob")`), the book is read when the
 // bucket is HANDED OUT, once, not at each of the clock's re-binds of its open
@@ -79,7 +85,9 @@
 //   * read at hand-out on a pool worker, a late book event that arrives
 //     between a bucket's close and its delivery is included or not depending
 //     on timing (the bind-time read never saw it): no worse than the first
-//     limit above, but not deterministic run to run.
+//     limit above, but not deterministic run to run in live (a replay is).
+//     Accepted for the demo (manager, 2026-12-02); the exact read at the
+//     bucket's last event is ENC-1909.
 //   * withdrawals rely on reaching the consumer: a `Filter` after the depth
 //     that drops zero sizes brings stale cells back.
 //   * one node read by two clocks (a `Let` binding behind two `Ref`s with

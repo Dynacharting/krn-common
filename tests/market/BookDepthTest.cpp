@@ -575,6 +575,8 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   const Cells fill  = runDepth(ordered, /*asOf=*/true);
   Cells liveC = runDepth(live, /*asOf=*/true);
 
+  // Compared on the merged view state (ruled on ENC-1907, 2026-12-02): a zero
+  // cell equals an empty one.
   // A level a re-fire withdrew is a zero-size record: no depth, the same as a
   // level the fill never emitted. Live must have some (else the stragglers
   // moved no ladder), the fill none.
