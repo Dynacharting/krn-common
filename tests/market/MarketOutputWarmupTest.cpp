@@ -226,18 +226,21 @@ struct WarmSink final : INode {
 } // namespace
 
 // The warm bit through a Dispatcher that builds market.tick from the
-// registry: lastPrice is warm from the first trade, sma_5 from the fifth
-// (four earlier trades), as the declaration says.
+// registry: a stored lastPrice is warm from the first trade, sma_5 from the
+// fifth (four earlier trades), pushed and stored, as the declaration says.
 TEST(MarketOutputWarmup, TheWarmBitFollowsEachFieldsOwnCount) {
   util::Config cfg;
   cfg.taHistoryMax = 30;
   AtomicStore store;
   Dispatcher disp(nullptr, &store, cfg);
-  auto price = std::make_shared<WarmSink>();
   auto sma = std::make_shared<WarmSink>();
-  disp.registerListener(kSym, "lastPrice", price);
   disp.registerListener(kSym, "sma_5", sma);
+  store.declareRead(kSym, "lastPrice");
+  store.declareRead(kSym, "sma_5");
   const auto hist = makeHist(12, 11);
+  auto timeOf = [](std::size_t i) {
+    return (kT0Ms + static_cast<std::int64_t>(i) * 1000) * kMsNs;
+  };
   for (std::size_t i = 0; i < hist.size(); ++i) {
     auto p = std::make_shared<rapidjson::Document>();
     p->SetObject();
@@ -247,15 +250,16 @@ TEST(MarketOutputWarmup, TheWarmBitFollowsEachFieldsOwnCount) {
     ev.type = "tick";
     ev.symbol = kSym;
     ev.payload = p;
-    ev.eventTimeNs = (kT0Ms + static_cast<std::int64_t>(i) * 1000) * kMsNs;
+    ev.eventTimeNs = timeOf(i);
     disp.onTick(ev);
   }
-  ASSERT_FALSE(price->warm.empty());
-  EXPECT_TRUE(price->warm.front()) << "lastPrice is cold on the first trade";
-  for (bool w : price->warm) EXPECT_TRUE(w);
-  // sma_5 is emitted from the first trade (NaN until five ticks), one value
-  // per trade; cold for the first four.
-  ASSERT_EQ(sma->warm.size(), hist.size());
-  for (std::size_t i = 0; i < sma->warm.size(); ++i)
-    EXPECT_EQ(sma->warm[i], i >= 4) << "sma_5 trade #" << i;
+  for (std::size_t i = 0; i < hist.size(); ++i) {
+    EXPECT_TRUE(disp.derivedWarmAt(kSym, "lastPrice", timeOf(i))) << "lastPrice trade #" << i;
+    EXPECT_EQ(disp.derivedWarmAt(kSym, "sma_5", timeOf(i)), i >= 4) << "sma_5 trade #" << i;
+  }
+  // Pushed: the suite emits sma_5 from the second trade on (NaN below five
+  // ticks); cold until four earlier trades.
+  ASSERT_EQ(sma->warm.size(), hist.size() - 1);
+  for (std::size_t j = 0; j < sma->warm.size(); ++j)
+    EXPECT_EQ(sma->warm[j], j + 1 >= 4) << "sma_5 pushed on trade #" << j + 1;
 }
