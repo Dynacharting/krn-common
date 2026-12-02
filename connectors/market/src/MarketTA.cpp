@@ -398,8 +398,9 @@ std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
     // MACD runs are seeded from the oldest tick held).
     case OpenPrice: case HighPrice: case LowPrice: case Mean: case Median:
     case Vwap: case MacdLine: case MacdSignal: case MacdHistogram: case Obv:
-    case VolatilityRank:
     case kFixed:         return H;
+    // The window's mean, emitted only once the Bollinger window is full.
+    case VolatilityRank: return std::max(H, p(cfg.taBBands_n));
   }
   return H;
 }
