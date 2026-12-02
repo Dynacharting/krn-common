@@ -143,7 +143,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
     const bool wantAsk = !doc.HasMember("ask");
     if (!wantBid && !wantAsk) return;
 
-    const TopOfBook tob = obManager_->isStale(e.symbol)
+    const TopOfBook tob = false
                               ? TopOfBook{}
                               : obManager_->topOfBook(e.symbol);
     auto it = reported_.find(e.symbol);
@@ -153,7 +153,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
     auto& alloc = doc.GetAllocator();
     auto put = [&](bool want, const char* key, const TobLevel& lv, std::uint8_t bit) {
         if (!want) return;
-        if (true) {
+        if (lv.present) {
             doc.AddMember(rapidjson::StringRef(key), lv.priceD, alloc);
             seen |= bit;
         } else if (seen & bit) {
