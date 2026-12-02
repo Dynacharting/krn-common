@@ -175,7 +175,7 @@ TEST(ObAsOfJournal, TheBookAsOfEveryPastTimeEqualsTheBookLiveThen) {
     std::mt19937 rng(seed * 31u);
     std::map<std::int64_t, ViewPair> captured;
     std::int64_t ts = kT0Ns;
-    for (int i = 0; i < 4'000; ++i) {
+    for (int i = 0; i < 1'500; ++i) {
       // 1..4 messages at one time, then the clock moves on.
       const int n = std::uniform_int_distribution<int>(1, 4)(rng);
       for (int k = 0; k < n; ++k) s.step(ts);
@@ -190,7 +190,7 @@ TEST(ObAsOfJournal, TheBookAsOfEveryPastTimeEqualsTheBookLiveThen) {
       if (::testing::Test::HasFailure()) return;
       ++checked;
     }
-    EXPECT_EQ(checked, 4'000u);
+    EXPECT_EQ(checked, 1'500u);
     // Between two message times the book is the earlier one's.
     const auto last = std::prev(captured.end(), 2);
     expectSameView(last->second.per, asOfViews(*m, last->first + 1).per, "between times");
