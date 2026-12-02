@@ -44,10 +44,17 @@
 // the provider's as-of lookup (ENC-1894; krn ENC-1892 refuses a provider
 // declared fillable without one). Each value carries its clock's warm bit.
 //
-// KNOWN LIMIT: a bucket re-fired for a straggler is re-emitted level by level;
-// a level present in the first emission and gone from the re-fire keeps its
-// old record at that (time, price) on a consumer that merges per key. A fill,
-// which has no stragglers, never emits it.
+// KNOWN LIMITS:
+//   * a bucket re-fired for a straggler is re-emitted level by level; a level
+//     present in the first emission and gone from the re-fire keeps its old
+//     record at that (time, price) on a consumer that merges per key. A fill,
+//     which has no stragglers, never emits it.
+//   * krn's provider limit (AtomicProviderRegistry.hpp): a book change at a
+//     past time re-fires no bucket by itself; a bucket re-reads the book only
+//     when it is re-fired for another reason (its clock's straggler). Book
+//     events and trades share one MBO stream, so a late book event is as rare
+//     as a late trade.
+//   * one read per level and attribute (4 x levels provider reads a sample).
 
 #pragma once
 
