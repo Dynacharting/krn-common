@@ -366,12 +366,28 @@ TASlots::TASlots(const MarketConfig& cfg) {
   for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
 }
 
-// ENC-1905. How many of the newest ticks each output's value reads, by the
+// ENC-1905. How many of the newest ticks each output's value needs, by the
 // suite above (`computeSuite`; the lightweight path computes the same keys the
-// same way). A switch with no default, so a new slot fails to compile here
-// rather than going undeclared (cold forever).
+// same way, and emits `volume` from one tick, where this is one trade early).
+// A switch with no default, so a new slot fails to compile here rather than
+// going undeclared (cold forever).
 std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
                                  std::size_t taHistoryMax) const {
+  switch (slot) {
+    // The only outputs the suite emits from a one-tick window. Every other
+    // one comes after its `n == 1` return, so it needs at least two ticks
+    // whatever its period (an SMA-1, a volume average or Bollinger band of 1).
+    case LastPrice: case OpenPrice: case HighPrice: case LowPrice: case Mean:
+    case Median:
+      return readsTicks(slot, cfg, taHistoryMax);
+    default:
+      return std::max<std::size_t>(2, readsTicks(slot, cfg, taHistoryMax));
+  }
+}
+
+// How many of the newest ticks the value's arithmetic reads.
+std::size_t TASlots::readsTicks(std::size_t slot, const MarketConfig& cfg,
+                                std::size_t taHistoryMax) const {
   const std::size_t H = taHistoryMax;
   auto p = [](int v) { return static_cast<std::size_t>(std::max(0, v)); };
   if (slot >= kFixed) {
@@ -381,11 +397,8 @@ std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
     return j < cfg.taSMA.size() ? p(cfg.taSMA[j]) : H;
   }
   switch (static_cast<Fixed>(slot)) {
-    case LastPrice:      return 1;
-    // The tick's own volume, but the suite emits it only from a two-tick
-    // window on (`n == 1` returns before it); the TA-off path emits it from
-    // one, where this is one trade early.
-    case Volume:
+    case LastPrice:
+    case Volume:         return 1;
     case PrevClose:      return 2;
     case Rsi:            return p(cfg.taRSI) + 1;
     case Momentum:
@@ -693,7 +706,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // mask is re-derived only when the engine's read interest moved (the
   // generation is loaded before any `isRead`, as krn's contract requires).
   const std::uint64_t gen = ctx.readInterestGeneration();
-  if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher) {
+  if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher || s.wantGen != gen) {
     readMask(symbol, ctx, s.want);
     s.anyWanted = false;
     for (std::size_t i = 0; i < s.want.size(); ++i) {
