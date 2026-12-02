@@ -7,6 +7,7 @@
 #include <limits>
 #include <unordered_set>
 #include <iomanip>
+#include <tuple>
 
 using std::string;
 
@@ -91,12 +92,17 @@ bool OrderBookManager::onSeq(const std::string& symbol, uint64_t seq) {
 }
 
 void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
-    std::lock_guard<std::mutex> lk(feedMx_);
-    auto& st = feed_[symbol];
-    st.epoch = newEpoch; st.stale = true; st.lastSeq = 0;
-    metrics_.incSeqReset();
-    metrics_.incStaleTransition();
-    if (requestSnapshotFn) requestSnapshotFn(symbol);
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        auto& st = feed_[symbol];
+        st.epoch = newEpoch; st.stale = true; st.lastSeq = 0;
+        metrics_.incSeqReset();
+        metrics_.incStaleTransition();
+        if (requestSnapshotFn) requestSnapshotFn(symbol);
+    }
+    // ENC-1894: the new epoch is ob.meta from here on, as of the last
+    // stamped time (the reset is untimed). No level changes.
+    if (asOfOn_()) journalEpoch_(symbol, newEpoch);
 }
 
 void OrderBookManager::setRequireClearAnchor(bool on) {
@@ -337,6 +343,18 @@ void OrderBookManager::journalReplace_(const std::string& symbol, const RawBook&
     journal_(symbolSlot_(symbol), std::move(changes), 0, /*pending=*/false, meta);
 }
 
+void OrderBookManager::journalEpoch_(const std::string& symbol, uint32_t newEpoch) {
+    SymbolSlot& slot = symbolSlot_(symbol);
+    MetaChange meta;
+    meta.epoch = newEpoch;
+    if (heldByThisThread(&slot.mu)) {
+        journal_(slot, {}, 0, /*pending=*/false, meta);
+        return;
+    }
+    std::scoped_lock lk(slot.mu);
+    journal_(slot, {}, 0, /*pending=*/false, meta);
+}
+
 void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
     if (!asOfOn_()) return;
     // An untimed entry (time 0: no event time seen yet, e.g. ITCH before its
@@ -423,14 +441,20 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
     std::size_t i = j.entries.size();
     while (i > 0) {
         const AsOfEntry& e = j.entries[i - 1];
-        if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
-        if (e.ts > asOfNs) {
+        auto takeBack = [&] {
             for (uint32_t c = 0; c < e.nChanges; ++c) {
                 const AsOfChange& ch = j.changes[e.changeStart - j.changesBase + c];
                 Undo& u = undo[ch.side == Side::Bid ? 0 : 1][ch.aggregated ? 1 : 0][ch.price.ticks];
                 u.dSize += ch.dSize;
                 u.dOrders += ch.dOrders;
             }
+        };
+        // A change applied but not yet stamped (IngressApplier stamps it just
+        // after the mutation) has no event time yet: never read ahead of it.
+        if (e.pending) { takeBack(); --i; continue; }
+        if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
+        if (e.ts > asOfNs) {
+            takeBack();
         } else if (!haveMeta) {
             takeMeta(e);
         }
@@ -548,7 +572,7 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
     auto addProbe = [&](Side s, Price p){
         for (const auto& pr : probes) if (pr.s==s && pr.p.ticks==p.ticks) return;
         Probe pr{s, p, b.levelSize(s,p), {}, {}};
-        if (journalOn) { pr.per = b.rawLevel(s, p, false); pr.agg = b.rawLevel(s, p, true); }
+        if (journalOn) std::tie(pr.per, pr.agg) = b.rawLevels(s, p);
         probes.push_back(pr);
     };
     for (auto& c : candidates) addProbe(c.first, c.second);
@@ -590,19 +614,25 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
     if (postBid && bidChanged) nbid = std::make_pair(*postBid, postBidSz);
     if (postAsk && askChanged) nask = std::make_pair(*postAsk, postAskSz);
 
-    maybePublishDelta_(symbol, levels, nbid, nask);
+    const uint64_t pubSeq = maybePublishDelta_(symbol, levels, nbid, nask);
 
     if (journalOn) {
-        // Untimed here: IngressApplier stamps it with noteChangeTime().
+        // Pending: IngressApplier stamps it with noteChangeTime() just after.
         std::vector<AsOfChange> changes;
-        auto push = [&](Side s, Price p, bool agg, const OrderBook::RawLevel& a) {
-            const auto now = b.rawLevel(s, p, agg);
+        auto push = [&](Side s, Price p, bool agg, const OrderBook::RawLevel& a,
+                        const OrderBook::RawLevel& now) {
             const int64_t ds = static_cast<int64_t>(now.size) - static_cast<int64_t>(a.size);
             const int64_t dn = static_cast<int64_t>(now.orders) - static_cast<int64_t>(a.orders);
             if (ds != 0 || dn != 0) changes.push_back(AsOfChange{p, ds, dn, s, agg});
         };
-        for (const auto& pr : probes) { push(pr.s, pr.p, false, pr.per); push(pr.s, pr.p, true, pr.agg); }
-        journal_(symbol, slot, std::move(changes), 0, /*pending=*/true);
+        for (const auto& pr : probes) {
+            const auto now = b.rawLevels(pr.s, pr.p);
+            push(pr.s, pr.p, false, pr.per, now.first);
+            push(pr.s, pr.p, true, pr.agg, now.second);
+        }
+        MetaChange meta;
+        if (pubSeq) meta.seq = pubSeq;
+        journal_(slot, std::move(changes), 0, /*pending=*/true, meta);
     }
     return true;
 }
@@ -784,8 +814,8 @@ void OrderBookManager::onSnapshotPerOrder(const std::string& symbol, const std::
     auto ba = book(symbol).bestAsk(); uint64_t bas = book(symbol).bestAskSize();
     std::optional<std::pair<Price,uint64_t>> nbid = bb ? std::make_pair(*bb,bbs) : std::optional<std::pair<Price,uint64_t>>{};
     std::optional<std::pair<Price,uint64_t>> nask = ba ? std::make_pair(*ba,bas) : std::optional<std::pair<Price,uint64_t>>{};
-    maybePublishDelta_(symbol, {}, nbid, nask);
-    journalReplace_(symbol, before);
+    const uint64_t pubSeq = maybePublishDelta_(symbol, {}, nbid, nask);
+    journalReplace_(symbol, before, pubSeq);
 }
 void OrderBookManager::onSnapshotAggregated(const std::string& symbol, const std::vector<LevelSnapshotEntryD>& levelsD,
                                             std::optional<uint64_t> snapshotSeq) {
@@ -811,8 +841,8 @@ void OrderBookManager::onSnapshotAggregated(const std::string& symbol, const std
     auto ba = book(symbol).bestAsk(); uint64_t bas = book(symbol).bestAskSize();
     std::optional<std::pair<Price,uint64_t>> nbid = bb ? std::make_pair(*bb,bbs) : std::optional<std::pair<Price,uint64_t>>{};
     std::optional<std::pair<Price,uint64_t>> nask = ba ? std::make_pair(*ba,bas) : std::optional<std::pair<Price,uint64_t>>{};
-    maybePublishDelta_(symbol, {}, nbid, nask);
-    journalReplace_(symbol, before);
+    const uint64_t pubSeq = maybePublishDelta_(symbol, {}, nbid, nask);
+    journalReplace_(symbol, before, pubSeq);
 }
 bool OrderBookManager::onLevelSummary(const std::string& symbol, Side side, double price, uint64_t totalSize,
                                       std::optional<uint32_t> orderCount, TobChange* tob) {

@@ -376,6 +376,8 @@ private:
     // Journal a wholesale replacement (a snapshot): `before` against now, as
     // an untimed change. Caller holds the symbol's lock.
     void journalReplace_(const std::string& symbol, const RawBook& before, uint64_t pubSeq);
+    // onReset's half: an untimed entry carrying the new epoch (takes the lock).
+    void journalEpoch_(const std::string& symbol, uint32_t newEpoch);
     std::vector<std::pair<Side,Price>> addCandidates_(const std::string& symbol, const Order& o,
                                                       FeedScope scope, bool idMissing);
     // noteChangeTime's half: stamp the newest pending entry with `tsNs`.
