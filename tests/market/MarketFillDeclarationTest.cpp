@@ -52,11 +52,17 @@ constexpr const char* kTradeTa = R"({"streamKey":"NVDA","field":"lastPrice",
 // A tree reading the book: the best bid through the `ob` provider.
 constexpr const char* kBook = R"({"streamKey":"NVDA","field":"lastPrice",
     "node":{"type":"AtomicAccessor","field":"ob.best.bid.price"}})";
-// The same book read nested inside a Pack beside a trade value: still unfillable.
+// The same book read nested inside a Pack beside a trade value.
 constexpr const char* kBookNested = R"({"streamKey":"NVDA","field":"lastPrice",
     "node":{"type":"Pack","fields":{
       "px":{"type":"Expr","expr":{"ref":"value"}},
       "bid":{"type":"AtomicAccessor","field":"ob.spread"}}}})";
+// ENC-1894's acceptance: one-minute bars sampling the book under BucketTime,
+// which reads its pull child as of each bar's last event time.
+constexpr const char* kBookBars = R"({"streamKey":"NVDA","field":"lastPrice",
+    "node":{"type":"BucketTime","ms":60000,
+            "child":{"type":"AtomicAccessor","streamKey":"NVDA",
+                     "field":"ob.level.bid.3.size.agg"}}})";
 
 int bad = 0;
 
@@ -151,22 +157,25 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     fail("trade EMA count: want " + std::to_string(taHistoryMax - 1) + ", got " +
          std::to_string(ema.warmup.count));
 
-  // A tree reading `ob.*` is unfillable until the provider has an as-of
-  // lookup (ENC-1894), and the walk names the provider.
-  for (const char* rq : {kBook, kBookNested}) {
+  // ENC-1894: a tree reading `ob.*` is fillable now that the provider has an
+  // as-of lookup (krn ENC-1892 refuses a replayable provider without one).
+  // Its warm-up carries the book's declared span (back to a plain Clear) and
+  // its L1 union names mbo.
+  const std::int64_t bookSpanNs = std::int64_t(bookWarmupHours) * 3600 * kNsPerSec;
+  for (const char* rq : {kBookBars, kBook, kBookNested}) {
     const auto book = analyze(rq, cfg);
-    if (book.fillable()) fail(std::string("book tree should be unfillable: ") + rq);
-    if (!refusedBy(book, "atomic provider 'ob'", "ENC-1894"))
-      fail(std::string("book tree should name the ob provider and ENC-1894:") +
-           describe(book));
-    for (const auto& r : book.refusals)
-      if (r.culprit.find("market.tick") != std::string::npos)
-        fail("the tick computer must not be refused:" + describe(book));
+    if (!book.fillable()) fail(std::string("book tree should be fillable: ") + rq + describe(book));
+    if (book.warmup.spanNs < bookSpanNs)
+      fail(std::string("book tree warm-up should hold the book's span: ") + rq + ", got " +
+           std::to_string(book.warmup.spanNs) + " ns");
+    if (book.l1Sources.count("mbo") != 1)
+      fail(std::string("book tree's L1 union should name mbo: ") + rq);
   }
+  if (const auto v = krn::AtomicProviderRegistry::fillView("ob"); !v.hasAsOf || !v.registered)
+    fail("ob provider should be registered with an as-of lookup");
 
   // L1 sources (ENC-1865, D-i): the tick computer reads trades, so a trades
-  // tree's union is exactly {trades}; the ob provider names mbo, although it
-  // is refused before its source can join any union (ENC-1757).
+  // tree's union is exactly {trades}; the ob provider names mbo (ENC-1757).
   const std::set<std::string> trades{"trades"};
   if (bars.l1Sources != trades) fail("trade bars union should be {trades}");
   if (ta.l1Sources != trades) fail("trade TA union should be {trades}");
@@ -175,12 +184,11 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     fail("tick computer should declare L1 source 'trades' only");
   if (auto ob = krn::AtomicProviderRegistry::fillDeclaration("ob"); !ob)
     fail("ob provider should be declared");
-  else if (ob(cfg).l1Sources != std::vector<std::string>{"mbo"} || ob(cfg).replayable)
-    fail("ob provider should declare not replayable, L1 source 'mbo' only");
-  // ENC-1757: the book's warm-up, back to a plain Clear, is declared now as a
-  // span of event time (MarketConfig book.warmupHours, 240 h by default), so
-  // ENC-1894 only flips the flag.
-  else if (ob(cfg).depth.spanNs != std::int64_t(bookWarmupHours) * 3600 * kNsPerSec || ob(cfg).depth.count != 0)
+  else if (ob(cfg).l1Sources != std::vector<std::string>{"mbo"} || !ob(cfg).replayable)
+    fail("ob provider should declare replayable, L1 source 'mbo' only");
+  // ENC-1757: the book's warm-up, back to a plain Clear, as a span of event
+  // time (MarketConfig book.warmupHours, 240 h by default).
+  else if (ob(cfg).depth.spanNs != bookSpanNs || ob(cfg).depth.count != 0)
     fail("ob provider should declare a " + std::to_string(bookWarmupHours) + " h warm-up span, got " +
          std::to_string(ob(cfg).depth.spanNs) + " ns");
 
@@ -224,7 +232,7 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
 
 } // namespace
 
-TEST(MarketFillDeclarationDeathTest, TradesFillableBookUnfillableDefaultDepth) {
+TEST(MarketFillDeclarationDeathTest, TradesAndBookFillableDefaultDepth) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(runCase(krn::util::Config{}.taHistoryMax, krn::market::MarketConfig{}.bookWarmupHours),
               ::testing::ExitedWithCode(0), "");

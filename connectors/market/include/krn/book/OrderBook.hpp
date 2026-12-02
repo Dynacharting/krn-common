@@ -154,6 +154,20 @@ public:
     void forEachLevelView(Side side, size_t n, LadderView view,
                           const std::function<void(const LevelView&)>& fn) const;
 
+    // ---- Raw ladders (ENC-1894) ----
+    // One ladder exactly as held, with no view fallback: the per-order (L3)
+    // ladder when `aggregated` is false, the level-summary (L2) one when true.
+    // `orders` is the per-order level's order count, or the L2 level's
+    // reported count (0 = unknown). An absent level reads {0, 0}.
+    struct RawLevel { uint64_t size = 0; uint32_t orders = 0; };
+    RawLevel rawLevel(Side side, Price price, bool aggregated) const;
+    // Both ladders' level at one price, under one lock: {per-order, aggregated}.
+    std::pair<RawLevel, RawLevel> rawLevels(Side side, Price price) const;
+    size_t   rawLevelCount(Side side, bool aggregated) const;
+    // Top-N levels of one raw ladder, best first. n == SIZE_MAX: every level.
+    void forEachRawLevel(Side side, size_t n, bool aggregated,
+                         const std::function<void(Price, const RawLevel&)>& fn) const;
+
     // Invariants
     bool checkInvariants(std::string* whyNot = nullptr) const;
 

@@ -34,6 +34,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/flow/FlowSweepTest.cpp
   tests/flow/FlowTestRig.hpp
   tests/flow/FlowVocabularyTest.cpp
+  tests/ob/ObAsOfTest.cpp
   tests/ob/ObCaptureModeTest.cpp
   tests/ob/ObKeyTest.cpp
   tests/ob/ObLastChangeTest.cpp
@@ -41,6 +42,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/ob/ObProviderTest.cpp
   tests/market/AtomicFunctionsTest.cpp
   tests/market/AtomicKeyNamespaceMarketTest.cpp
+  tests/market/BookDepthTest.cpp
   tests/market/BootstrapIdempotenceTest.cpp
   tests/market/ClockCoherentCorpusSweepTest.cpp
   tests/market/ConnectorLifecycleRealTest.cpp
