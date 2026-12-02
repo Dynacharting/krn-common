@@ -99,6 +99,38 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     if (requestSnapshotFn) requestSnapshotFn(symbol);
 }
 
+void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uint64_t tsNs) {
+    // Serialized with every mutation of this symbol (M6), so no mutation's
+    // before/after window straddles the clear.
+    std::lock_guard<std::mutex> sl(symbolLock_(symbol));
+    book(symbol).clearAll();
+    {
+        std::lock_guard<std::mutex> lk(feedMx_);
+        auto& st = feed_[symbol];
+        st.epoch = newEpoch; st.stale = false; st.lastSeq = 0; st.anchored = true;
+        if (tsNs != 0) st.lastChangeTsNs = tsNs;
+    }
+    {
+        // ob.meta.seq counts the deltas published since the Clear, so it is a
+        // function of the data from the Clear on, not of where a replay began.
+        std::lock_guard<std::mutex> lk(subsMx_);
+        pubSeq_[symbol] = 0;
+    }
+    metrics_.incSeqReset();
+}
+
+void OrderBookManager::setRequireClearAnchor(bool on) {
+    std::lock_guard<std::mutex> lk(feedMx_);
+    requireClearAnchor_ = on;
+}
+
+bool OrderBookManager::bookReadable(const std::string& symbol) const {
+    std::lock_guard<std::mutex> lk(feedMx_);
+    if (!requireClearAnchor_) return true;
+    auto it = feed_.find(symbol);
+    return it != feed_.end() && it->second.anchored;
+}
+
 void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) {
     if (tsNs == 0) return;
     std::lock_guard<std::mutex> lk(feedMx_);
