@@ -201,7 +201,6 @@ TEST(ObAsOfJournal, TheBookAsOfEveryPastTimeEqualsTheBookLiveThen) {
 // holds exactly the changes at times <= T, whatever order they came in.
 TEST(ObAsOfLate, ALateAddCountsAtItsOwnEventTime) {
   auto m = newBooks(3'600'000'000'000LL);
-  auto ref = newBooks(3'600'000'000'000LL);
   struct Add { std::int64_t ts; std::uint64_t id; Side side; int ticks; std::uint64_t size; };
   // Arrival order: 300 arrives after 400 and 500; 450 after 600.
   const std::vector<Add> arrival = {
@@ -227,7 +226,6 @@ TEST(ObAsOfLate, ALateAddCountsAtItsOwnEventTime) {
     expectSameView(want.per, got.per, "per", /*withMeta=*/false);
     expectSameView(want.agg, got.agg, "agg", /*withMeta=*/false);
   }
-  (void)ref;
 }
 
 // The history bound: changes older than the retention behind the newest are
