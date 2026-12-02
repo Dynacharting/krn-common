@@ -230,7 +230,10 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
                 out.push_back(ObTickSizeEvent{symbol, toDouble(r.price)});
                 break;
             case RecordBookAction::Clear:
-                out.push_back(ObResetEvent{symbol, r.epoch});
+                // ENC-1757: an empty-book reset; the book empties and keeps
+                // applying (see the header).
+                out.push_back(ObResetEvent{symbol, r.epoch, /*emptyBook=*/true,
+                                           r.tsEventNs > 0 ? uint64_t(r.tsEventNs) : 0});
                 break;
             case RecordBookAction::Trade:
                 break;   // below, after the mutations

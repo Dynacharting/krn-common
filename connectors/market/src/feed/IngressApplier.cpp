@@ -294,7 +294,8 @@ IngressApplier::FrameResult IngressApplier::applyGated(std::vector<FeedEvent>& f
             }
             else if constexpr (std::is_same_v<T, ObResetEvent>) {
                 if (obManager_) {
-                    obManager_->onReset(e.symbol, e.epoch);
+                    if (e.emptyBook) obManager_->onClear(e.symbol, e.epoch, e.tsNs);
+                    else             obManager_->onReset(e.symbol, e.epoch);
                     if (obs) {
                         for (const auto& ob : *obs) {
                             try { ob->onBookReset(e); }
