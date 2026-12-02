@@ -1,0 +1,12 @@
+run 0 frames 793847 ticks 118416 seconds 2.595688 ticks_per_s 45620.3 ns_per_tick 21920.1
+run 1 frames 793847 ticks 118416 seconds 2.602473 ticks_per_s 45501.3 ns_per_tick 21977.4
+run 2 frames 793847 ticks 118416 seconds 2.618038 ticks_per_s 45230.8 ns_per_tick 22108.8
+run 3 frames 793847 ticks 118416 seconds 2.595436 ticks_per_s 45624.7 ns_per_tick 21918.0
+run 4 frames 793847 ticks 118416 seconds 2.588169 ticks_per_s 45752.8 ns_per_tick 21856.6
+run 5 frames 793847 ticks 118416 seconds 2.595335 ticks_per_s 45626.5 ns_per_tick 21917.1
+run 6 frames 793847 ticks 118416 seconds 2.583290 ticks_per_s 45839.2 ns_per_tick 21815.4
+run 7 frames 793847 ticks 118416 seconds 2.583590 ticks_per_s 45833.9 ns_per_tick 21817.9
+run 8 frames 793847 ticks 118416 seconds 2.598948 ticks_per_s 45563.1 ns_per_tick 21947.6
+run 9 frames 793847 ticks 118416 seconds 2.587815 ticks_per_s 45759.1 ns_per_tick 21853.6
+summary runs 10 warmup 2 frames 793847 ticks 118416 symbols 30 ticks_per_s_median 45625.6 p10 45474.3 p90 45834.4
+fingerprint keys_present 240 sum -53242.257911881745
