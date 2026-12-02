@@ -22,7 +22,10 @@ of them the engine's warnings. `KRN_COMMON_BUILD_TESTS` (default `ON`) builds
 `krn_common_tests` and registers `krn_port_conflict` and
 `krn_feed_port_override` against `krn_server`; with it `OFF`, ctest finds no
 tests and still exits 0. `KRN_COMMON_BUILD_BENCHMARKS` (default `OFF`) fetches
-Google Benchmark and builds `bench_atomic_functions`.
+Google Benchmark and builds `bench_atomic_functions` and `bench_itch_replay`
+(`<capture.ndjson> <krn.conf> [runs] [warmup]`: the live ITCH path timed over a
+recorded feed; method and results in `benchmarks/results/`). Time only in
+Release, under the workspace's shared bench lock and load gate.
 
 `krn_server [wsPort] [conf] [feedPort]` is always built; `conf/krn.conf` is its
 default config.
