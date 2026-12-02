@@ -596,7 +596,7 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
             const int64_t dn = static_cast<int64_t>(now.orders) - static_cast<int64_t>(a.orders);
             if (ds != 0 || dn != 0) changes.push_back(AsOfChange{p, ds, dn, s, agg});
         };
-        for (const auto& pr : probes) { push(pr.s, pr.p, false, pr.per); }
+        for (const auto& pr : probes) { push(pr.s, pr.p, false, pr.per); push(pr.s, pr.p, true, pr.agg); }
         journal_(symbol, slot, std::move(changes), 0, /*pending=*/true);
     }
     return true;
