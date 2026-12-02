@@ -215,6 +215,52 @@ void OrderBook::forEachLevel(Side side, size_t n,
     for (const auto& p : out) fn(p.first, p.second);
 }
 
+// ---- Raw ladders (ENC-1894) ----
+OrderBook::RawLevel OrderBook::rawLevel(Side side, Price price, bool aggregated) const {
+    std::scoped_lock lk(m_);
+    RawLevel r;
+    auto fromPer = [&](const auto& ladder) {
+        auto it = ladder.find(price);
+        if (it != ladder.end()) {
+            r.size = it->second.totalSize;
+            r.orders = static_cast<uint32_t>(it->second.orders.size());
+        }
+    };
+    auto fromAgg = [&](const auto& ladder) {
+        auto it = ladder.find(price);
+        if (it != ladder.end()) { r.size = it->second.totalSize; r.orders = it->second.orderCount; }
+    };
+    if (aggregated) { if (side == Side::Bid) fromAgg(bidsAgg_); else fromAgg(asksAgg_); }
+    else            { if (side == Side::Bid) fromPer(bids_);    else fromPer(asks_); }
+    return r;
+}
+
+size_t OrderBook::rawLevelCount(Side side, bool aggregated) const {
+    std::scoped_lock lk(m_);
+    if (aggregated) return side == Side::Bid ? bidsAgg_.size() : asksAgg_.size();
+    return side == Side::Bid ? bids_.size() : asks_.size();
+}
+
+void OrderBook::forEachRawLevel(Side side, size_t n, bool aggregated,
+                                const std::function<void(Price, const RawLevel&)>& fn) const {
+    std::vector<std::pair<Price, RawLevel>> out;
+    {
+        std::scoped_lock lk(m_);
+        auto takePer = [&](const auto& ladder) {
+            for (auto it = ladder.begin(); it != ladder.end() && out.size() < n; ++it)
+                out.emplace_back(it->first, RawLevel{it->second.totalSize,
+                                     static_cast<uint32_t>(it->second.orders.size())});
+        };
+        auto takeAgg = [&](const auto& ladder) {
+            for (auto it = ladder.begin(); it != ladder.end() && out.size() < n; ++it)
+                out.emplace_back(it->first, RawLevel{it->second.totalSize, it->second.orderCount});
+        };
+        if (aggregated) { if (side == Side::Bid) takeAgg(bidsAgg_); else takeAgg(asksAgg_); }
+        else            { if (side == Side::Bid) takePer(bids_);    else takePer(asks_); }
+    }
+    for (const auto& p : out) fn(p.first, p.second);
+}
+
 // ENC-1741: like forEachLevel, but in a chosen ladder and with order counts.
 // Collected under the lock, delivered after it (as forEachLevel does).
 void OrderBook::forEachLevelView(Side side, size_t n, LadderView view,
