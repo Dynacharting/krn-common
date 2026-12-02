@@ -205,14 +205,18 @@ void BookDepth::deliver(const StreamValue& clock, const Ladder& ladder) {
       else                    make(idx, 0.0, 0.0);
     }
     emitted = std::move(now);
-    // A bucket the clock can no longer re-send needs no record (its floor:
-    // the start of the oldest bar it may still re-send, ENC-1871); with no
-    // floor, a fixed bound.
+    // A bucket the clock can no longer re-send needs no record. Its floor
+    // (ENC-1871) is the oldest time it may still sample as of, and it lies
+    // INSIDE the oldest bucket still kept, after that bucket's start. The node
+    // does not know the period, so a bucket is dropped only once the NEXT
+    // remembered bucket starts at or before the floor: then it ends before
+    // the floor. With no floor, a fixed bound.
     const std::int64_t floorNs = floor_ ? floor_->load() : kAsOfFloorUnset;
-    while (!emitted_.empty()) {
+    while (emitted_.size() > 1) {
       const auto oldest = emitted_.begin();
+      const auto next = std::next(oldest);
       const bool stale = floorNs != kAsOfFloorUnset
-          ? oldest->first * 1'000'000 < floorNs
+          ? next->first * 1'000'000 <= floorNs
           : emitted_.size() > kMaxKeptBuckets;
       if (!stale || oldest->first == clock.bucketStartMs) break;
       emitted_.erase(oldest);
