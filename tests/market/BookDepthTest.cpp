@@ -517,8 +517,9 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
   }
 
   // Each bucket is the book as of its LAST event: in bucket 0 the last trade
-  // is at 56 s and the last book version at 55 s; the version at 60 s is the
-  // next bucket's.
+  // is at 56 s and the last book version at 55 s. The version at 60 s is the
+  // next bucket's, and it arrives before the 63 s trade that closes bucket 0:
+  // a read of the newest book there is look-ahead.
   const Ev* asOf55 = nullptr;
   const Ev* at60 = nullptr;
   for (const Ev& e : ordered) {
@@ -644,7 +645,11 @@ std::string describe(const engine::FillAnalysis& a) {
       }});
   const auto then = analyze(tree);
   if (!then.fillable()) fail("depth tree should be fillable with an as-of ob:" + describe(then));
-  if (then.l1Sources != std::set<std::string>{"mbo"}) fail("depth tree's L1 union should be {mbo}");
+  // `trades` comes from the market tick computer, which the walk judges for
+  // every tree; krn-data's planner reads `book_events` only for this union
+  // (trades are derived from MBO, L1Planner.hpp).
+  if (then.l1Sources != std::set<std::string>{"mbo", "trades"})
+    fail("depth tree's L1 union should be {mbo, trades}");
   if (then.warmup.spanNs != bookSpan + 60 * kNsPerSec)
     fail("depth tree's warm-up span: want book + 60 s, got " + std::to_string(then.warmup.spanNs));
 
