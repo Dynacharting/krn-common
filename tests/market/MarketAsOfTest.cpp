@@ -387,17 +387,38 @@ TEST(MarketAsOfChart, ABucketedPriceChartBuildsAndLiveEqualsTheFill) {
   }
 }
 
-// ACCEPTANCE: the fill walk accepts the same chart; nothing is refused.
+// ACCEPTANCE: a fill of a bucketed price chart is accepted. krn's fill walk
+// judges every registered computer for EVERY tree, so before the declaration
+// every fill was refused, naming market.tick. The bucketed price chart a fill
+// accepts is one-minute bars of the trade price (TumblingWindow + reducer).
+//
+// The BucketTime-over-AtomicAccessor chart above is still refused for fill,
+// but by krn's interim chained-history rule (two history nodes, ENC-1839),
+// never by the tick computer: that is asserted here too, so the computer
+// cannot become a culprit unnoticed.
 TEST(MarketAsOfChart, AFillOfTheBucketedPriceChartIsAccepted) {
   util::Config cfg;
-  for (const std::string key : {"lastPrice", "sma_5"}) {
+  auto analyze = [&cfg](const std::string& json) {
     rapidjson::Document d;
-    const std::string json = barsRequest(key);
     d.Parse(json.c_str());
-    ASSERT_FALSE(d.HasParseError());
-    const auto a = engine::analyzeFill(d, cfg);
-    std::string why;
-    for (const auto& r : a.refusals) why += "\n  [" + r.culprit + "] " + r.reason;
-    EXPECT_TRUE(a.fillable()) << key << why;
+    EXPECT_FALSE(d.HasParseError()) << json;
+    return engine::analyzeFill(d, cfg);
+  };
+  auto why = [](const engine::FillAnalysis& a) {
+    std::string s;
+    for (const auto& r : a.refusals) s += "\n  [" + r.culprit + "] " + r.reason;
+    return s;
+  };
+  for (const std::string fn : {"last", "mean", "max"}) {
+    const std::string bars = R"({"streamKey":"NVDA","field":"lastPrice","pipeline":[)"
+        R"({"type":"TumblingWindow","periodMs":60000},)"
+        R"({"type":"VectorReducer","fn":")" + fn + R"("}]})";
+    const auto a = analyze(bars);
+    EXPECT_TRUE(a.fillable()) << bars << why(a);
+  }
+  for (const std::string key : {"lastPrice", "sma_5"}) {
+    const auto a = analyze(barsRequest(key));
+    for (const auto& r : a.refusals)
+      EXPECT_EQ(r.culprit.find("market.tick"), std::string::npos) << key << why(a);
   }
 }
