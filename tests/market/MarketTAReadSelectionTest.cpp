@@ -19,7 +19,9 @@
 #include "krn/Event.hpp"
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
+#include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
+#include "LegacyTASuite.hpp"
 #include "krn/market/MarketTA.hpp"
 #include "krn/util/Config.hpp"
 
@@ -133,7 +135,8 @@ void expectSelectedEqualsFull(const std::vector<TickEntry>& w,
                               const market::MarketConfig& ta,
                               const std::set<std::string>& keys) {
   const market::TASlots slots(ta);
-  const auto full = computeTAValues(w, ta);
+  // The reference is the pre-change suite, verbatim (LegacyTASuite.hpp).
+  const auto full = legacy::computeTAValues(w, ta);
   const auto sel  = computeTAValues(w, ta, maskFor(slots, keys));
   std::vector<std::pair<std::string, ArgType>> expected;
   for (const auto& kv : full)
