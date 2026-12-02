@@ -58,15 +58,12 @@ namespace {
 
 constexpr const char* kSymbol = "BLITZ";   // the capture's one symbol
 
-// A fixed clock for the adapter's flow-event dating, so nothing here reads the
-// wall clock. 2026-10-04T12:35:00Z, the capture's time.
-constexpr std::uint64_t kSec      = 1'000'000'000ULL;
-constexpr std::uint64_t kCaptureT = (1'791'072'000ULL + 45'300ULL) * kSec;
 
-feed::ItchAdapter fixedClockAdapter() {
-  feed::ItchAdapter::Options o;
-  o.wallClockNs = [] { return kCaptureT; };
-  return feed::ItchAdapter(std::move(o));
+// A resting order of 100 shares.
+feed::FeedEvent addEv(const char* sym, std::uint64_t id, Side side, double px) {
+  feed::ObAddEvent e{};
+  e.symbol = sym; e.orderId = id; e.side = side; e.price = px; e.size = 100;
+  return e;
 }
 
 // A missing fixture is a failure, never a skip: a skipped data test reads as
@@ -138,7 +135,7 @@ struct Harness {
   OrderBookManager             obm;
   std::unique_ptr<Dispatcher>  dispatcher;
   TickTap*                     tap = nullptr;
-  feed::ItchAdapter            adapter = fixedClockAdapter();
+  feed::ItchAdapter            adapter;
   std::unique_ptr<feed::IngressApplier> applier;
 
   explicit Harness(bool namespaceByField = false) {
@@ -201,7 +198,7 @@ TEST(ItchAtomicsTest, BidAskAreTheReconstructedBooksBestAtTickTime) {
     EXPECT_EQ(o.bid.has_value(), o.bookBid.has_value());
     EXPECT_EQ(o.ask.has_value(), o.bookAsk.has_value());
     if (o.bid && o.bookBid) { EXPECT_DOUBLE_EQ(*o.bid, *o.bookBid); bids.insert(*o.bid); }
-    if (o.ask && o.bookAsk) EXPECT_DOUBLE_EQ(*o.ask, *o.bookAsk);
+    if (o.ask && o.bookAsk) { EXPECT_DOUBLE_EQ(*o.ask, *o.bookAsk); }
     if (o.bid && o.ask) ++twoSided;
   }
   EXPECT_GT(twoSided, 10u) << "almost no two-sided tick";
@@ -260,7 +257,7 @@ TEST(ItchAtomicsTest, AbsentBookLeavesBidAskUnsetRatherThanZero) {
 TEST(ItchAtomicsTest, OneSidedBookWritesOnlyThePresentSide) {
   Harness h;
   std::vector<feed::FeedEvent> frame;
-  frame.push_back(feed::ObAddEvent{"ONE", 1, Side::Bid, 10.25, 100, 0});
+  frame.push_back(addEv("ONE", 1, Side::Bid, 10.25));
   auto tick = std::make_shared<rapidjson::Document>();
   tick->SetObject();
   tick->AddMember("lastPrice", 10.30, tick->GetAllocator());
@@ -280,8 +277,8 @@ TEST(ItchAtomicsTest, StaleBookInjectsNothing) {
   Harness h;
   {
     std::vector<feed::FeedEvent> frame;
-    frame.push_back(feed::ObAddEvent{"STL", 1, Side::Bid, 20.00, 100, 0});
-    frame.push_back(feed::ObAddEvent{"STL", 2, Side::Ask, 20.10, 100, 0});
+    frame.push_back(addEv("STL", 1, Side::Bid, 20.00));
+    frame.push_back(addEv("STL", 2, Side::Ask, 20.10));
     h.applier->apply(frame);
   }
   ASSERT_TRUE(h.obm.bestBid("STL").has_value());
@@ -308,8 +305,8 @@ TEST(ItchAtomicsTest, ReportedBidAskWinAndZeroIsAValue) {
   Harness h;
   {
     std::vector<feed::FeedEvent> frame;
-    frame.push_back(feed::ObAddEvent{"REP", 1, Side::Bid, 5.00, 100, 0});
-    frame.push_back(feed::ObAddEvent{"REP", 2, Side::Ask, 5.50, 100, 0});
+    frame.push_back(addEv("REP", 1, Side::Bid, 5.00));
+    frame.push_back(addEv("REP", 2, Side::Ask, 5.50));
     h.applier->apply(frame);
   }
   std::vector<feed::FeedEvent> frame;
@@ -440,16 +437,16 @@ TEST(ItchAtomicsTest, EmptiedSideBecomesUnknownNotItsLastPrice) {
   Harness h;
   {
     std::vector<feed::FeedEvent> f;
-    f.push_back(feed::ObAddEvent{"EMP", 1, Side::Bid, 10.25, 100, 0});
-    f.push_back(feed::ObAddEvent{"EMP", 2, Side::Ask, 10.30, 100, 0});
+    f.push_back(addEv("EMP", 1, Side::Bid, 10.25));
+    f.push_back(addEv("EMP", 2, Side::Ask, 10.30));
     f.push_back(feed::TickEvent{"EMP", priceTick(10.27)});
     h.applier->apply(f);
   }
   ASSERT_TRUE(h.store.get("EMP", "bid").has_value());
   {
     std::vector<feed::FeedEvent> f;
-    f.push_back(feed::ObDeleteEvent{"EMP", 1});
-    f.push_back(feed::ObAddEvent{"EMP", 3, Side::Ask, 10.28, 100, 0});
+    { feed::ObDeleteEvent d{}; d.symbol = "EMP"; d.orderId = 1; f.push_back(d); }
+    f.push_back(addEv("EMP", 3, Side::Ask, 10.28));
     f.push_back(feed::TickEvent{"EMP", priceTick(10.28)});
     h.applier->apply(f);
   }
@@ -464,7 +461,7 @@ TEST(ItchAtomicsTest, EmptiedSideBecomesUnknownNotItsLastPrice) {
   // Liquidity returns: the side is a price again.
   {
     std::vector<feed::FeedEvent> f;
-    f.push_back(feed::ObAddEvent{"EMP", 4, Side::Bid, 10.20, 100, 0});
+    f.push_back(addEv("EMP", 4, Side::Bid, 10.20));
     f.push_back(feed::TickEvent{"EMP", priceTick(10.24)});
     h.applier->apply(f);
   }
@@ -479,8 +476,8 @@ TEST(ItchAtomicsTest, PreGapPriceIsNotServedAfterAGap) {
   Harness h;
   {
     std::vector<feed::FeedEvent> f;
-    f.push_back(feed::ObAddEvent{"GAP", 1, Side::Bid, 20.00, 100, 0});
-    f.push_back(feed::ObAddEvent{"GAP", 2, Side::Ask, 20.10, 100, 0});
+    f.push_back(addEv("GAP", 1, Side::Bid, 20.00));
+    f.push_back(addEv("GAP", 2, Side::Ask, 20.10));
     f.push_back(feed::TickEvent{"GAP", priceTick(20.05)});
     h.applier->apply(f);
   }
