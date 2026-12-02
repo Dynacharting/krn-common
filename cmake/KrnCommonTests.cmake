@@ -47,6 +47,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/market/GapFixesTest.cpp
   tests/market/IndicatorsTest.cpp
   tests/market/IntegrationTest.cpp
+  tests/market/LegacyTASuite.hpp
   tests/market/MarketAsOfTest.cpp
   tests/market/MarketTAReadSelectionTest.cpp
   tests/market/MarketConfigTest.cpp
