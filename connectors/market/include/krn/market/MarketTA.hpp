@@ -179,6 +179,11 @@ private:
   bool resultsAt(const SymbolState& s, std::size_t i,
                  std::vector<std::pair<std::string, ArgType>>& out) const;
 
+  // The outputs selected by `want` over one window (oldest first).
+  template <class W>
+  std::vector<std::pair<std::string, ArgType>>
+  outputsOver(const W& window, const std::vector<char>& want) const;
+
   market::MarketConfig                               _ta;
   market::TASlots                                    _slots;
   market::MarketFieldMap                             _fieldMap;
