@@ -379,6 +379,8 @@ TEST(BookRebuildParityTest, WarmupWithNoClearReadsAsNoData) {
     const Outcome o = checkRegion(s, regionTs, 48 * kHour);
     EXPECT_GT(o.noDataMsgs, 300u) << "Tue 12:00 to the next Monday's Clear";
     EXPECT_GT(o.compared, 100u);
+    // Equal because both read real values, not because both read nothing.
+    EXPECT_GT(o.finite, o.compared * keys().size() / 2);
 }
 
 // Positive control: the comparison can see a wrong book. Read UNGATED (the

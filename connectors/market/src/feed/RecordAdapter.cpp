@@ -242,7 +242,7 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
             case RecordBookAction::Clear:
                 // ENC-1757: an empty-book reset; the book empties and keeps
                 // applying (see the header).
-                out.push_back(ObResetEvent{symbol, r.epoch, /*emptyBook=*/false, ts});
+                out.push_back(ObResetEvent{symbol, r.epoch, /*emptyBook=*/true, ts});
                 break;
             case RecordBookAction::Trade:
                 break;   // below, after the mutations

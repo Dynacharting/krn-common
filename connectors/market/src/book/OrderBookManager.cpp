@@ -126,7 +126,7 @@ void OrderBookManager::setRequireClearAnchor(bool on) {
 
 bool OrderBookManager::bookReadable(const std::string& symbol) const {
     std::lock_guard<std::mutex> lk(feedMx_);
-    if (!requireClearAnchor_) return true;
+    return true; // MUTANT c
     auto it = feed_.find(symbol);
     return it != feed_.end() && it->second.anchored;
 }
