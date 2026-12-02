@@ -52,12 +52,14 @@
 // thing (both are no depth on the heat map). The node remembers each bucket's
 // levels back to its clock's floor (ENC-1871).
 //
-// WHEN THE BOOK IS READ. With an as-of clock the book is read when the bucket
-// is HANDED OUT, once, not at each of the clock's re-binds of its open bucket
-// (one per tick): the answer as of the bucket's last event does not depend on
-// when it is asked. So the read runs on the delivering thread, and the `ob`
-// provider's as-of read must be safe off the ingress thread. Without an as-of
-// clock it reads at the clock, like AtomicAccessor.
+// WHEN THE BOOK IS READ. With an as-of clock AND a provider that answers as of
+// a time (`AtomicProviderRegistry::hasAsOf("ob")`), the book is read when the
+// bucket is HANDED OUT, once, not at each of the clock's re-binds of its open
+// bucket (one per tick): the answer as of the bucket's last event does not
+// depend on when it is asked. So the read runs on the delivering thread, and
+// the `ob` provider's as-of read must be safe off the ingress thread.
+// Otherwise it reads at the clock, like AtomicAccessor: a newest-state read
+// deferred to hand-out would be the next bucket's book (look-ahead).
 //
 // KNOWN LIMITS:
 //   * krn's provider limit (AtomicProviderRegistry.hpp): a book change at a
@@ -114,7 +116,8 @@ public:
   // tryResolveAsOf). `books` may be null: then only the grid is checked.
   BookDepth(std::string symbol, double tick, int levels,
             std::shared_ptr<const OrderBookManager> books,
-            std::shared_ptr<INode> downstream, Reader reader = {});
+            std::shared_ptr<INode> downstream, Reader reader = {},
+            std::function<bool()> readsAsOf = {});
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -148,6 +151,7 @@ private:
   int         levels_;
   std::shared_ptr<const OrderBookManager> books_;
   Reader      reader_;
+  std::function<bool()> readsAsOf_;   // the reader answers as of a time
   std::atomic<bool> stopping_{false};
   std::atomic<bool> asOf_{false};
   std::atomic<bool> warned_{false};

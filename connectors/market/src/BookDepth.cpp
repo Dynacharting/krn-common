@@ -83,13 +83,23 @@ std::optional<double> registryRead(const std::string& symbol, const std::string&
 
 BookDepth::BookDepth(std::string symbol, double tick, int levels,
                      std::shared_ptr<const OrderBookManager> books,
-                     std::shared_ptr<INode> downstream, Reader reader)
+                     std::shared_ptr<INode> downstream, Reader reader,
+                     std::function<bool()> readsAsOf)
   : symbol_(std::move(symbol)),
     tick_(tick),
     levels_(levels),
     books_(std::move(books)),
-    reader_(reader ? std::move(reader) : Reader{registryRead}),
-    downstream_(std::move(downstream)) {}
+    readsAsOf_(std::move(readsAsOf)),
+    downstream_(std::move(downstream)) {
+  // The default reader answers as of a time exactly when the `ob` provider
+  // registered an as-of resolve; a given reader says so itself.
+  if (reader) {
+    reader_ = std::move(reader);
+  } else {
+    reader_ = registryRead;
+    if (!readsAsOf_) readsAsOf_ = [] { return AtomicProviderRegistry::hasAsOf("ob"); };
+  }
+}
 
 void BookDepth::checkDataTick(const OrderBookManager* books, const std::string& symbol,
                               double tick) {
@@ -220,12 +230,16 @@ std::function<void()> BookDepth::bindAtClock(const StreamValue& clock) {
   // when it is asked, and the clock re-binds its open bucket on every tick
   // but hands out only the last bind. Without an as-of clock, the book is
   // read now, at the clock, like AtomicAccessor.
-  if (asOf_.load(std::memory_order_acquire)) {
+  // Deferred ONLY when the reader really answers as of a time: a provider
+  // with no as-of resolve answers its newest state, and read at hand-out that
+  // is the next bucket's book (look-ahead).
+  const bool asOf = asOf_.load(std::memory_order_acquire);
+  if (asOf && readsAsOf_ && readsAsOf_()) {
     return [self, clock]() {
       if (auto ladder = self->sample(clock.eventTimeNs)) self->deliver(clock, *ladder);
     };
   }
-  auto ladder = sample(0);
+  auto ladder = sample(asOf ? clock.eventTimeNs : 0);
   if (!ladder) return {};
   return [self, clock, ladder = std::move(*ladder)]() { self->deliver(clock, ladder); };
 }

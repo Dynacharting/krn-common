@@ -336,10 +336,11 @@ TEST(BookDepthRealBook, CrossedLevelMergesAndAnUnansweredReadDropsTheSample) {
   answer = true;
   book.erase("ob.level.ask.2.price");
   node->onValue(clockAt(3'000));
-  ASSERT_EQ(sink->got.size(), 3u);
-  EXPECT_EQ(*keyOf(sink->got[2], "price"), 1001.0 * 0.01);
-  EXPECT_EQ(field(sink->got[2], "bidSize"), 0.0);
-  EXPECT_EQ(field(sink->got[2], "askSize"), 0.0);
+  ASSERT_EQ(sink->got.size(), 2u);
+  EXPECT_EQ(field(sink->got[0], "askSize"), 4.0);
+  EXPECT_EQ(*keyOf(sink->got[1], "price"), 1001.0 * 0.01);
+  EXPECT_EQ(field(sink->got[1], "bidSize"), 0.0);
+  EXPECT_EQ(field(sink->got[1], "askSize"), 0.0);
   // A new bucket withdraws nothing of the old one's.
   sink->got.clear();
   node->onValue(clockAt(61'000));
