@@ -26,7 +26,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # one-line diff here; KRN_COMMON_KRN_TARGETS is what the engine defines in
 # consumed mode at that commit, and changes in the same diff when it changes.
 set(KRN_COMMON_KRN_REPOSITORY "https://github.com/Dynacharting/krn.git")
-set(KRN_COMMON_KRN_COMMIT     "798c530480f4f1babd342ce3474abf5d5123c815")
+set(KRN_COMMON_KRN_COMMIT     "a15af81419446a069a9dbd6aee8cba0458714859")
 set(KRN_COMMON_KRN_TARGETS    krn_engine krn_host krn_plugin_reference)
 
 include("${PROJECT_SOURCE_DIR}/cmake/KrnEngine.cmake")
