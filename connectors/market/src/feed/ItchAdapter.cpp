@@ -511,7 +511,7 @@ void ItchAdapter::routeSystemEvent(const rapidjson::Value& doc) {
 
     const auto midnight = midnightNs(date, zone);
     if (!midnight) return undate("malformed date '" + date + "'");
-    sessionMidnightNs_ = *midnight;
+    sessionMidnightNs_ = static_cast<uint64_t>(std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()).time_since_epoch() / std::chrono::nanoseconds(1));
 
     KRN_METRIC_HIT("feed_ws.itch_session_date");
     krn::util::logger().log(krn::util::LogLevel::Info,
