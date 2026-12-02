@@ -39,10 +39,14 @@ struct TASlots {
   std::vector<std::string> names;   // the key each slot writes
   // key -> its slots (a period listed twice in `taSMA` is two slots, one key)
   std::unordered_map<std::string, std::vector<std::size_t>> bySlotName;
-  // ENC-1905: how many of the newest ticks slot `slot`'s value reads (before
-  // capping at the `taHistoryMax`-tick window).
+  // ENC-1905: how many of the newest ticks slot `slot`'s value needs to be
+  // emitted as live emits it (before capping at the `taHistoryMax`-tick
+  // window): what its arithmetic reads (`readsTicks`), and at least two for
+  // every output the suite emits only past its one-tick return.
   std::size_t windowTicks(std::size_t slot, const MarketConfig& cfg,
                           std::size_t taHistoryMax) const;
+  std::size_t readsTicks(std::size_t slot, const MarketConfig& cfg,
+                         std::size_t taHistoryMax) const;
 };
 
 // ENC-1905 (krn ENC-1904; chart-fill SPEC D-p): EVERY key MarketTickComputer
@@ -50,8 +54,9 @@ struct TASlots {
 // which its value equals live — the computer's per-field warm-up, in records
 // before the trade (krn `HistoryDepth::count`). A value of the tick alone (a
 // pass-through: lastPrice, bid, ask, spread, timestamp) needs 0; an output
-// over the newest k ticks needs min(k, taHistoryMax) - 1 (`volume` counts as
-// two: the suite emits it only from a two-tick window). The list is
+// over the newest k ticks needs min(k, taHistoryMax) - 1, where k is at least
+// two for every output the suite emits only from a two-tick window (`volume`,
+// and an SMA, volume average or Bollinger band of period 1). The list is
 // complete: krn treats a key missing from it as never warm. A key listed
 // twice (a period repeated in the config) has one depth.
 std::vector<std::pair<std::string, std::uint64_t>>
@@ -186,7 +191,6 @@ private:
     const AtomicStore*              retStore { nullptr };
     std::uint64_t                   retGen { 0 };
     AsOfRetention                   retention {};
-    std::unordered_set<std::string> lookbackKeys;    // keys with a declared lookback
     std::vector<char>               want;            // per TASlots slot: read now
     bool                            anyWanted { false };
     // ENC-1905: the engine's read-interest generation `want` was derived at,
