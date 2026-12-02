@@ -688,21 +688,31 @@ TEST(RecordAdapterTest, ClearAndTickSizeRows) {
     adapter.flush();
     EXPECT_DOUBLE_EQ(rig.mgr.getTickSize(kSym), 0.01);
     EXPECT_FALSE(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.empty());
-    // A Clear is krn-data's mirror of ObResetEvent, and it does what a live
-    // reset does: new epoch, book stale until a resync. It does NOT empty the
-    // book, and replay sends no snapshot (SPEC D-u), so later mutations are
-    // gated. Pinned so the day this changes (ENC-1757 owns the book's own
-    // rebuild) is a visible decision, not a silent one.
-    MboRecord clear = row(RecordBookAction::Clear, 0, RecordSide::None, 0, 0, 3);
+    // ENC-1757 (SPEC D-u): before its first Clear a replayed book holds only
+    // what the replay has seen, so it is not readable (the ob provider reads
+    // it as no data), although it is applied.
+    EXPECT_FALSE(rig.mgr.bookReadable(kSym));
+    // A Clear says the book is EMPTY: it is emptied, takes the new epoch and
+    // the Clear's time, and keeps applying with no snapshot. It is not stale.
+    MboRecord clear = row(RecordBookAction::Clear, 0, RecordSide::None, 0, 0, 3,
+                          int64_t(kMidnight + kOpen + 5));
     clear.epoch = 1;
     adapter.onMbo(clear);
     adapter.flush();
-    EXPECT_TRUE(rig.mgr.isStale(kSym));
+    EXPECT_FALSE(rig.mgr.isStale(kSym));
+    EXPECT_TRUE(rig.mgr.bookReadable(kSym));
     EXPECT_EQ(rig.mgr.getFeedState(kSym).epoch, 1u);
-    adapter.onMbo(row(RecordBookAction::Add, 2, RecordSide::Bid, 9999, 10, 4));
+    EXPECT_EQ(rig.mgr.getFeedState(kSym).lastChangeTsNs, kMidnight + kOpen + 5);
+    EXPECT_TRUE(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.empty())
+        << "the Clear empties the book";
+    EXPECT_DOUBLE_EQ(rig.mgr.getTickSize(kSym), 0.01) << "the tick size is kept";
+    adapter.onMbo(row(RecordBookAction::Add, 2, RecordSide::Bid, 9999, 10, 4,
+                      int64_t(kMidnight + kOpen + 6)));
     adapter.flush();
-    EXPECT_EQ(rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder).bids.size(), 1u)
-        << "the Add after a Clear is gated while the book is stale";
+    const DepthView after = rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder);
+    ASSERT_EQ(after.bids.size(), 1u) << "the Add after a Clear is applied";
+    EXPECT_EQ(after.bids[0].size, 10u);
+    EXPECT_EQ(after.bids[0].orders, 1u);
     // Trade ticks are never gated: an MBO-derived-trades tree still fills.
     MboRecord t = row(RecordBookAction::Trade, 0, RecordSide::None, 10000, 5, 5);
     adapter.onMbo(t);
