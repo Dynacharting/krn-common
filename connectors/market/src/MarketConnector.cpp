@@ -345,6 +345,12 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // The `bid`, `ask` and `spread` it also writes come from the order book on
   // the ITCH path (IngressApplier::injectTopOfBook, ENC-1817). They are marked
   // not replayable below, so the computer's declaration covers its TA output.
+  //
+  // As-of writes (ENC-1886, krn ENC-1843): declared. Every store write goes
+  // through ComputeContext::setAt / setVersions, timed at the tick's event
+  // time, and a late tick rewrites every later version it changed (the
+  // MarketTickComputer comment, MarketTA.hpp). Without the declaration krn
+  // refuses every live tree whose clock re-reads bars, and every fill.
   reg.computers->registerFactory("tick", "market.tick",
     engine::EventComputerRegistry::Factory{
       [fieldMapShared, marketCfg](const util::Config& dispatcherCfg) {
@@ -355,7 +361,7 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
       // L1 source: trades (ENC-1865, D-i): trade ticks from the trades table
       // or derived from MBO executions (ENC-1768).
-      return engine::FillDeclaration::replayableWith(d).readingL1("trades");
+      return engine::FillDeclaration::replayableWith(d).readingL1("trades").writingAsOf();
     }});
 
   // Fill declaration (ENC-1769 ruling; chart-fill SPEC §2.4 item 1, D-u):

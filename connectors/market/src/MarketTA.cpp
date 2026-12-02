@@ -11,7 +11,9 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <type_traits>
+#include <unordered_map>
 
 namespace krn {
 
@@ -48,6 +50,16 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
     const std::string& symbol,
     const std::vector<TickEntry>& hist,
     AtomicStore& store,
+    const market::MarketConfig& cfg
+) {
+    auto results = computeTAValues(hist, cfg);
+    // Single lock acquisition for all writes
+    if (!results.empty()) store.setBatch(symbol, results);
+    return results;
+}
+
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
     const market::MarketConfig& cfg
 ) {
     const size_t n = hist.size();
@@ -91,10 +103,7 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
     results.emplace_back("mean", mean);
     results.emplace_back("median", median);
 
-    if (n == 1) {
-        store.setBatch(symbol, results);
-        return results;
-    }
+    if (n == 1) return results;
 
     results.emplace_back("prevClose", hist[n-2].price);
 
@@ -281,8 +290,6 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
         results.emplace_back("volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
     }
 
-    // Single lock acquisition for all writes
-    store.setBatch(symbol, results);
     return results;
 }
 
@@ -321,6 +328,40 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
 {
   initSkipFields(_skipFields);
+}
+
+// The window of the tick at `i` is the `taHistoryMax` ticks ending at it, in
+// event-time order. Once ticks were dropped from the front it is known only
+// when it lies wholly in what is kept and no dropped tick belongs inside it:
+// every dropped tick is at or before `droppedMaxNs`, and kept ticks are in
+// event-time order (a dropped tick at an equal time arrived first), so a
+// window starting at or after `droppedMaxNs` holds exactly the right ticks.
+bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
+                                   std::vector<TickEntry>& window,
+                                   std::vector<std::pair<std::string, ArgType>>& out) const {
+  out.clear();
+  const std::size_t H = _maxHistory;
+  const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
+  if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
+  window.clear();
+  for (std::size_t j = lo; j <= i; ++j) window.push_back(s.kept[j].entry);
+
+  if (_fieldMap.taEnabled) {
+    out = computeTAValues(window, _ta);
+    return true;
+  }
+  // Lightweight base metrics when the TA suite is off.
+  out.emplace_back("lastPrice", window.back().price);
+  out.emplace_back("volume", window.back().volume);
+  out.emplace_back("openPrice", window.front().price);
+  double high = window.front().price, low = high;
+  for (const auto& e : window) {
+    high = std::max(high, e.price);
+    low  = std::min(low, e.price);
+  }
+  out.emplace_back("highPrice", high);
+  out.emplace_back("lowPrice", low);
+  return true;
 }
 
 // ENC-1486 — reads its inputs through an `engine::FieldSource` rather than a
@@ -383,51 +424,177 @@ void MarketTickComputer::compute(const std::string& symbol,
     fields.tryGetUint64(_fieldMap.timestampField, tsNs);
   }
 
-  // Update symbol history under lock; snapshot into contiguous vec for TA.
   // M3: the symbol-count cap is enforced HERE, before any per-symbol atomic is
   // written below. A brand-new symbol that exceeds _maxSymbols is dropped
   // outright so it cannot leak bid/ask/spread/timestamp atomics into the store
   // (which would grow AtomicStore unboundedly despite the cap).
-  std::vector<TickEntry> histVec;
+  SymbolState* statePtr = nullptr;
   {
+    std::shared_lock<std::shared_mutex> rlock(_histMutex);
+    auto it = _symbols.find(symbol);
+    if (it != _symbols.end()) statePtr = it->second.get();
+  }
+  if (!statePtr) {
     std::unique_lock<std::shared_mutex> lock(_histMutex);
-    if (_symbolHistories.find(symbol) == _symbolHistories.end() &&
-        _symbolHistories.size() >= _maxSymbols) {
-      return;
+    auto it = _symbols.find(symbol);
+    if (it == _symbols.end()) {
+      if (_symbols.size() >= _maxSymbols) return;
+      it = _symbols.emplace(symbol, std::make_unique<SymbolState>()).first;
     }
-    auto& hist = _symbolHistories[symbol];
-    hist.push_back(TickEntry{price, volume, bid, ask, tsNs});
-    if (hist.size() > _maxHistory) hist.pop_front();
-    histVec.assign(hist.begin(), hist.end());
+    statePtr = it->second.get();
+  }
+  SymbolState& s = *statePtr;
+  std::unique_lock<std::mutex> symLock(s.mx);
+
+  // Symbol admitted — now safe to publish the base atomics. Each is a value
+  // of this tick alone, so it is written at this tick's event time.
+  if (hasBid) ctx.setAt(symbol, "bid", bid);
+  if (hasAsk) ctx.setAt(symbol, "ask", ask);
+  if (hasBid && hasAsk) ctx.setAt(symbol, "spread", ask - bid);
+  if (tsNs > 0) ctx.setAt(symbol, "timestamp", std::to_string(tsNs));
+
+  // Insert after every tick at or before its time: in order, an append; an
+  // untimed tick joins the newest time.
+  auto& kept = s.kept;
+  const std::int64_t t = ctx.eventTimeNs != 0
+      ? ctx.eventTimeNs
+      : (kept.empty() ? 0 : kept.back().timeNs);
+  const auto pos = std::upper_bound(kept.begin(), kept.end(), t,
+      [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
+  const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
+  std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
+  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
+  if (newTime) ++s.times;
+  const std::size_t H = _maxHistory;
+  // Within one event time only the last H ticks can ever enter a window: a
+  // version is written only after a time's last tick, a tick at an existing
+  // time always joins its end, and a later window reaches back at most H - 1.
+  // So the group is trimmed to its last H exactly (no tick a window needs is
+  // lost, so this is not a drop).
+  {
+    const auto g0 = std::lower_bound(kept.begin(), kept.end(), t,
+        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
+    const auto gs = static_cast<std::size_t>(g0 - kept.begin());
+    if (idx + 1 - gs > H) {
+      const std::size_t extra = idx + 1 - gs - H;
+      kept.erase(g0, g0 + static_cast<std::ptrdiff_t>(extra));
+      idx -= extra;
+    }
+  }
+  const std::size_t n = kept.size();
+
+  // The store's retention over this symbol's declared lookbacks. Every
+  // declared key of the symbol is merged, not only this computer's outputs: a
+  // superset only keeps more ticks, and it needs no list of output keys that
+  // could drift from the TA suite.
+  if (s.retStore != ctx.store || s.retGen != ctx.store->lookbackGeneration()) {
+    s.retStore = ctx.store;
+    s.retGen = ctx.store->lookbackGeneration();
+    s.retention = AsOfRetention{};
+    for (const auto& [field, r] : ctx.store->declaredLookbacks(symbol))
+      s.retention.merge(r);
+  }
+  // `vf`: the oldest tick whose version a reader can still ask about — the
+  // newest one before the cutoff (in force at it). With no lookback declared
+  // only the newest value is read.
+  std::size_t vf = n - 1;
+  if (s.retention.declared()) {
+    const std::int64_t cutoff = s.retention.cutoffNs(kept.back().timeNs);
+    if (cutoff == std::numeric_limits<std::int64_t>::min()) {
+      vf = 0;   // a clock that has seen no data yet: keep everything (capped)
+    } else {
+      const auto c = std::lower_bound(kept.begin(), kept.end(), cutoff,
+          [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
+      const auto ci = static_cast<std::size_t>(c - kept.begin());
+      vf = ci > 0 ? ci - 1 : 0;
+    }
   }
 
-  // Symbol admitted — now safe to publish the base atomics.
-  if (hasBid) ctx.store->set(symbol, "bid", bid);
-  if (hasAsk) ctx.store->set(symbol, "ask", ask);
-  if (hasBid && hasAsk) ctx.store->set(symbol, "spread", ask - bid);
-  if (tsNs > 0) ctx.store->set(symbol, "timestamp", std::to_string(tsNs));
-
-  // Run TA suite or fall back to lightweight base metrics.
-  std::vector<std::pair<std::string, ArgType>> taResults;
-  if (_fieldMap.taEnabled) {
-    taResults = computeAllAtomicValues(symbol, histVec, *ctx.store, _ta);
-  } else {
-    taResults.emplace_back("lastPrice", price);
-    taResults.emplace_back("volume", volume);
-    if (!histVec.empty()) {
-      taResults.emplace_back("openPrice", histVec.front().price);
-      double high = histVec.front().price, low = high;
-      for (const auto& e : histVec) {
-        high = std::max(high, e.price);
-        low  = std::min(low, e.price);
-      }
-      taResults.emplace_back("highPrice", high);
-      taResults.emplace_back("lowPrice", low);
+  // The ticks whose window the inserted tick entered: idx .. idx+H-1. Past
+  // that a tick's window is what it was. Only those a reader can still ask
+  // about are written, one version per event time (the value after the last
+  // tick at that time; equal times: the later arrival wins, as in replay).
+  const std::size_t first = std::max(idx, vf);
+  const std::size_t last  = std::min(n - 1, idx + H - 1);
+  using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
+  std::vector<std::string> keyOrder;
+  std::unordered_map<std::string, Versions> byKey;
+  std::vector<TickEntry> window;
+  std::vector<std::pair<std::string, ArgType>> results;
+  std::vector<std::pair<std::string, ArgType>> ownResults;   // the arriving tick's
+  bool ownKnown = false;
+  std::vector<std::int64_t> times;
+  std::vector<std::vector<std::pair<std::string, ArgType>>> perTick;
+  for (std::size_t i = first; i <= last && first <= last; ++i) {
+    if (i + 1 < n && kept[i + 1].timeNs == kept[i].timeNs) continue;
+    if (!resultsAt(s, i, window, results)) continue;   // window not known
+    times.push_back(kept[i].timeNs);
+    if (i == idx) { ownResults = results; ownKnown = true; }
+    for (const auto& kv : results)
+      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
+    perTick.push_back(std::move(results));
+    results.clear();
+  }
+  // The newest tick's version is always rewritten with the rest (its value
+  // is unchanged when it lies past the late tick's reach): the store's latest
+  // value (`get`) is the newest one in the versions it is handed, so a batch
+  // ending at an older time would leave that older value as the latest.
+  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, window, results)) {
+    times.push_back(kept[n - 1].timeNs);
+    for (const auto& kv : results)
+      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
+    perTick.push_back(std::move(results));
+    results.clear();
+  }
+  // A key written before but absent from every recomputed tick still gets
+  // its versions at those times removed (it had no value then).
+  for (const auto& k : s.written)
+    if (!times.empty() && byKey.emplace(k, Versions{}).second) keyOrder.push_back(k);
+  for (auto& [key, vs] : byKey) vs.reserve(times.size());
+  for (std::size_t j = 0; j < times.size(); ++j) {
+    for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
+    for (auto& [key, val] : perTick[j]) byKey[key].back().second = std::move(val);
+  }
+  for (const auto& key : keyOrder) {
+    Versions& vs = byKey[key];
+    if (!s.written.count(key)) {
+      // A key never written has nothing to remove.
+      auto firstVal = std::find_if(vs.begin(), vs.end(),
+                                   [](const auto& e) { return e.second.has_value(); });
+      vs.erase(vs.begin(), firstVal);
+      if (vs.empty()) continue;
+      s.written.insert(key);
     }
-    ctx.store->setBatch(symbol, taResults);
+    ctx.setVersions(symbol, key, vs);
   }
 
-  if (taResults.empty() || !ctx.dispatcher) return;
+  // The arriving tick's own outputs, for the listeners below. It may not be
+  // among the versions written (a later tick at its time, or older than any
+  // reader asks about); its value is still the one replay emits for it.
+  if (!ownKnown) ownKnown = resultsAt(s, idx, window, ownResults);
+
+  // Keep what a reader can still ask about and its windows; drop the rest.
+  const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
+  auto dropFront = [&s, &kept] {
+    const std::int64_t ft = kept.front().timeNs;
+    s.droppedMaxNs = std::max(s.droppedMaxNs, ft);
+    ++s.dropped;
+    kept.pop_front();
+    if (kept.empty() || kept.front().timeNs != ft) --s.times;
+  };
+  for (std::size_t k = 0; k < keepFrom; ++k) dropFront();
+  // The hard cap counts event TIMES, not ticks: the store caps each key's
+  // versions (one per time) at maxAsOfVersions(), and every time it may still
+  // hold must keep its window here, or a straggler there would be refused
+  // while the store went on answering with the version it held. H more times
+  // keep at least H ticks before the oldest such time.
+  const std::size_t maxTimes =
+      std::max(kMaxKeptTimes, ctx.store->maxAsOfVersions()) + H;
+  while (s.times > maxTimes) dropFront();
+
+  symLock.unlock();
+  const auto& taResults = ownResults;
+  if (!ownKnown || taResults.empty() || !ctx.dispatcher) return;
 
   // Notify TA-indicator listeners (sma_N, rsi_N, macd_*, bollinger_*, …).
   // When TA is enabled we skip raw/FunctionMap names to avoid double-notify;
