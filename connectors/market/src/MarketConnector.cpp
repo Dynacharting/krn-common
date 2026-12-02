@@ -195,7 +195,8 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   // does not. The warm-up is therefore "back to a plain Clear", declared as a
   // span of event time (MarketConfig `book.warmupHours`, default 10 days: the
   // NVDA files open every Monday with a plain Clear, 7 days 1 hour apart at
-  // most across the DST change). A replay that finds no Clear inside it reads
+  // most across the DST change; 8 days 1 hour when a Monday holiday moves it
+  // to Tuesday). A replay that finds no Clear inside it reads
   // as no data, never a partial book.
   //
   // STILL NOT REPLAYABLE (ENC-1894). The provider has no as-of lookup yet, so a

@@ -80,6 +80,11 @@ namespace krn::feed {
 // orders added since it started. The market plugin declares how far back its
 // warm-up must reach to find one (MarketConfig `book.warmupHours`).
 //
+// Known limit: a Clear keeps the tick size (instrument state), so a TickSize
+// row sent once, before the replay's start, would be missed and the book would
+// keep the default tick. krn-data's Databento path writes no TickSize rows
+// today, so every replay is on the same tick.
+//
 // NEVER BOTH TABLES (D-i, data-layer C13). One adapter takes either
 // `book_events` rows or `trades` rows; the second kind throws
 // std::logic_error. The same execution is in both tables.

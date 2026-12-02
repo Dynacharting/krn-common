@@ -44,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -299,6 +300,7 @@ Outcome checkRegion(const std::vector<Message>& s, int64_t regionTs, int64_t war
     const std::size_t region = firstAtOrAfter(s, regionTs);
     const std::size_t warm0  = firstAtOrAfter(s, regionTs - warmupNs);
     EXPECT_GT(region, warm0) << "the warm-up must hold some data";
+    EXPECT_GT(warm0, 0u) << "the warm book must start mid-stream, not with the reference";
 
     Replay ref, warm;
     bool warmAnchored = false;
@@ -346,8 +348,8 @@ int64_t declaredWarmupNs() {
 TEST(BookRebuildParityTest, DeclaredWarmupMatchesTheBookFromTheSessionStart) {
     for (uint32_t seed : {1u, 7u, 1757u}) {
         SCOPED_TRACE("seed " + std::to_string(seed));
-        const auto s = Stream(seed).build(3, 300);
-        const int64_t w1 = kWeek0 + 7 * kDay, w2 = kWeek0 + 14 * kDay;
+        const auto s = Stream(seed).build(4, 200);
+        const int64_t w1 = kWeek0 + 14 * kDay, w2 = kWeek0 + 21 * kDay;
         for (int64_t regionTs : {w1 + 2 * kDay + 10 * kHour + 30 * 60 * kSec,   // Wed 10:30
                                  w1 + 4 * kDay + 8 * kHour,                     // Fri open
                                  w1 + 5 * kDay + 12 * kHour,                    // Sat
@@ -421,4 +423,23 @@ TEST(BookRebuildParityTest, LiveBookNeedsNoClear) {
     const auto reader = market::makeBookProvider(books);
     EXPECT_TRUE(books->bookReadable(kSym));
     EXPECT_DOUBLE_EQ(reader.get(kSym, "ob.best.bid.price"), 180.00);
+}
+
+// An untimed Clear leaves no earlier change time behind (it would depend on
+// where the replay began), and a delta handler that clears its own symbol
+// throws instead of deadlocking, as every other mutator does.
+TEST(BookRebuildParityTest, ClearEdgeCases) {
+    OrderBookManager books;
+    books.onAdd(kSym, 7, Side::Bid, 180.00, 100, 0);
+    books.noteChangeTime(kSym, 123'456'789);
+    books.onClear(kSym, 3, 0);
+    EXPECT_EQ(books.getFeedState(kSym).lastChangeTsNs, 0u);
+    EXPECT_EQ(books.getFeedState(kSym).epoch, 3u);
+
+    bool threw = false;
+    books.subscribeDeltas(kSym, [&](const BookDelta&) {
+        try { books.onClear(kSym, 4, 1); } catch (const std::logic_error&) { threw = true; }
+    });
+    books.onAdd(kSym, 8, Side::Bid, 180.00, 100, 0);
+    EXPECT_TRUE(threw);
 }
