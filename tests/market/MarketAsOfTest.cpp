@@ -58,12 +58,6 @@ struct Tick {
   double       volume;
 };
 
-std::vector<Tick> inEventTimeOrder(std::vector<Tick> ticks) {
-  std::stable_sort(ticks.begin(), ticks.end(),
-                   [](const Tick& a, const Tick& b) { return a.ms < b.ms; });
-  return ticks;
-}
-
 // `n` ticks one second apart, a few sharing a time, with prices and volumes
 // from a fixed LCG so every indicator moves (up, down and flat steps).
 std::vector<Tick> makeTicks(std::size_t n) {
@@ -166,7 +160,7 @@ bool sameValue(const std::optional<ArgType>& a, const std::optional<ArgType>& b)
   const double* x = std::get_if<double>(&*a);
   const double* y = std::get_if<double>(&*b);
   if (x && y) return std::memcmp(x, y, sizeof(double)) == 0 || (std::isnan(*x) && std::isnan(*y));
-  return *a == *b;
+  return false;   // every TA output is a double
 }
 
 std::string show(const std::optional<ArgType>& v) {
