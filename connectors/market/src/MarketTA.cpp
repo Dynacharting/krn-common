@@ -366,6 +366,61 @@ TASlots::TASlots(const MarketConfig& cfg) {
   for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
 }
 
+// ENC-1905. How many of the newest ticks each output's value reads, by the
+// suite above (`computeSuite`; the lightweight path computes the same keys the
+// same way). A switch with no default, so a new slot fails to compile here
+// rather than going undeclared (cold forever).
+std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
+                                 std::size_t taHistoryMax) const {
+  const std::size_t H = taHistoryMax;
+  auto p = [](int v) { return static_cast<std::size_t>(std::max(0, v)); };
+  if (slot >= kFixed) {
+    // An SMA reads its last N ticks; an EMA is seeded from the oldest tick
+    // held, so it reads the whole window.
+    const std::size_t j = slot - kFixed;
+    return j < cfg.taSMA.size() ? p(cfg.taSMA[j]) : H;
+  }
+  switch (static_cast<Fixed>(slot)) {
+    case LastPrice:      return 1;
+    // The tick's own volume, but the suite emits it only from a two-tick
+    // window on (`n == 1` returns before it); the TA-off path emits it from
+    // one, where this is one trade early.
+    case Volume:
+    case PrevClose:      return 2;
+    case Rsi:            return p(cfg.taRSI) + 1;
+    case Momentum:
+    case Roc:            return p(cfg.taMomentum) + 1;
+    case Atr:            return p(cfg.taATR) + 1;
+    case VolumeAvg:      return p(cfg.taVolAvg);
+    case BollingerUpper:
+    case BollingerLower: return p(cfg.taBBands_n);
+    // The window's first tick, or every tick of it (`mean` and the EMAs that
+    // MACD runs are seeded from the oldest tick held).
+    case OpenPrice: case HighPrice: case LowPrice: case Mean: case Median:
+    case Vwap: case MacdLine: case MacdSignal: case MacdHistogram: case Obv:
+    case kFixed:         return H;
+    // The window's mean, emitted only once the Bollinger window is full.
+    case VolatilityRank: return std::max(H, p(cfg.taBBands_n));
+  }
+  return H;
+}
+
+std::vector<std::pair<std::string, std::uint64_t>>
+tickOutputWarmups(const MarketConfig& cfg, std::size_t taHistoryMax) {
+  const std::size_t H = std::max<std::size_t>(1, taHistoryMax);
+  const TASlots slots(cfg);
+  std::vector<std::pair<std::string, std::uint64_t>> out;
+  // Written from the tick alone (`setAt`): no earlier trade.
+  for (const char* k : {"bid", "ask", "spread", "timestamp"}) out.emplace_back(k, 0);
+  for (std::size_t i = 0; i < slots.names.size(); ++i) {
+    // The window is the newest min(k, H) ticks, this one included: it equals
+    // live's once that many minus one earlier trades were replayed.
+    const std::size_t k = std::clamp<std::size_t>(slots.windowTicks(i, cfg, H), 1, H);
+    out.emplace_back(slots.names[i], static_cast<std::uint64_t>(k - 1));
+  }
+  return out;
+}
+
 } // namespace market
 
 std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
@@ -440,39 +495,23 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
 // (`AtomicStore::declareRead`, which every `AtomicAccessor` makes at build),
 // or when a clock declared a lookback on it. Those are the only ways the
 // engine reads a stored key, so an output with none of them is computed for
-// no one and is skipped. Rebuilt on every trade from the engine's own state:
-// a reader that appears mid-stream is seen at the symbol's next trade. That
-// includes a `GroupSplit`/`SymbolSplit` child, built when its key's first
-// value arrives (after this trade's compute): a pull or lookback read in it
-// finds nothing for that first trade. Live only: the fill walk refuses a
-// lazily built node over any history node, `AtomicAccessor` and the clocks
-// included (krn Fillability `finish`, pinned by MarketTAReadSelectionTest).
-// The engine API this uses has no change signal; ENC-1900 adds one.
+// no one and is skipped. ENC-1905: `ComputeContext::isRead` (krn ENC-1900)
+// answers all three per key, and `compute` calls this only when the engine's
+// read-interest generation moved since the symbol's mask was derived (the
+// caller loads the generation first). A reader that appears mid-stream is
+// seen at the symbol's next trade. That includes a `GroupSplit`/`SymbolSplit`
+// child, built when its key's first value arrives (after this trade's
+// compute): a pull or lookback read in it finds nothing for that first trade.
+// Live only: the fill walk refuses a lazily built node over any history node,
+// `AtomicAccessor` and the clocks included (krn Fillability `finish`, pinned
+// by MarketTAReadSelectionTest).
 void MarketTickComputer::readMask(const std::string& symbol,
                                   const engine::ComputeContext& ctx,
                                   std::vector<char>& want) const {
   const auto& names = _slots.names;
   want.assign(names.size(), 0);
-  // The seal is read ONCE: sealed, the set is immutable and read in place
-  // (null: this symbol has none); unsealed, a snapshot, which stays correct
-  // if another ingress thread seals the set meanwhile.
-  const bool isSealed = ctx.store && ctx.store->readsSealed();
-  const std::unordered_set<std::string>* sealed =
-      isSealed ? ctx.store->sealedReadFieldsFor(symbol) : nullptr;
-  std::vector<std::pair<std::string, std::string>> reads;
-  if (ctx.store && !isSealed) reads = ctx.store->readKeys();
-  auto pulled = [&](const std::string& key) {
-    if (isSealed) return sealed && sealed->count(key) != 0;
-    // `readKeys` is sorted by (streamKey, field).
-    return std::binary_search(reads.begin(), reads.end(),
-                              std::pair<std::string, std::string>{symbol, key});
-  };
-  for (std::size_t i = 0; i < names.size(); ++i) {
-    const std::string& key = names[i];
-    bool read = pulled(key);
-    if (!read && ctx.dispatcher) read = !ctx.dispatcher->listenersFor(symbol, key).empty();
-    want[i] = read ? 1 : 0;
-  }
+  for (std::size_t i = 0; i < names.size(); ++i)
+    want[i] = ctx.isRead(symbol, names[i]) ? 1 : 0;
 }
 
 // The window of the tick at `i` is the `taHistoryMax` ticks ending at it, in
@@ -650,13 +689,23 @@ void MarketTickComputer::compute(const std::string& symbol,
   }
 
   // ENC-1896: compute only the outputs something reads (see `readMask`); a
-  // key a clock declared a lookback on is read by that clock.
-  readMask(symbol, ctx, s.want);
-  bool anyWanted = false;
-  for (std::size_t i = 0; i < s.want.size(); ++i) {
-    if (!s.want[i] && s.lookbackKeys.count(_slots.names[i])) s.want[i] = 1;
-    anyWanted = anyWanted || s.want[i];
+  // key a clock declared a lookback on is read by that clock. ENC-1905: the
+  // mask is re-derived only when the engine's read interest moved (the
+  // generation is loaded before any `isRead`, as krn's contract requires).
+  const std::uint64_t gen = ctx.readInterestGeneration();
+  if (s.wantStore != ctx.store || s.wantDisp != ctx.dispatcher || s.wantGen != gen) {
+    readMask(symbol, ctx, s.want);
+    s.anyWanted = false;
+    for (std::size_t i = 0; i < s.want.size(); ++i) {
+      if (!s.want[i] && s.lookbackKeys.count(_slots.names[i])) s.want[i] = 1;
+      s.anyWanted = s.anyWanted || s.want[i];
+    }
+    s.wantGen = gen;
+    s.wantStore = ctx.store;
+    s.wantDisp = ctx.dispatcher;
   }
+  const bool anyWanted = s.anyWanted;
+  const std::uint64_t ownGen = s.wantGen;
   auto isWanted = [this, &s](const std::string& key) {
     auto it = _slots.bySlotName.find(key);
     if (it == _slots.bySlotName.end()) return false;
@@ -791,7 +840,8 @@ void MarketTickComputer::compute(const std::string& symbol,
   // When TA is enabled we skip raw/FunctionMap names to avoid double-notify;
   // when disabled the lightweight path IS the only source, so notify those.
   //
-  // After each push the read set is read again. If the push built a reader
+  // After each push the read-interest generation is compared (ENC-1905: one
+  // load; the read set is re-read only when it moved). If the push built a reader
   // of a key not computed (see `ownWindow` above), the tick's outputs are
   // recomputed with it over the same window and the walk resumes just after
   // the key it pushed, in the suite's order — so every key after it is
@@ -799,6 +849,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // passed, as it was by the full suite.
   auto res = std::move(ownResults);
   std::vector<char> now;
+  std::uint64_t seenGen = ownGen;
   for (std::size_t i = 0; i < res.size(); ++i) {
     const std::string key = res[i].first;
     if (!pushed(key)) continue;
@@ -810,6 +861,9 @@ void MarketTickComputer::compute(const std::string& symbol,
     }, res[i].second);
     ctx.dispatcher->notifyListeners(symbol, key, v);
 
+    const std::uint64_t g = ctx.readInterestGeneration();
+    if (g == seenGen) continue;
+    seenGen = g;
     readMask(symbol, ctx, now);
     bool grew = false;
     for (std::size_t j = 0; j < now.size(); ++j)
