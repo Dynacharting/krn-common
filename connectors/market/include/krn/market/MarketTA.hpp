@@ -6,7 +6,11 @@
 #include <utility>
 #include <vector>
 
+#include <cstdint>
 #include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +40,14 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
     const market::MarketConfig& cfg = market::MarketConfig{}
 );
 
+// The same suite, without the store write: a pure function of `hist` (the
+// window, oldest first) and `cfg`. `computeAllAtomicValues` is this plus one
+// `setBatch` (ENC-1886).
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
+    const market::MarketConfig& cfg = market::MarketConfig{}
+);
+
 // Per-symbol TA event computer. Owned by the market connector; one instance
 // per dispatcher (state is not shared across dispatchers). The field-map
 // argument tells the computer which field names to read for trade price /
@@ -48,8 +60,36 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
 // D1 forbids a second implementation, and a record-shaped overload of the
 // extraction below would have been one — with the two free to drift, which is
 // precisely what would let a graph tell which ingress fed it.
+//
+// AS OF EVENT TIME (ENC-1886, after krn ENC-1843; chart-fill SPEC M6: a bar
+// reads each field as of its own last event time, so live equals the fill).
+// Every output for a tick is a function of the window of the last
+// `taHistoryMax` ticks ending at it, in EVENT-TIME order (equal times keep
+// their arrival order; an untimed tick joins the newest time) — exactly what
+// an event-time-ordered replay computes. So the computer keeps its ticks in
+// event-time order and writes each output as a version at its tick's time
+// (`ComputeContext::setVersions`). A LATE tick is inserted at its own time,
+// and the versions of every tick whose window it entered (itself and the next
+// `taHistoryMax - 1`) are recomputed and rewritten; a tick past that has the
+// same window as before. bid, ask, spread and timestamp come from the tick
+// alone and are written with `setAt`. Declared `FillDeclaration::asOfWrites`
+// (MarketConnector.cpp).
+//
+// What is kept, per symbol: the ticks at or after the store's retention
+// cutoff over this symbol's declared lookbacks, the newest one before it (the
+// version in force at the cutoff), and the `taHistoryMax - 1` before that
+// (its window). With no lookback declared, only the newest tick's window.
+// Older ticks are dropped. A version whose window would need a dropped tick
+// (a late tick below what was dropped) is not known, so it is not written —
+// refused, never approximated; the store answers that time as it answers any
+// time older than it keeps. Hard cap: `kMaxKeptTicks + taHistoryMax` ticks.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
+  // A safety cap on kept ticks per symbol beyond the window (an untimed
+  // stream, or one whose reader's floor never advances, never ages out). The
+  // store's own version cap (krn `kMaxAsOfVersions`) is the same size.
+  static constexpr std::size_t kMaxKeptTicks = 100'000;
+
   // Default field-map (NASDAQ-style names) for callers that don't have a
   // configured one — primarily test code.
   explicit MarketTickComputer(const util::Config& cfg,
@@ -66,11 +106,37 @@ public:
                engine::ComputeContext& ctx) override;
 
 private:
+  struct KeptTick {
+    std::int64_t timeNs { 0 };
+    TickEntry    entry  {};
+  };
+  // One symbol's ticks in event-time order. compute() may be entered
+  // concurrently (IEventComputer's contract): `mx` is held across the store
+  // writes too, so one symbol's versions land in order.
+  struct SymbolState {
+    std::mutex                      mx;
+    std::deque<KeptTick>            kept;
+    std::size_t                     dropped { 0 };   // ticks dropped from the front
+    std::int64_t                    droppedMaxNs { std::numeric_limits<std::int64_t>::min() };
+    std::unordered_set<std::string> written;         // keys ever written
+    // The merged retention of this symbol's declared lookbacks, re-read only
+    // when the store's lookback generation moves (floors are read live).
+    const AtomicStore*              retStore { nullptr };
+    std::uint64_t                   retGen { 0 };
+    AsOfRetention                   retention {};
+  };
+
+  // The outputs for the tick at `i`, or false when its window needs a
+  // dropped tick (not known).
+  bool resultsAt(const SymbolState& s, std::size_t i,
+                 std::vector<TickEntry>& window,
+                 std::vector<std::pair<std::string, ArgType>>& out) const;
+
   market::MarketConfig                               _ta;
   market::MarketFieldMap                             _fieldMap;
-  std::unordered_map<std::string, SymbolHistory>     _symbolHistories;
+  std::unordered_map<std::string, std::unique_ptr<SymbolState>> _symbols;
   std::unordered_set<std::string>                    _skipFields;
-  mutable std::shared_mutex                          _histMutex;
+  mutable std::shared_mutex                          _histMutex;   // guards _symbols
   std::size_t                                        _maxHistory;
   std::size_t                                        _maxSymbols;
 };

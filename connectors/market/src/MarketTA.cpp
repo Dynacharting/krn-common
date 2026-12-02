@@ -50,6 +50,16 @@ std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
     AtomicStore& store,
     const market::MarketConfig& cfg
 ) {
+    auto results = computeTAValues(hist, cfg);
+    // Single lock acquisition for all writes
+    if (!results.empty()) store.setBatch(symbol, results);
+    return results;
+}
+
+std::vector<std::pair<std::string, ArgType>> computeTAValues(
+    const std::vector<TickEntry>& hist,
+    const market::MarketConfig& cfg
+) {
     const size_t n = hist.size();
     if (n == 0) return {};
 
