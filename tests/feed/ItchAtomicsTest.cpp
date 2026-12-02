@@ -513,6 +513,12 @@ TEST(ItchAtomicsTest, OnlyAReadableDateFromThisConnectionAnchors) {
     a.translate(dateMsg(bad, 0));
     EXPECT_FALSE(dateOf(a)) << "malformed date '" << bad << "' kept the old anchor";
   }
+  // Years whose midnight does not fit int64 epoch ns are refused, not wrapped.
+  for (const char* bad : {"1969-12-31", "2262-04-12", "3200-06-01", "9999-12-31"}) {
+    a.translate(dateMsg("2021-03-15", 0));
+    a.translate(dateMsg(bad, 0));
+    EXPECT_FALSE(dateOf(a)) << "out-of-range date '" << bad << "' anchored";
+  }
   a.translate(dateMsg("2021-03-15", 0));
   a.translate(dateMsg("2021-03-16", 0, "Not/AZone"));
   EXPECT_FALSE(dateOf(a)) << "an unknown tz kept the old anchor";
@@ -529,6 +535,25 @@ TEST(ItchAtomicsTest, OnlyAReadableDateFromThisConnectionAnchors) {
   ASSERT_EQ(h.tap->snapshot().size(), 1u);
   EXPECT_EQ(h.tap->snapshot()[0].eventTimeNs, 0);
   EXPECT_FALSE(h.store.get("ROLL", "timestamp").has_value());
+}
+
+// 7g. A since-midnight `timestamp` that cannot be a time of day (25 h or more,
+//     e.g. epoch ns sent by mistake, or 2^64-1) dates nothing: 0, never a
+//     wrapped or far-future date. Just under 25 h is still dated.
+TEST(ItchAtomicsTest, ATimestampBeyondADayIsUnknown) {
+  const std::uint64_t cap = feed::ItchAdapter::kMaxSinceMidnightNs;
+  const auto tsOf = [](feed::ItchAdapter& a, std::uint64_t ts) -> std::uint64_t {
+    for (const auto& e : a.translate(addAsk(ts % 1000 + 1, ts)))
+      if (const auto* add = std::get_if<feed::ObAddEvent>(&e)) return add->tsNs;
+    ADD_FAILURE() << "no add for ts " << ts;
+    return 1;
+  };
+  feed::ItchAdapter a;
+  a.translate(dateMsg("2021-03-15", 0));
+  EXPECT_EQ(tsOf(a, cap - 1), kDays0315 * kDay + cap - 1);
+  for (std::uint64_t bad : {cap, 2 * kDay, std::uint64_t{1615766400000000000ULL},
+                            ~std::uint64_t{0}})
+    EXPECT_EQ(tsOf(a, bad), 0u) << "timestamp " << bad << " was dated";
 }
 
 // 7f. `tz` names the zone whose midnight the wire time counts from; with no

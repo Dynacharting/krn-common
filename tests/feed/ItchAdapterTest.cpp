@@ -635,7 +635,7 @@ namespace {
 
 constexpr uint64_t kSec      = 1'000'000'000ULL;
 
-// ENC-1817: the adapter reads no clock and the feed carries no date, so every
+// ENC-1817: the adapter reads no clock and no session date was sent here (ENC-1827), so every
 // order-flow event's epoch time is 0 = unknown (kNoTime) until ENC-1827.
 constexpr uint64_t kNoTime = 0;
 ItchAdapter flowAdapter() { return ItchAdapter{}; }

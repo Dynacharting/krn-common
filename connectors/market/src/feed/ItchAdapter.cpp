@@ -50,9 +50,16 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
     // The message's epoch time: session midnight + its since-midnight
     // `timestamp`, from the data alone. No date yet, or no `timestamp`, is 0 =
     // unknown; it is never taken from a clock (chart fill SPEC D-f).
+    // A `timestamp` that cannot be a time of day (a 25 h day at most, for a
+    // DST fall-back in a non-UTC zone) is unknown too, never a made-up date.
     msgTsNs_ = 0;
-    if (sessionMidnightNs_ && doc.HasMember("timestamp") && doc["timestamp"].IsUint64())
-        msgTsNs_ = *sessionMidnightNs_ + doc["timestamp"].GetUint64();
+    if (sessionMidnightNs_ && doc.HasMember("timestamp") && doc["timestamp"].IsUint64()) {
+        const uint64_t sinceMidnight = doc["timestamp"].GetUint64();
+        if (sinceMidnight < kMaxSinceMidnightNs)
+            msgTsNs_ = *sessionMidnightNs_ + sinceMidnight;
+        else
+            KRN_METRIC_HIT("feed_ws.itch_bad_timestamp");
+    }
 
     if      (type == "trade")               routeTrade(doc, out);
     else if (type == "add_order")           routeAddOrder(doc, out);
@@ -117,6 +124,9 @@ std::optional<uint64_t> ItchAdapter::midnightNs(const std::string& date,
     const int      y = std::stoi(date.substr(0, 4));
     const unsigned m = static_cast<unsigned>(std::stoi(date.substr(5, 2)));
     const unsigned d = static_cast<unsigned>(std::stoi(date.substr(8, 2)));
+    // Epoch ns in int64 spans 1970 to April 2262; outside it the conversion
+    // below would overflow into a plausible wrong date.
+    if (y < 1970 || y > 2261) return std::nullopt;
     const year_month_day ymd{year{y}, month{m}, day{d}};
     if (!ymd.ok()) return std::nullopt;
 
