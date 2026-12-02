@@ -39,56 +39,77 @@ ENC-1886". But `c71798b`'s parent is `7febb53` (ENC-1878, pin `70efc8a`), and
 `d405b8f` is two commits earlier. Both were measured. `d405b8f` answers the
 ticket as written. `7febb53` isolates ENC-1886 itself.
 
-## Where the time goes (the slowdown is at the 1.5× line, so it was profiled)
+## Where the time goes
+
+The ticket asks for a profile only above 1.5×. At 1.499× against `d405b8f` the
+trigger did not strictly fire, but the result sits on the line, so a profile
+was taken anyway.
 
 **Method.** A gprof profile (`-pg`) of `7febb53` and `c71798b`: Release, the
-same sources, 3 runs each, under the same lock and gate. Instrumented ticks/s
-were 37 548 before and 24 489 after, so the same ratio (1.53×). The seconds
-below are gprof's, summed over the 355 248 `MarketTickComputer::compute` calls
-(3 × 118 416).
+same sources, 3 runs each, no warm-up, under the same lock and gate.
+- Median instrumented ticks/s were 37 548 before and 24 489 after, the same
+  ratio (1.53×).
+- The seconds below are gprof's, summed over all three runs: 355 248
+  `MarketTickComputer::compute` calls (3 × 118 416).
+- **Caveat:** the first `7febb53` profile run was slow (3.97 s, against 3.07 s
+  and 3.15 s). That inflates the before baseline by about 9%, so the growth
+  below is somewhat understated. The split between hot spots is what matters
+  here.
 
 `compute`, including everything it calls, took 4.54 s before and 7.19 s after,
-2.65 s more (7.5 µs per tick under instrumentation). That growth splits into
-these hot spots, largest first:
+2.65 s more (7.5 µs per tick under instrumentation). Every figure below
+includes the callee's children, except where a store write is moved to hot
+spot 3. The growth splits as follows, largest first:
 
-1. **Building the window and running the TA suite: +1.75 s, about two-thirds
-   of the growth.**
-   - Before, this was `computeAllAtomicValues`' own time (3.63 s) plus copying
-     the history with `vector::assign` from the `deque` (0.38 s), 4.01 s in
-     all. Its 0.27 s store write is counted under hot spot 3.
-   - After, it is `MarketTickComputer::resultsAt` (4.46 s) plus the EMA helper
-     (1.23 s), 5.76 s in all, with no store write inside.
+1. **Building the window and running the TA suite: +1.66 s, 63% of the
+   growth.**
+   - Before: 4.10 s. That is `computeAllAtomicValues`' own time (3.63 s), plus
+     its children other than the store write (0.27 − 0.18 = 0.09 s), plus
+     copying the history with `vector::assign` from the `deque` (0.38 s).
+   - After: 5.76 s. That is `MarketTickComputer::resultsAt` with its children
+     (4.46 s self + 1.30 s), with no store write inside. The children include
+     1.23 s in the EMA helper.
    - The TA arithmetic did not change (`git diff 7febb53 c71798b`). What did:
      - `resultsAt` builds the window with one `push_back` per element, copying
        `kept[j].entry` out of a `deque<KeptTick>` into a new vector on every
        tick. That is up to 1000 elements of 40 bytes, read at a 48-byte stride.
-     - With `computeTAValues` split out, the compiler no longer inlines the EMA
-       helper: it is called 3 times per tick, once per `taEMA` period.
+     - With `computeTAValues` split out, the EMA helper is no longer inlined:
+       it is called 3 times per tick, once per `taEMA` period. Before, it ran
+       4 320 times in total, for 0 s.
    - About the EMA helper's name: gprof prints it as
-     `MarketTickComputer::eventType()`. gprof drops local (`t`) symbols and
-     charges their samples to the global symbol before them. The 1.23 s at
-     that name belongs to the next symbol in `nm -n`, which is
-     `computeTAValues::{lambda(unsigned long)#2}`, the EMA lambda.
-     `eventType()` itself is a 21-byte `string_view` return.
-2. **Assembling the versions per key: +0.63 s, about a quarter.** `compute`
-   fills an `unordered_map<string, Versions>` from scratch every tick. That is
-   about 56 string hashes and inserts per tick:
+     `MarketTickComputer::eventType()`. That is not the real callee.
+     - `eventType()` is a 21-byte `string_view` return at `0x40a710`.
+     - The next symbol in `nm -n`, at `0x40a730`, is
+       `computeTAValues::{lambda(unsigned long)#2}` (an `.isra` clone). In the
+       source, that lambda is `ema`.
+     - The profile has 1 069 794 calls (3.01 per tick), against the 3
+       configured EMA periods.
+     - So gprof did not list this clone and charged its samples to the symbol
+       at the address before it. We did not establish why it skipped this
+       symbol. It does list other local symbols (for example `runOnce`).
+2. **Assembling the versions per key: +0.63 s, 24%.** `compute` fills an
+   `unordered_map<string, Versions>` from scratch every tick. That is about 56
+   string hashes and inserts per tick:
    - `byKey.emplace`: 19.87 M calls, 0.31 s;
    - `byKey[key]`: 19.87 M calls, 0.18 s;
    - the string hash: 0.14 s.
 
    For an in-order tick this assembles exactly one version per key.
-3. **Writing to the store: +0.07 s, about 3%.**
-   - Before: `setBatchAt` (0.18 s, inside `computeAllAtomicValues`' 0.27 s
-     children) plus `AtomicStore::set` for bid/ask/spread/timestamp (0.05 s).
+3. **Writing to the store: +0.16 s, 6%.** It went from 0.23 s to 0.39 s:
+   - Before: `setBatchAt` (0.18 s) plus `AtomicStore::set` for
+     bid/ask/spread/timestamp (0.05 s).
    - After: `setDerivedAt` through `setVersions` (0.27 s) plus
      `ComputeContext::setAt` (0.12 s).
-   - `AtomicStore::slotForWrite` ran 12 775 971 times in both builds.
-   - So "about 25 store writes instead of one" is not where the cost is: the
-     number of slot writes did not change, and the extra locking is a small
-     part of the total.
-4. **`compute`'s own time: +0.13 s** (0.15 s → 0.28 s). This is the insert
+   - The field-map overload of `AtomicStore::slotForWrite` ran 12 775 971
+     times in both builds.
+   - After also makes 9 934 524 calls to the string overload from
+     `setDerivedAt`, each with one extra stream-key lookup. That costs about
+     0.01 s.
+   - So "about 25 store writes instead of one" is not where the cost is. The
+     extra locking and lookups are a small part of the total.
+4. **`compute`'s own time: +0.13 s, 5%** (0.15 s → 0.28 s). This is the insert
    into `kept`, two binary searches and the retention check.
+5. **Other small callees of `compute`: +0.07 s, 3%.**
 
 The ITCH adapter, the JSON parse and the order book cost the same in both
 builds (for example, `ItchAdapter::translate` ran 2 381 541 times in each).
@@ -100,11 +121,22 @@ order, and skip the per-key map for a single in-order version.
 ## How it was measured
 
 **Path.** `benchmarks/ItchReplayBench.cpp` (`bench_itch_replay`) runs, per
-frame, exactly what `WsFeedClient::handleMessage` runs below the socket:
+frame, what `WsFeedClient::handleMessage` runs below the socket:
 
 - `ItchAdapter::translate`, then `IngressApplier::apply`;
 - the order book, and `Dispatcher::onTick`;
 - `MarketTickComputer`, then `AtomicStore`.
+
+It differs from a running `krn_server` in four ways. All four are the same in
+every build, so they do not bias before against after, though absolute ticks/s
+may read slightly high:
+
+- No flow observer is registered. The live server registers the
+  FlowComponent, which does nothing while flow is disabled.
+- The metrics reporter thread is not started.
+- The computer is added with `addComputer` rather than resolved through
+  `EventComputerRegistry`.
+- The bench does one `std::set` insert per tick to count symbols.
 
 The store, thread pool and dispatcher are set up as krn's `Host` sets them up
 (`setCaps`, `threadPoolSize`). The computer is the one the `market.tick` factory
