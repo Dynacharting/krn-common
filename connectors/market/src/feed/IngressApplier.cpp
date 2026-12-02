@@ -161,7 +161,7 @@ void IngressApplier::injectTopOfBook(TickEvent& e) {
                           std::numeric_limits<double>::quiet_NaN(), alloc);
         }
     };
-    put(wantBid, "bid", tob.ask, kReportedBid);
+    put(wantBid, "bid", tob.bid, kReportedBid);
     put(wantAsk, "ask", tob.ask, kReportedAsk);
     if (seen != before) reported_[e.symbol] = seen;
 }
