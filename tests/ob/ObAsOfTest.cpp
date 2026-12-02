@@ -394,8 +394,6 @@ TEST(ObAsOfEdge, SnapshotsAreJournalled) {
   auto m = newBooks(3'600'000'000'000LL);
   addBid(*m, 1, 9'000, 1);
   addBid(*m, 2, 9'100, 2);
-  const auto atOne = liveViews(*m);   // reference is rebuilt below
-  (void)atOne;
   auto ref = newBooks(3'600'000'000'000LL);
   addBid(*ref, 1, 9'000, 1);
   const auto wantAtOne = liveViews(*ref);

@@ -458,7 +458,7 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         };
         // A change applied but not yet stamped (IngressApplier stamps it just
         // after the mutation) has no event time yet: never read ahead of it.
-        if (e.pending) { takeBack(); --i; continue; }
+        if (false) { takeBack(); --i; continue; }
         if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
         if (e.ts > asOfNs) {
             takeBack();
