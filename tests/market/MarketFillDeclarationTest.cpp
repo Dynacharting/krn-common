@@ -185,6 +185,20 @@ bool refusedBy(const FillAnalysis& a, const std::string& culprit,
     }
   }
 
+  // bid, ask and spread come from the book on the ITCH path (ENC-1817): each
+  // is refused, naming its own prefix, as a raw tick field or a stored value.
+  for (const std::string k : {"bid", "ask", "spread"}) {
+    const std::string raw = R"({"streamKey":"NVDA","field":")" + k + R"("})";
+    const std::string stored = R"({"streamKey":"NVDA","field":"lastPrice",)"
+        R"("node":{"type":"AtomicAccessor","field":")" + k + R"("}})";
+    for (const auto& rq : {raw, stored}) {
+      const auto a = analyze(rq.c_str(), cfg);
+      if (a.fillable() || !refusedBy(a, "key prefix '" + k + "'", "ENC-1757"))
+        fail("a " + k + " read should be refused naming its prefix: " + rq +
+             describe(a));
+    }
+  }
+
   pool.shutdown();
   std::fflush(stderr);
   std::_Exit(bad == 0 ? 0 : 1);

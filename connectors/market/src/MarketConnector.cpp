@@ -330,11 +330,21 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   auto marketCfg = _marketCfg;
   //
   // Fill declaration (ENC-1769; chart-fill SPEC §2.4 item 1, D-p): replayable.
-  // Its output is a function of the symbol's own records in order: no clock,
-  // and per-symbol state only. Depth: `taHistoryMax` records of the stream.
-  // The computer keeps the last taHistoryMax ticks and runs the TA suite over
-  // all of them (the EMA is seeded from the oldest one held, MarketTA.cpp), so
-  // its output matches live only once that many records have been replayed.
+  // Its TA output is a function of the symbol's own trade prices and volumes,
+  // in order, with no clock. Depth: `taHistoryMax` records of the stream. The
+  // computer keeps the last taHistoryMax ticks and runs the TA suite over all
+  // of them (the EMA is seeded from the oldest one held, MarketTA.cpp), so its
+  // output matches live only once that many records have been replayed.
+  //
+  // Known limit, not refused (ENC-1769 ruling): the computer admits at most
+  // `maxSymbols` symbols (default 10000) and drops any symbol first seen after
+  // that, so in live which symbols get TA depends on cross-symbol arrival
+  // order. A one-symbol fill always admits its symbol, so past that cap a fill
+  // can show TA values live never computed.
+  //
+  // The `bid`, `ask` and `spread` it also writes come from the order book on
+  // the ITCH path (IngressApplier::injectTopOfBook, ENC-1817). They are marked
+  // not replayable below, so the computer's declaration covers its TA output.
   reg.computers->registerFactory("tick", "market.tick",
     engine::EventComputerRegistry::Factory{
       [fieldMapShared, marketCfg](const util::Config& dispatcherCfg) {
@@ -343,11 +353,25 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
     engine::ComponentFillFn{[](const util::Config& c) {
       engine::HistoryDepth d;
       d.count = static_cast<std::uint64_t>(std::max(1, c.taHistoryMax));
-      // L1 source: trades (ENC-1865, D-i). It reads the trade ticks only,
-      // whether they come from the trades table or are derived from MBO
-      // executions (ENC-1768); it never reads the book.
+      // L1 source: trades (ENC-1865, D-i): trade ticks from the trades table
+      // or derived from MBO executions (ENC-1768).
       return engine::FillDeclaration::replayableWith(d).readingL1("trades");
     }});
+
+  // Fill declaration (ENC-1769 ruling; chart-fill SPEC §2.4 item 1, D-u):
+  // `bid`, `ask` and `spread` are NOT replayable. IngressApplier puts the
+  // reconstructed book's best bid/ask on every tick that lacks them (ENC-1817),
+  // and the tick computer stores bid, ask and their spread, so all three come
+  // from the book, which a replay starts empty until ENC-1757. A tree reading
+  // any of them, as a raw tick field or a stored value, is refused, never
+  // approximated. This also refuses a future source whose ticks carry the
+  // venue's own bid/ask; none exists today.
+  for (const char* key : {"bid", "ask", "spread"})
+    AtomicProviderRegistry::markNotReplayable(key,
+        "on the ITCH path it is the order book's top of book "
+        "(IngressApplier::injectTopOfBook), and the book is not rebuilt from "
+        "raw MBO on replay yet, so a replayed book starts empty and differs "
+        "from live (ENC-1757, chart-fill SPEC D-u)");
 
   // ENC-31: FeedServer + WsFeedClient construction is no longer the
   // connector's job. The engine driver (main.cpp) instantiates them via
