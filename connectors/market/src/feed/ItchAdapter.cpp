@@ -43,8 +43,23 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
     std::vector<FeedEvent> out;
     const std::string type = doc["type"].GetString();
 
-    // No session date is on the wire, so the message's epoch time is unknown
-    // (msgTsNs_ stays 0); it is never taken from a clock (ENC-1817, ENC-1827).
+    // ENC-1827: a dated system_event (re-)anchors the session first, so the
+    // session-start message is itself dated by its own date.
+    if (type == "system_event") routeSystemEvent(doc);
+
+    // The message's epoch time: session midnight + its since-midnight
+    // `timestamp`, from the data alone. No date yet, or no `timestamp`, is 0 =
+    // unknown; it is never taken from a clock (chart fill SPEC D-f).
+    // A `timestamp` that cannot be a time of day (a 25 h day at most, for a
+    // DST fall-back in a non-UTC zone) is unknown too, never a made-up date.
+    msgTsNs_ = 0;
+    if (sessionMidnightNs_ && doc.HasMember("timestamp") && doc["timestamp"].IsUint64()) {
+        const uint64_t sinceMidnight = doc["timestamp"].GetUint64();
+        if (sinceMidnight < kMaxSinceMidnightNs)
+            msgTsNs_ = *sessionMidnightNs_ + sinceMidnight;
+        else
+            KRN_METRIC_HIT("feed_ws.itch_bad_timestamp");
+    }
 
     if      (type == "trade")               routeTrade(doc, out);
     else if (type == "add_order")           routeAddOrder(doc, out);
@@ -54,7 +69,7 @@ std::vector<FeedEvent> ItchAdapter::translate(const std::string& rawMessage) {
     else if (type == "order_delete")        routeOrderDelete(doc, out);
     else if (type == "order_replace")       routeOrderReplace(doc, out);
     else if (type == "stock_directory")     routeStockDirectory(doc, out);
-    else if (type == "system_event")        routeSystemEvent(doc);
+    // system_event: handled above, before the message's time is computed.
     // stock_trading_action — future: halt/resume
 
     // M7: stamp an optional per-message wire sequence onto every order-book
@@ -94,6 +109,40 @@ bool ItchAdapter::isValidSessionTz(const std::string& name) {
     }
 }
 
+void ItchAdapter::onConnected() {
+    sessionMidnightNs_.reset();
+    msgTsNs_ = 0;
+}
+
+std::optional<uint64_t> ItchAdapter::midnightNs(const std::string& date,
+                                                const std::chrono::time_zone* tz) {
+    using namespace std::chrono;
+    // Strictly "YYYY-MM-DD".
+    if (date.size() != 10 || date[4] != '-' || date[7] != '-') return std::nullopt;
+    for (std::size_t i : {0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u})
+        if (date[i] < '0' || date[i] > '9') return std::nullopt;
+    const int      y = std::stoi(date.substr(0, 4));
+    const unsigned m = static_cast<unsigned>(std::stoi(date.substr(5, 2)));
+    const unsigned d = static_cast<unsigned>(std::stoi(date.substr(8, 2)));
+    // Epoch ns in int64 spans 1970 to April 2262; outside it the conversion
+    // below would overflow into a plausible wrong date.
+    if (y < 1970 || y > 2261) return std::nullopt;
+    const year_month_day ymd{year{y}, month{m}, day{d}};
+    if (!ymd.ok()) return std::nullopt;
+
+    sys_time<nanoseconds> midnight;
+    if (tz) {
+        // A midnight skipped by a DST change maps to the transition instant.
+        midnight = tz->to_sys(local_time<nanoseconds>{local_days{ymd}},
+                              choose::earliest);
+    } else {
+        midnight = sys_time<nanoseconds>{sys_days{ymd}};
+    }
+    const auto ns = midnight.time_since_epoch().count();
+    if (ns < 0) return std::nullopt;   // before 1970: not representable
+    return static_cast<uint64_t>(ns);
+}
+
 std::optional<uint64_t> ItchAdapter::parseMatchNumber(const rapidjson::Value& doc) {
     if (doc.HasMember("matchNumber") && doc["matchNumber"].IsUint64())
         return doc["matchNumber"].GetUint64();
@@ -107,7 +156,7 @@ double ItchAdapter::parsePrice(const rapidjson::Value& v) {
 }
 
 TickEvent ItchAdapter::makeTradeTickEvent(const std::string& symbol,
-                                           double price, uint64_t size) {
+                                           double price, uint64_t size) const {
     auto payload = std::make_shared<rapidjson::Document>();
     payload->SetObject();
     auto& a = payload->GetAllocator();
@@ -117,8 +166,9 @@ TickEvent ItchAdapter::makeTradeTickEvent(const std::string& symbol,
     payload->AddMember("volume", static_cast<double>(size), a);
 
     TickEvent te;
-    te.symbol  = symbol;
-    te.payload = std::move(payload);
+    te.symbol      = symbol;
+    te.payload     = std::move(payload);
+    te.timestampNs = msgTsNs_;   // 0 = no session date yet (ENC-1827)
     return te;
 }
 
@@ -417,7 +467,7 @@ void ItchAdapter::routeTrade(const rapidjson::Value& doc,
 }
 
 // ---------------------------------------------------------------------------
-// system_event — log only
+// system_event — log; a dated one (ENC-1826) anchors the session date
 // ---------------------------------------------------------------------------
 void ItchAdapter::routeSystemEvent(const rapidjson::Value& doc) {
     std::string code = "?";
@@ -427,6 +477,47 @@ void ItchAdapter::routeSystemEvent(const rapidjson::Value& doc) {
     krn::util::logger().log(krn::util::LogLevel::Info,
         "ItchAdapter.systemEvent",
         {{"eventCode", code}});
+
+    // Only a system_event carrying `date` dates the session; others (e.g. the
+    // burst "Q") leave the anchor as it is.
+    if (!doc.HasMember("date")) return;
+
+    // A dated message that cannot be read leaves the session undated rather
+    // than keeping the previous day's anchor: that would be a guess.
+    auto undate = [&](const std::string& why) {
+        sessionMidnightNs_.reset();
+        KRN_METRIC_HIT("feed_ws.itch_bad_session_date");
+        krn::util::logger().log(krn::util::LogLevel::Warn,
+            "ItchAdapter.sessionDate", {{"error", why}});
+    };
+    if (!doc["date"].IsString()) return undate("date is not a string");
+    const std::string date = doc["date"].GetString();
+
+    const std::chrono::time_zone* zone = tz_;   // absent tz = Options::sessionTz
+    std::string zoneName = tz_ ? std::string(tz_->name()) : "UTC";
+    if (doc.HasMember("tz")) {
+        if (!doc["tz"].IsString()) return undate("tz is not a string");
+        zoneName = doc["tz"].GetString();
+        if (zoneName == "UTC") {
+            zone = nullptr;
+        } else {
+            try {
+                zone = std::chrono::locate_zone(zoneName);
+            } catch (const std::exception&) {
+                return undate("unknown tz '" + zoneName + "'");
+            }
+        }
+    }
+
+    const auto midnight = midnightNs(date, zone);
+    if (!midnight) return undate("malformed date '" + date + "'");
+    sessionMidnightNs_ = *midnight;
+
+    KRN_METRIC_HIT("feed_ws.itch_session_date");
+    krn::util::logger().log(krn::util::LogLevel::Info,
+        "ItchAdapter.sessionDate",
+        {{"date", date}, {"tz", zoneName},
+         {"midnightNs", std::to_string(*midnight)}});
 }
 
 } // namespace krn::feed

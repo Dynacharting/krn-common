@@ -101,8 +101,11 @@ struct MarketFieldMap {
 > receive it as JSON `null`. A payload that already reports `bid` / `ask` is
 > left alone. `MarketTickComputer`
 > writes `bid` / `ask` / `spread` on presence, never on `> 0`: 0 is a price.
-> `timestamp` is not populated on the ITCH path: ITCH stamps nanoseconds since
-> midnight and the feed carries no date.
+> `timestamp` is the tick's event time (`Event::eventTimeNs`) when the ingress
+> supplied one, else `timestampField` from the payload. On the ITCH path it is
+> the feed's session date + the message's since-midnight time, and absent
+> until the feed has sent a date (ENC-1827; see `writing-adapters.md`, *ITCH
+> session date and time zone*).
 
 > **ENC-35:** this replaced the old engine-level `krn::SourceProfile` /
 > `Config::sourceProfile` member. The engine no longer knows about
@@ -271,9 +274,9 @@ Exercises every ITCH message type through `ItchAdapter::translate()`:
 - **order_delete** — removal, double-delete produces nothing
 - **order_replace** — delete old + add new, preserves side, unknown orig produces nothing
 - **trade** — ObTradeEvent + TickEvent, aggressor parsing, string price format ("185.2500")
-- **system_event** — logs only, no events emitted
+- **system_event** — emits no events; a dated one (ENC-1826) anchors the session date (ItchAtomicsTest 7–7f)
 - **Invalid input** — malformed JSON, missing type field, unknown type
-- **Order-flow fields** — `cause`, `tsNs` = 0 (unknown: no session date on the wire and no clock read, ENC-1817), `itch.sessionTz` validation, `matchNumber`, `restingOrderId`, `replacesOrderId` for every ITCH row; M4 eviction emits nothing; `order_executed_with_price` stays unrouted
+- **Order-flow fields** — `cause`, `tsNs` = 0 (unknown: no session date yet, and no clock read; dated tsNs in ItchAtomicsTest, ENC-1827), `itch.sessionTz` validation, `matchNumber`, `restingOrderId`, `replacesOrderId` for every ITCH row; M4 eviction emits nothing; `order_executed_with_price` stays unrouted
 - **Full lifecycle** — stateful test: directory → add → partial fill → partial cancel → replace → full fill → verify cleanup
 
 ### MarketFieldMapTest (`tests/connectors/MarketFieldMapTest.cpp`)

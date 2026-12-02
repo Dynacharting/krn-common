@@ -246,15 +246,41 @@ Any IANA name the tzdb resolves is accepted. An unknown one is logged as
 also reports it as `config.unclaimed_key`. Constructing the adapter directly
 with an unknown name throws `std::invalid_argument`.
 
-**No session date, so no epoch time (ENC-1817).** The `timestamp` is only a
-time of day, and no ITCH message carries the date it belongs to. The adapter
-reads no clock to guess one, so every emitted `tsNs` / `timestampNs` is `0`
-(unknown); the flow pipeline treats such events as untimed (a data gap that
-moves no operator's clock). The wall-clock anchoring that used to supply the
-date was removed under the no-wall-clock rule (chart fill SPEC D-f). ENC-1826
-puts the session date on feed-simulator's wire and ENC-1827 reads it, which
-restores epoch `tsNs` and populates the `timestamp` atomic from data alone.
-`sessionTz` is kept: it is the zone that date's midnight is counted in.
+**The session date comes from the data (ENC-1826, ENC-1827).** The ITCH
+`timestamp` is only a time of day. feed-simulator's JSON feed sends the date
+it belongs to on a session-start `system_event`, first on every subscribe and
+again at each UTC midnight:
+
+```json
+{"type":"system_event","eventCode":"O","stockLocate":0,"timestamp":13287284657891,"date":"2026-12-02","tz":"UTC"}
+```
+
+A `system_event` carrying `date` anchors the session at midnight of that date
+in `tz` (absent `tz` = `sessionTz`, so an explicit `tz` wins). Every later
+message's epoch time is that midnight + its own `timestamp`, until the next
+dated `system_event` re-anchors (the midnight rollover, where `timestamp`
+restarts near 0). That one value is every emitted `tsNs` and the trade tick's
+`timestampNs`; `IngressApplier` passes it on as `Event::eventTimeNs`, and
+`MarketTickComputer` stores it as the `timestamp` atomic (a decimal string:
+epoch ns exceeds 2^53). Other system events (the burst `Q`) carry no date and
+leave the anchor alone.
+
+Before a date arrives, the date is unknown and every `tsNs` / `timestampNs` is
+`0`: no `timestamp` atomic is written, and the flow pipeline treats the events
+as untimed. It is also unknown after a malformed `date` or an unknown `tz`
+(metric `feed_ws.itch_bad_session_date`; the previous day is never carried
+over) and after a reconnect until the new connection sends its own date. The
+adapter never reads a clock to guess one (chart fill SPEC D-f). A
+since-midnight `timestamp` of 25 h or more is not a time of day and is
+likewise unknown (metric `feed_ws.itch_bad_timestamp`), as is a date outside
+1970–2261, which epoch ns in int64 cannot hold.
+
+Known limit: `AtomicStore` cannot unset a key, so once a symbol's `timestamp`
+atomic is written, an undated tick later (after a reconnect, before the new
+connection's date, or after a bad date) leaves the previous value in place
+rather than removing it. The tick's own event time is 0 in that case. The binary
+feed's plain 12-byte `O` carries no date, so a binary ITCH source stays
+undated.
 
 Trades are reported to `OrderBookManager` for book analytics. If you also want TA indicators to fire on this trade, emit a `TickEvent` alongside it.
 

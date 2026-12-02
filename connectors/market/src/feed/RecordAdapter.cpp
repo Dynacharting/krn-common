@@ -16,7 +16,8 @@ namespace {
 
 // The live trade tick, field for field: ItchAdapter::makeTradeTickEvent
 // (`symbol`, `lastPrice`, `volume`), plus the event time the record has and
-// the live ITCH path does not yet (ENC-1817: no date on the wire).
+// the live ITCH path has only once the feed has sent its session date
+// (ENC-1827).
 TickEvent tradeTick(const std::string& symbol, double price, std::uint64_t size,
                     std::uint64_t tsNs) {
     auto payload = std::make_shared<rapidjson::Document>();
