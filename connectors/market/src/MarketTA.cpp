@@ -97,8 +97,7 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     }
 
     auto on = [want](std::size_t slot) { return !want || (*want)[slot] != 0; };
-    // SMA/EMA entries are named by their period; with no slot table the key
-    // is built the way it always was.
+    // SMA/EMA entries follow the fixed slots, in config order (TASlots).
     auto smaOn = [&](std::size_t j) { return on(S::kFixed + j); };
     auto emaOn = [&](std::size_t j) { return on(S::kFixed + cfg.taSMA.size() + j); };
 
