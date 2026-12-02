@@ -22,6 +22,10 @@ public:
     // ---- Tick-size configuration ----
     void   setTickSize(const std::string& symbol, double tickSize);
     double getTickSize(const std::string& symbol) const;
+    // The tick size the data set for `symbol` (a TickSize event: ITCH sets
+    // one per symbol), or nullopt while none has and `getTickSize` answers
+    // the default (ENC-1907: BookDepth refuses a declared tick that disagrees).
+    std::optional<double> dataTickSize(const std::string& symbol) const;
     Price  toTicks(const std::string& symbol, double px) const;
     double toDouble(const std::string& symbol, Price p) const;
 
