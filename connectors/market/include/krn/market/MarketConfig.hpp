@@ -68,6 +68,17 @@ struct MarketConfig {
   static constexpr int kMaxBookWarmupHours = 87'600;   // 10 years
   int bookWarmupHours = 240;
 
+  // book.asOfHistoryMinutes (ENC-1894, chart-fill SPEC M6, M3): how far back,
+  // in event time behind a symbol's newest book change, the `ob` provider
+  // keeps book history for its as-of lookup. A bar re-read as of a time older
+  // than that reads empty, never a newer book, so this must be at least the
+  // `latenessMs` of every BucketTime or window that reads `ob.*` (default:
+  // one bucket period). A bar read on time needs none of it: the history up
+  // to the newest change is always kept. Cost: one journal entry per book
+  // change in the span. Default 60; 1..kMaxBookAsOfHistoryMinutes.
+  static constexpr int kMaxBookAsOfHistoryMinutes = 44'640;   // 31 days
+  int bookAsOfHistoryMinutes = 60;
+
   // Every key loadFromFile() used, in file order (ENC-1596). krn_server passes
   // each to util::Config::markConsumed(), so the engine does not log it as
   // config.unclaimed_key (krn ENC-1595). A key it ignores is not listed.
