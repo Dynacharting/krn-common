@@ -366,6 +366,57 @@ TASlots::TASlots(const MarketConfig& cfg) {
   for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
 }
 
+// ENC-1905. How many of the newest ticks each output's value reads, by the
+// suite above (`computeSuite`; the lightweight path computes the same keys the
+// same way). A switch with no default, so a new slot fails to compile here
+// rather than going undeclared (cold forever).
+std::size_t TASlots::windowTicks(std::size_t slot, const MarketConfig& cfg,
+                                 std::size_t taHistoryMax) const {
+  const std::size_t H = taHistoryMax;
+  auto p = [](int v) { return static_cast<std::size_t>(std::max(0, v)); };
+  if (slot >= kFixed) {
+    // An SMA reads its last N ticks; an EMA is seeded from the oldest tick
+    // held, so it reads the whole window.
+    const std::size_t j = slot - kFixed;
+    return j < cfg.taSMA.size() ? p(cfg.taSMA[j]) : H;
+  }
+  switch (static_cast<Fixed>(slot)) {
+    case LastPrice:
+    case Volume:         return 1;
+    case PrevClose:      return 2;
+    case Rsi:            return p(cfg.taRSI) + 1;
+    case Momentum:
+    case Roc:            return p(cfg.taMomentum) + 1;
+    case Atr:            return p(cfg.taATR) + 1;
+    case VolumeAvg:      return p(cfg.taVolAvg);
+    case BollingerUpper:
+    case BollingerLower: return p(cfg.taBBands_n);
+    // The window's first tick, or every tick of it (`mean` and the EMAs that
+    // MACD runs are seeded from the oldest tick held).
+    case OpenPrice: case HighPrice: case LowPrice: case Mean: case Median:
+    case Vwap: case MacdLine: case MacdSignal: case MacdHistogram: case Obv:
+    case VolatilityRank:
+    case kFixed:         return H;
+  }
+  return H;
+}
+
+std::vector<std::pair<std::string, std::uint64_t>>
+tickOutputWarmups(const MarketConfig& cfg, std::size_t taHistoryMax) {
+  const std::size_t H = std::max<std::size_t>(1, taHistoryMax);
+  const TASlots slots(cfg);
+  std::vector<std::pair<std::string, std::uint64_t>> out;
+  // Written from the tick alone (`setAt`): no earlier trade.
+  for (const char* k : {"bid", "ask", "spread", "timestamp"}) out.emplace_back(k, 0);
+  for (std::size_t i = 0; i < slots.names.size(); ++i) {
+    // The window is the newest min(k, H) ticks, this one included: it equals
+    // live's once that many minus one earlier trades were replayed.
+    const std::size_t k = std::clamp<std::size_t>(slots.windowTicks(i, cfg, H), 1, H);
+    out.emplace_back(slots.names[i], static_cast<std::uint64_t>(k - 1));
+  }
+  return out;
+}
+
 } // namespace market
 
 std::vector<std::pair<std::string, ArgType>> computeAllAtomicValues(
