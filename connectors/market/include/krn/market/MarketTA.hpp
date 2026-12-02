@@ -120,8 +120,9 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // the key, a pull read declared on the store (`AtomicStore::declareRead`), or
 // a clock's lookback. That set is rebuilt from the engine on every trade, so
 // a fill, whose trees are built before its replay, writes exactly the values
-// it did before for every key it reads. Live, a key a NEW subscription reads
-// gets its first value at the symbol's next trade. An embedder that reads
+// it did before for every key it reads. Live, a key a NEW reader reads (a new
+// subscription, or a split child built on its key's first value) gets its
+// first value at the symbol's next trade. An embedder that reads
 // the store directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
