@@ -644,6 +644,29 @@ Cells runDepth(const std::vector<Ev>& events, bool asOf) {
 
 } // namespace
 
+
+namespace {
+[[noreturn]] void runPrunedRefire() {
+  const auto ordered = orderedEvents();
+  const auto live = arrivalOrder(ordered, {{20, 193}});
+  const Cells fill = runDepth(ordered, true);
+  const Cells liveC = runDepth(live, true);
+  int stale = 0, zero = 0;
+  for (const auto& [cell, rec] : liveC) {
+    if (rec.second.find("|bid=0|ask=0") != std::string::npos) { ++zero; continue; }
+    auto it = fill.find(cell);
+    if (it == fill.end()) { ++stale; std::fprintf(stderr, "STALE t=%lld p=%f %s\n", (long long)cell.first, cell.second, rec.second.c_str()); }
+    else if (it->second.second != rec.second) std::fprintf(stderr, "DIFF %s vs %s\n", rec.second.c_str(), it->second.second.c_str());
+  }
+  std::fprintf(stderr, "live=%zu fill=%zu stale=%d zero=%d\n", liveC.size(), fill.size(), stale, zero);
+  std::fflush(stderr);
+  std::_Exit(stale == 0 ? 0 : 1);
+}
+}
+TEST(ReviewScratchDeathTest, RefireAfterPrune) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(runPrunedRefire(), ::testing::ExitedWithCode(0), "");
+}
 // ACCEPTANCE (live = fill): with stragglers live equals the event-time-ordered
 // fill, cell for cell, byte for byte; the latest-state control differs.
 TEST(BookDepthLiveFillDeathTest, LiveWithStragglersEqualsTheFillByteForByte) {
