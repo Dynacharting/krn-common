@@ -246,6 +246,11 @@ TEST(MarketAsOfLateTick, NarrowRetentionStaysExactInsideIt) {
   auto ordered = makeTicks(400);
   auto delays = kDelays;
   delays[150] = 230;   // far older than the 80 s retention when it arrives
+  // and stragglers inside the compared range (the last 80 s)
+  delays[350] = 6;
+  delays[365] = 20;
+  delays[366] = 1;
+  delays[388] = 3;
   const auto live = withStragglers(ordered, delays);
   const std::int64_t spanMs = 80'000;
   Rig a(40, ta, true, keys, spanMs * kMsNs), b(40, ta, true, keys, spanMs * kMsNs);

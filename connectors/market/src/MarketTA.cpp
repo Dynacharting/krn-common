@@ -498,7 +498,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // about are written, one version per event time (the value after the last
   // tick at that time; equal times: the later arrival wins, as in replay).
   const std::size_t first = std::max(idx, vf);
-  const std::size_t last  = std::min(n - 1, idx);
+  const std::size_t last  = std::min(n - 1, idx + H - 1);
   using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
   std::vector<std::string> keyOrder;
   std::unordered_map<std::string, Versions> byKey;
