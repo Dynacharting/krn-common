@@ -172,11 +172,12 @@ live server writes the same lines.
 | 2 | c71798b | 03:07:08 | 1.65 | 2.99 | 7.20 |
 | 2 | d405b8f | 03:07:55 | 1.72 | 2.83 | 6.95 |
 | 3 | c71798b | 03:08:27 | 1.57 | 2.68 | 6.77 |
-| 3 | d405b8f | 03:09:14 | 1.30 | 2.33 | 6.30 |
-| 3 | 7febb53 | 03:09:45 | 1.31 | 2.20 | 6.13 |
+| 3 | d405b8f | 03:09:14 | 1.30 | 2.44 | 6.47 |
+| 3 | 7febb53 | 03:09:45 | 1.31 | 2.33 | 6.30 |
 
-The gate stayed shut for the first 22 minutes (1-minute load 7.7–11.2) before
-the first run. The profile runs started at 2.35 / 3.66 and 2.44 / 3.64
+The gate was shut from the first attempt (about 02:39) until 03:04:31, about
+25 minutes. It was shut first by the 1-minute load (11.19 at the first
+release) and last by the 5-minute load (1.45 / 4.19 at 03:03:31). The profile runs started at 2.35 / 3.66 and 2.44 / 3.64
 (`ENC-1888/profile/gate.log`).
 
 ## Files
