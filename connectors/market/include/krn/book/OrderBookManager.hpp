@@ -200,6 +200,8 @@ public:
     int64_t asOfRetentionNs() const { return asOfRetentionNs_; }
     // The symbol's history floor (0 while nothing has been dropped).
     int64_t asOfFloorNs(const std::string& symbol) const;
+    // How many changes the symbol's journal holds (observability, tests).
+    size_t asOfEntryCount(const std::string& symbol) const;
     DepthView buildDepthViewAsOf(const std::string& symbol, size_t levels, LadderView view,
                                  int64_t asOfNs) const;
     // bookReadable() as of event time T: with a clear anchor required, the
