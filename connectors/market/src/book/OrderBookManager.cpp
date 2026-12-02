@@ -108,7 +108,7 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
         std::lock_guard<std::mutex> lk(feedMx_);
         auto& st = feed_[symbol];
         st.epoch = newEpoch; st.stale = false; st.lastSeq = 0; st.anchored = true;
-        (void)tsNs; // MUTANT d
+        if (tsNs != 0) st.lastChangeTsNs = tsNs;
     }
     {
         // ob.meta.seq counts the deltas published since the Clear, so it is a
