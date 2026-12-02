@@ -37,6 +37,9 @@ public:
         // ENC-1757: an empty-book Clear (onClear) has been applied, so the
         // book holds every resting order the data has named since.
         bool     anchored = false;
+        // ENC-1894: the event time of the Clear that first anchored the book
+        // (0 for an untimed one). bookReadableAsOf reads it.
+        uint64_t anchorTsNs = 0;
     };
     bool onSeq(const std::string& symbol, uint64_t seq);      // returns true if you may apply the message
     // Record the event time of a change just applied to `symbol`'s book. The
@@ -170,6 +173,37 @@ public:
     // buildSnapshot in a chosen ladder view, with order counts (ENC-1741).
     DepthView buildDepthView(const std::string& symbol, size_t levels, LadderView view) const;
 
+    // ---------- As-of history (ENC-1894; chart-fill SPEC M6, D-u) ----------
+    //
+    // When on, every change to a book is journalled per symbol as the level
+    // changes it made (size and order count, both ladders) stamped with its
+    // event time: the time noteChangeTime() gives the mutation just made, an
+    // onClear()'s own time, or, for a change no time follows (a snapshot, an
+    // L2 summary from an untimed source), the symbol's last stamped time.
+    //
+    // buildDepthViewAsOf() answers the book AS OF event time T: the current
+    // book with every journalled change stamped later than T taken back out.
+    // The changes are additive, so the answer is the book built from the
+    // changes at times <= T only, whatever order they arrived in (no
+    // look-ahead, also for a late arrival).
+    //
+    // Retention is by event time, never the wall clock: a change is dropped
+    // once it is older than the symbol's newest stamped time minus
+    // `retentionNs`. The history floor is the newest time dropped; T below it
+    // cannot be answered, and buildDepthViewAsOf throws std::out_of_range
+    // rather than answer with a newer book. `retentionNs` <= 0 turns the
+    // history off (the default): nothing is journalled, and an as-of read
+    // throws std::logic_error. Set it before the first change.
+    void    setAsOfHistory(int64_t retentionNs);
+    int64_t asOfRetentionNs() const { return asOfRetentionNs_; }
+    // The symbol's history floor (0 while nothing has been dropped).
+    int64_t asOfFloorNs(const std::string& symbol) const;
+    DepthView buildDepthViewAsOf(const std::string& symbol, size_t levels, LadderView view,
+                                 int64_t asOfNs) const;
+    // bookReadable() as of event time T: with a clear anchor required, the
+    // book is readable as of T only once a Clear at a time <= T anchored it.
+    bool bookReadableAsOf(const std::string& symbol, int64_t asOfNs) const;
+
     // ---- Admin / Observability (D10) ----
     MetricsSnapshot getStats() const;                            // snapshot all counters
     bool assertInvariants(const std::string& symbol, std::string* whyNot = nullptr) const;
@@ -236,9 +270,44 @@ private:
     // stable across map rehash (std::mutex is non-movable).
     // `mutationSeq` is the symbol's mutation sequence (TobChange::mutationSeq),
     // guarded by `mu`.
+    // ENC-1894: the as-of journal (setAsOfHistory). One entry per change to
+    // the book, in arrival order; its level changes sit in `changes`, from
+    // absolute index `changeStart` (`changesBase` is changes.front()'s).
+    struct AsOfChange {
+        Price   price{};
+        int64_t dSize   = 0;
+        int64_t dOrders = 0;
+        Side    side = Side::Bid;
+        bool    aggregated = false;
+    };
+    struct AsOfEntry {
+        int64_t  ts = 0;          // event time of the change
+        int64_t  prefixMax = 0;   // max ts of this and every earlier entry
+        uint64_t changeStart = 0;
+        uint32_t nChanges = 0;
+        bool     pending = false; // awaiting noteChangeTime's stamp
+        // ob.meta as it stood just after this change.
+        uint64_t seq = 0;
+        uint32_t epoch = 0;
+        uint64_t lastChangeTsNs = 0;
+    };
+    struct AsOfJournal {
+        std::deque<AsOfEntry>  entries;
+        std::deque<AsOfChange> changes;
+        uint64_t changesBase = 0;
+        int64_t  newestTs = 0;    // max stamped time seen
+        int64_t  lastTs = 0;      // the last stamped time (an untimed change's)
+        int64_t  floorTs = 0;     // max ts dropped; 0 = nothing dropped
+        // ob.meta just after the newest dropped entry (before any entry: 0s).
+        uint64_t baseSeq = 0;
+        uint32_t baseEpoch = 0;
+        uint64_t baseLastChangeTsNs = 0;
+    };
+
     struct SymbolSlot {
         std::mutex mu;
         uint64_t   mutationSeq = 0;
+        AsOfJournal asOf;          // guarded by `mu`
     };
     mutable std::mutex symbolLocksMx_;
     mutable std::unordered_map<std::string, std::unique_ptr<SymbolSlot>> symbolLocks_;
@@ -265,6 +334,30 @@ private:
 
     // ENC-1757: setRequireClearAnchor (guarded by feedMx_).
     bool requireClearAnchor_ = false;
+
+    // ENC-1894: as-of history. Set once, before the first change.
+    int64_t asOfRetentionNs_ = 0;
+    bool asOfOn_() const { return asOfRetentionNs_ > 0; }
+    // Every level of both raw ladders of `b`, as (side, aggregated, price) ->
+    // state, for diffing a wholesale replacement (Clear, snapshot).
+    struct RawKey {
+        Side side; bool aggregated; int64_t ticks;
+        friend bool operator<(const RawKey& a, const RawKey& b) noexcept {
+            if (a.side != b.side) return a.side < b.side;
+            if (a.aggregated != b.aggregated) return a.aggregated < b.aggregated;
+            return a.ticks < b.ticks;
+        }
+    };
+    using RawBook = std::map<RawKey, OrderBook::RawLevel>;
+    static RawBook captureRaw_(const OrderBook& b);
+    // Append one entry (caller holds slot.mu). `tsNs` 0 = untimed: the entry
+    // takes the journal's last stamped time and stays `pending` until
+    // noteChangeTime stamps it.
+    void journal_(const std::string& symbol, SymbolSlot& slot,
+                  std::vector<AsOfChange>&& changes, int64_t tsNs, bool pending);
+    void trimAsOf_(AsOfJournal& j) const;
+    static void diffRaw_(const RawBook& before, const RawBook& after,
+                         std::vector<AsOfChange>& out);
 
 public:
     void setAllowNegativePrices(bool allow) { allowNegativePrices_ = allow; }
