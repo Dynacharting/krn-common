@@ -19,6 +19,7 @@
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
 #include "krn/market/MarketTA.hpp"
+#include "krn/market/BookDepth.hpp"
 #include "krn/market/BookProvider.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/book/OrderBookManager.hpp"
@@ -99,6 +100,16 @@ FlowConfigSlot& flowConfigSlot() {
   return s;
 }
 std::atomic<bool> gFlowNamespaceOurs{false};
+
+// ENC-1907: the book manager BookDepth nodes check their tick against.
+struct BookDepthSlot {
+  std::mutex                        mu;
+  std::shared_ptr<OrderBookManager> books;
+};
+BookDepthSlot& bookDepthSlot() {
+  static BookDepthSlot s;
+  return s;
+}
 
 void registerFlowNamespace(engine::ConfigNamespaceRegistry& ns,
                            std::shared_ptr<flow::FlowConfigSource> src) {
@@ -220,6 +231,20 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
     }});
   // ob.* is never pushed, so a Listener on it is refused (ENC-1575).
   AtomicProviderRegistry::markPipelineOnly("ob");
+
+  // ---- Book depth keyed by (time, price) (ENC-1907, BookDepth.hpp) ----
+  // Reads the book through the `ob` provider registered above. The node type
+  // is first-wins and process-wide, like the provider namespace is latest-
+  // wins: a node checks its declared tick against the book manager of the
+  // connector that registered most recently, the one behind `ob`.
+  {
+    std::lock_guard<std::mutex> lk(bookDepthSlot().mu);
+    bookDepthSlot().books = _obManager;
+  }
+  registerBookDepthNode([]() -> std::shared_ptr<const OrderBookManager> {
+    std::lock_guard<std::mutex> lk(bookDepthSlot().mu);
+    return bookDepthSlot().books;
+  });
 
   // ---- Order-flow component (ENC-1646, order-flow SPEC D1, D3, D7) ----
   // An IFlowObserver on every market ingress source's IngressApplier. Its
