@@ -62,7 +62,7 @@ constexpr const char* kBookNested = R"({"streamKey":"NVDA","field":"lastPrice",
 constexpr const char* kBookBars = R"({"streamKey":"NVDA","field":"lastPrice",
     "node":{"type":"BucketTime","ms":60000,
             "child":{"type":"AtomicAccessor","streamKey":"NVDA",
-                     "field":"ob.agg.level.bid.3.size"}}})";
+                     "field":"ob.level.bid.3.size.agg"}}})";
 
 int bad = 0;
 
