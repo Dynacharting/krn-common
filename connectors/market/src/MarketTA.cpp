@@ -943,7 +943,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   std::vector<char> only(_slots.names.size(), 0);
   std::uint64_t warmup = 0;
   for (std::size_t slot : ks->second) {
-    s.want[slot] = 1;
+
     only[slot] = 1;
     warmup = std::max(warmup, _slotWarmup[slot]);
   }
@@ -979,7 +979,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   for (std::size_t i = 0; i < n; ++i) {
     const bool lastOfTime = i + 1 == n || kept[i + 1].timeNs != kept[i].timeNs;
     const bool version = i >= vf && lastOfTime;
-    const bool scanWarm = !warmFrom;
+    const bool scanWarm = !warmFrom && !s.lateSeen;
     if (!version && !scanWarm) {
       if (i < vf) { i = vf - 1; continue; }   // nothing more before `vf`
       continue;
