@@ -1047,7 +1047,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
                              ": warm-up not met (cold)");
   }
-  return kept[*firstVersion].timeNs;
+  return std::max(kept[*firstVersion].timeNs, *warmFrom);
 }
 
 } // namespace krn
