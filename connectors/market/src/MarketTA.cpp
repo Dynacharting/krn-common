@@ -979,7 +979,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   for (std::size_t i = 0; i < n; ++i) {
     const bool lastOfTime = i + 1 == n || kept[i + 1].timeNs != kept[i].timeNs;
     const bool version = i >= vf && lastOfTime;
-    const bool scanWarm = !warmFrom && !s.lateSeen;
+    const bool scanWarm = !warmFrom;
     if (!version && !scanWarm) {
       if (i < vf) { i = vf - 1; continue; }   // nothing more before `vf`
       continue;
@@ -1024,7 +1024,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
                              ": warm-up not met (cold)");
   }
-  return std::numeric_limits<std::int64_t>::min();
+  return std::max(kept[*firstVersion].timeNs, *warmFrom);
 }
 
 } // namespace krn
