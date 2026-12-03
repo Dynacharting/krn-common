@@ -813,6 +813,7 @@ TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
     {100, 200, 300, 400, 500},
     {100, 200, 300, 400, 500, 150}};
   for (const auto& times : arrivals) {
+    const bool inOrder = std::is_sorted(times.begin(), times.end());
     auto feed = [&times](LateRig& r) {
       for (std::size_t i = 0; i < times.size(); ++i) r.tick(times[i], 10.0 + 1.5 * static_cast<double>(i));
     };
@@ -824,8 +825,12 @@ TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
     feed(all);
     for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
       EXPECT_EQ(late.warm(t), all.warm(t)) << t << " arrivals " << times.size();
-      EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t)))
-          << t << " arrivals " << times.size();
+      // Warm means exact. In order nothing was dropped, so every time is;
+      // with the late tick, the oldest kept tick was dropped and the windows
+      // that need it are not written (cold, never guessed).
+      if (late.warm(t) || inOrder)
+        EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t)))
+            << t << " arrivals " << times.size();
     }
     EXPECT_FALSE(all.warm(400));
     EXPECT_TRUE(all.warm(500));
