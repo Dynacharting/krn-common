@@ -1222,3 +1222,17 @@ TEST(ReviewScratch, InlineRecheck) {
     std::printf("INLINE later=%s sel=%zu full=%zu equal=%d\n", later.c_str(), got[0].size(), got[1].size(), got[0] == got[1]);
   }
 }
+
+TEST(ReviewScratch, PricelessBeforeAdmissionAlone) {
+  LateRig alone(5), co(5);
+  co.store.declareRead(kSym, "mean");
+  for (LateRig* r : {&alone, &co}) {
+    for (std::int64_t t : {10, 20, 30, 40, 50}) r->tick(t, std::nullopt);
+    r->tick(100, 10.0); r->tick(200, 11.0); r->tick(300, 12.0);
+  }
+  alone.store.declareRead(kSym, "mean");
+  std::printf("PB at300 alone=%d co=%d same=%d\n", alone.warm(300), co.warm(300),
+              sameValue(alone.store.get(kSym, "mean"), co.store.get(kSym, "mean")));
+  alone.tick(400, 13.0); co.tick(400, 13.0);
+  std::printf("PB at400 alone=%d co=%d\n", alone.warm(400), co.warm(400));
+}
