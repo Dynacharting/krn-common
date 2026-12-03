@@ -974,7 +974,7 @@ struct Ev { std::string sym; std::int64_t ms; std::optional<double> price; bool 
 std::vector<Out> runGen(const std::string& json, Reads reads, const std::vector<Ev>& evs,
                         int H = 40, std::vector<std::string> coJsons = {},
                         std::vector<std::string> allSyms = {"NVDA"},
-                        std::vector<Out>* coOut = nullptr) {
+                        std::vector<Out>* coOut = nullptr, bool preLookback = false) {
   OnlyMarketTick only(true);
   rapidjson::Document d;
   d.Parse(json.c_str());
@@ -986,6 +986,9 @@ std::vector<Out> runGen(const std::string& json, Reads reads, const std::vector<
   if (reads == Reads::All)
     for (const auto& s : allSyms)
       for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(s, k);
+  if (preLookback)
+    for (const auto& s : allSyms)
+      for (const auto& k : allKeys(market::MarketConfig{})) store.declareLookback(s, k, 1'000'000'000'000LL);
   tree::Deps deps;
   deps.store = &store;
   deps.dispatcher = &disp;
@@ -1125,5 +1128,16 @@ TEST(ReviewScratch, LatenessRefire) {
         cmp3("fillable=" + std::to_string(an.fillable()) + " d" + std::to_string(delays.begin()->first) + " " + key + " ms" + ms, full, alone, shared);
       }
     }
+  }
+}
+
+TEST(ReviewScratch, ClockTruth) {
+  auto evs = evsFrom(makeTicks(120), 30);
+  for (const std::string key : {"sma_20", "sma_5", "lastPrice"}) {
+    std::string json = R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":")" + key + R"("}}}})";
+    auto truth = runGen(json, Reads::All, evs, 40, {}, {"NVDA"}, nullptr, true);
+    auto full = runGen(json, Reads::All, evs);
+    auto alone = runGen(json, Reads::Selected, evs);
+    cmp3("truth-vs " + key + " (full slot=truth)", truth, alone, full);
   }
 }
