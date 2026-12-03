@@ -49,6 +49,23 @@ engine::EngineRegistries buildRegs(util::Config& cfg,
   };
 }
 
+// ENC-1921: `SyntheticConnector::registerWith` appends its computer to the
+// process-global EventComputerRegistry, where it stayed for the rest of the
+// binary. It declares no output list, so the fill walk takes it to write any
+// key, and since krn ENC-1920 it does not answer late reads: every later
+// fill analysis of a tree with a lazily built reader was refused because of
+// it. Each synthetic test puts the registry back as it found it.
+struct ComputerRegistryRestore {
+  engine::EventComputerRegistry::Table saved;
+  ComputerRegistryRestore() {
+    saved = engine::EventComputerRegistry::exchangeForTest({});
+    engine::EventComputerRegistry::exchangeForTest(saved);
+  }
+  ~ComputerRegistryRestore() { engine::EventComputerRegistry::exchangeForTest(saved); }
+  ComputerRegistryRestore(const ComputerRegistryRestore&) = delete;
+  ComputerRegistryRestore& operator=(const ComputerRegistryRestore&) = delete;
+};
+
 } // namespace
 
 // ===========================================================================
@@ -59,6 +76,7 @@ engine::EngineRegistries buildRegs(util::Config& cfg,
 // simply (re)arms the timer. Calling it twice must not throw and events must
 // still flow.
 TEST(ConnectorLifecycleRealTest, SyntheticDoubleStartDoesNotThrow) {
+  const ComputerRegistryRestore restore;
   AtomicStore store;
   rt::ThreadPool pool(1);
   Dispatcher dispatcher(&pool, &store);
@@ -88,6 +106,7 @@ TEST(ConnectorLifecycleRealTest, SyntheticDoubleStartDoesNotThrow) {
 // stop() is noexcept and idempotent: multiple calls are safe and quiesce the
 // timer (no further events after stop).
 TEST(ConnectorLifecycleRealTest, SyntheticStopIsIdempotentAndQuiesces) {
+  const ComputerRegistryRestore restore;
   AtomicStore store;
   rt::ThreadPool pool(1);
   Dispatcher dispatcher(&pool, &store);
@@ -120,6 +139,7 @@ TEST(ConnectorLifecycleRealTest, SyntheticStopIsIdempotentAndQuiesces) {
 // stop() before any start() is also a safe no-op (guarded by the null-timer
 // check), and stop() before registerWith must not crash.
 TEST(ConnectorLifecycleRealTest, SyntheticStopBeforeStartIsSafe) {
+  const ComputerRegistryRestore restore;
   synthetic::SyntheticConnector connector;            // never registered
   EXPECT_NO_THROW(connector.stop());                  // _timer == nullptr path
 
@@ -139,6 +159,7 @@ TEST(ConnectorLifecycleRealTest, SyntheticStopBeforeStartIsSafe) {
 
 // Re-startability: after a stop(), start() re-arms and events flow again.
 TEST(ConnectorLifecycleRealTest, SyntheticRestartAfterStop) {
+  const ComputerRegistryRestore restore;
   AtomicStore store;
   rt::ThreadPool pool(1);
   Dispatcher dispatcher(&pool, &store);

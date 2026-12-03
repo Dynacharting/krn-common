@@ -20,6 +20,7 @@
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "LegacyTASuite.hpp"
@@ -447,6 +448,12 @@ TEST(MarketTAReadSelection, ASealedReadSetSelectsTheSame) {
 }
 
 namespace {
+std::string refusals(const engine::FillAnalysis& a) {
+  std::string out;
+  for (const auto& r : a.refusals) out += "\n  refused: " + r.culprit + ": " + r.reason;
+  return out;
+}
+
 struct Sink final : INode {
   std::vector<double> out;
   void onValue(const StreamValue& sv) override {
@@ -495,9 +502,15 @@ std::vector<double> runTree(const std::string& json, bool preRead) {
 // Review finding (94b7717): a split child built DURING the computer's own
 // pushes. Head on one TA key, child listening to another: pool-less, the
 // head's push builds the child inline, and the full suite then pushed it the
-// keys after the head's in the suite's order, the same trade. The tree is
-// fillable, so the selection must do the same: it re-reads the read set
-// after each push and computes a newly read key for that tick.
+// keys after the head's in the suite's order, the same trade. The selection
+// must do the same: it re-reads the read set after each push and computes a
+// newly read key for that tick.
+//
+// ENC-1921: since krn ENC-1931 a push made inside the computer loops is
+// delivered after them, with the listener snapshot it had when made, so a
+// child it builds hears from the next trade's pushes on — with the selection
+// and with the full suite alike, which this still compares. The tree is
+// fillable because market.tick declares `answersLateReads` (krn ENC-1920).
 TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   const market::TASlots slots{market::MarketConfig{}};
   using S = market::TASlots;
@@ -514,7 +527,8 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
         R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json;
+    const auto a = engine::analyzeFill(d, cfg);
+    EXPECT_TRUE(a.fillable()) << json << refusals(a);
     const auto now = runTree(json, false);
     const auto old = runTree(json, true);
     ASSERT_GT(old.size(), 40u) << json;
@@ -524,40 +538,460 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   }
 }
 
-// THE ASSUMPTION THE FILL'S EXACTNESS RESTS ON. A GroupSplit/SymbolSplit
-// builds its child when the child's first value arrives, after that trade's
-// compute, so a pull or lookback read inside it is declared too late for
-// that trade (live only). The fill walk refuses such a tree: a lazily built
-// node over any history node, AtomicAccessor and the clocks included. If krn
-// ever accepts it, this test fails and MarketTickComputer's selection must
-// learn of reads before they happen (ENC-1900).
-TEST(MarketTAReadSelection, TheFillRefusesALazyChildThatPullsOrClocks) {
+// ---------- ENC-1921: a late-declared read is answered exactly ----------
+//
+// A GroupSplit/SymbolSplit builds its child when the child's first value
+// arrives, after that trade's compute, so a pull or lookback read inside it is
+// declared after the computer chose what to compute. krn ENC-1920 tells the
+// computer before that reader's first read (`IEventComputer::onLateRead`), and
+// MarketTickComputer writes the output then (ENC-1921). These tests replace
+// the canary TheFillRefusesALazyChildThatPullsOrClocks: the fill accepts the
+// tree, and its output is exactly the output with the indicator read all
+// along — for a split headed on a value the Dispatcher delivers, and for one
+// headed on a TA key (the computer's own push, delivered after the computer
+// loops since krn ENC-1931). Each has its control with the answer off.
+namespace {
+
+struct Out {
+  std::int64_t t { 0 };
+  double       v { 0.0 };
+  bool         warm { false };
+  bool operator==(const Out& o) const {
+    return t == o.t && warm == o.warm && std::memcmp(&v, &o.v, sizeof(double)) == 0;
+  }
+};
+
+struct OutSink final : INode {
+  std::vector<Out> out;
+  void onValue(const StreamValue& sv) override {
+    if (const double* d = std::get_if<double>(&sv.value))
+      out.push_back(Out{sv.eventTimeNs, *d, sv.warm});
+  }
+  void shutdown() noexcept override {}
+};
+
+// The fix switched off: the same computer, without the late-read answer (the
+// engine's default `onLateRead`, as before ENC-1921).
+struct WithoutLateReads final : engine::IEventComputer {
+  std::unique_ptr<engine::IEventComputer> inner;
+  explicit WithoutLateReads(std::unique_ptr<engine::IEventComputer> c) : inner(std::move(c)) {}
+  std::string_view eventType() const override { return inner->eventType(); }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    inner->compute(symbol, fields, ctx);
+  }
+};
+
+// While alive, the process's computer registry holds only the market
+// connector's own "tick" registration (the test bootstrap's: its factory and
+// fill declaration), its factory wrapped when `lateReads` is false and its
+// `answersLateReads` cleared when `declareLateReads` is false. Put back on
+// destruction.
+class OnlyMarketTick {
+public:
+  explicit OnlyMarketTick(bool lateReads, bool declareLateReads = true) {
+    using Reg = engine::EventComputerRegistry;
+    saved_ = Reg::exchangeForTest({});
+    Reg::Table mine;
+    for (const auto& e : saved_["tick"]) {
+      if (e.name != "market.tick") continue;
+      Reg::Entry entry = e;
+      if (!lateReads)
+        entry.factory = [f = e.factory](const util::Config& c) -> std::unique_ptr<engine::IEventComputer> {
+          return std::make_unique<WithoutLateReads>(f(c));
+        };
+      if (!declareLateReads)
+        entry.fill = [f = e.fill](const util::Config& c) {
+          auto d = f(c);
+          d.answersLateReads = false;
+          return d;
+        };
+      mine["tick"].push_back(std::move(entry));
+    }
+    found_ = mine["tick"].size();
+    Reg::exchangeForTest(std::move(mine));
+  }
+  ~OnlyMarketTick() { engine::EventComputerRegistry::exchangeForTest(std::move(saved_)); }
+  OnlyMarketTick(const OnlyMarketTick&) = delete;
+  OnlyMarketTick& operator=(const OnlyMarketTick&) = delete;
+  std::size_t found() const { return found_; }
+private:
+  engine::EventComputerRegistry::Table saved_;
+  std::size_t found_ { 0 };
+};
+
+enum class Reads {
+  Selected,   // only what the tree reads (the late reader is the only one)
+  CoReader,   // another request reads the same indicator from the start
+  All,        // every output read from the start: the full suite
+};
+
+constexpr std::size_t kLateTicks = 120;
+// The trade from which the feed carries the raw field "signal" (its price).
+// A split headed on it builds its child there, mid-stream, with sma_20
+// already flowing: the child's first read is the late one.
+constexpr std::size_t kSignalFrom = 30;
+
+// The tree on a pool-less Dispatcher (the fill replay's shape) whose tick
+// computer is the registry's market.tick, over `kLateTicks` trades.
+std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads,
+                         std::size_t signalFrom = kSignalFrom) {
+  OnlyMarketTick only(lateReads);
+  EXPECT_EQ(only.found(), 1u) << "the bootstrap's market.tick registration";
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
   util::Config cfg;
-  auto analyze = [&cfg](const std::string& json) {
+  cfg.taHistoryMax = 40;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  if (reads == Reads::All)
+    for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(kSym, k);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  std::vector<tree::BuiltChain> chains;
+  if (reads == Reads::CoReader) {
+    rapidjson::Document co;
+    co.Parse(R"({"streamKey":"NVDA","field":"sma_20"})");
+    chains.push_back(tree::buildForRequest(co, deps, std::make_shared<OutSink>()));
+  }
+  auto sink = std::make_shared<OutSink>();
+  chains.push_back(tree::buildForRequest(d, deps, sink));
+  const auto ticks = makeTicks(kLateTicks);
+  for (std::size_t i = 0; i < ticks.size(); ++i) {
+    const Tick& t = ticks[i];
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    p->AddMember("price", t.price, p->GetAllocator());
+    p->AddMember("volume", t.volume, p->GetAllocator());
+    if (i >= signalFrom) p->AddMember("signal", t.price, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& c : chains) {
+    for (auto& n : c.keepAlive) if (n) n->shutdown();
+    if (c.head) c.head->shutdown();
+  }
+  return sink->out;
+}
+
+std::vector<std::string> lateTrees() {
+  std::vector<std::string> out;
+  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
+    // A pulled child: reads sma_20 as each trade's price arrives.
+    out.push_back(R"({"streamKey":"NVDA","field":"signal","node":{"type":")" + split +
+                  R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
+    // A clocked child: the split under a bucketing clock, which re-reads
+    // sma_20 as of each bar's own last event time (a lookback).
+    out.push_back(R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,)"
+                  R"("child":{"type":")" + split +
+                  R"(","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}}})");
+  }
+  return out;
+}
+
+} // namespace
+
+namespace {
+// A split headed on a TA key: built inside the computer's own push of it.
+std::vector<std::string> midPushTrees() {
+  std::vector<std::string> out;
+  for (const std::string head : {"sma_5", "macd_line"})
+    for (const std::string split : {"GroupSplit", "SymbolSplit"})
+      out.push_back(R"({"streamKey":"NVDA","field":")" + head + R"(","node":{"type":")" + split +
+                    R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
+  return out;
+}
+
+bool refusedForLateReads(const engine::FillAnalysis& a) {
+  for (const auto& r : a.refusals)
+    if (r.culprit.find("market.tick") != std::string::npos &&
+        r.reason.find("answersLateReads") != std::string::npos)
+      return true;
+  return false;
+}
+} // namespace
+
+// The fill accepts every tree whose lazily built node reads a TA output, the
+// sma_5- and macd_line-headed shapes included, BECAUSE market.tick declares
+// `answersLateReads`: with the declaration stripped from the same
+// registration (the control), each is refused by that rule.
+TEST(MarketTALateRead, TheFillAcceptsALazyChildThatReadsATaOutput) {
+  auto trees = lateTrees();
+  for (const auto& t : midPushTrees()) trees.push_back(t);
+  for (const auto& json : trees) {
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_FALSE(d.HasParseError()) << json;
-    return engine::analyzeFill(d, cfg);
+    ASSERT_FALSE(d.HasParseError()) << json;
+    {
+      OnlyMarketTick declared(true);
+      const auto a = engine::analyzeFill(d, util::Config{});
+      EXPECT_TRUE(a.fillable()) << json << refusals(a);
+    }
+    {
+      OnlyMarketTick stripped(true, /*declareLateReads=*/false);
+      const auto a = engine::analyzeFill(d, util::Config{});
+      EXPECT_FALSE(a.fillable()) << json;
+      EXPECT_TRUE(refusedForLateReads(a)) << json << refusals(a);
+    }
+  }
+}
+
+// THE EXACT-MATCH TEST. A split headed on "signal" (a raw field the Dispatcher
+// delivers, first carried at trade 30) builds its child mid-stream, where krn
+// calls the hook before the child's first read. With only the tree reading
+// sma_20, its output is the output with every key read all along (the full
+// suite), element by element and bit for bit, warm bits included; and the
+// same with another request reading sma_20 from the start: 90 = 90 for the
+// pulled child, 17 = 17 for the clocked one.
+TEST(MarketTALateRead, ALateReadEqualsTheIndicatorReadAllAlong) {
+  for (const auto& json : lateTrees()) {
+    const bool clocked = json.find("BucketTime") != std::string::npos;
+    const auto full = runLate(json, Reads::All, true);
+    const auto alone = runLate(json, Reads::Selected, true);
+    const auto shared = runLate(json, Reads::CoReader, true);
+    EXPECT_EQ(full.size(), clocked ? 17u : 90u) << json;
+    EXPECT_EQ(alone.size(), full.size()) << json;
+    EXPECT_EQ(shared.size(), full.size()) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return o.warm; })) << json;
+  }
+}
+
+// The same, with the child built at trade 5, before sma_20's warm-up (19
+// earlier trades) is met: the answer's returned time and its cold path decide
+// the warm bits there, and they must be live's — cold, then warm from the
+// same trade as read all along. Values bit for bit as above.
+TEST(MarketTALateRead, ALateReadBeforeTheWarmUpIsColdExactlyAsLive) {
+  for (const auto& json : lateTrees()) {
+    const auto full = runLate(json, Reads::All, true, 5);
+    const auto alone = runLate(json, Reads::Selected, true, 5);
+    const auto shared = runLate(json, Reads::CoReader, true, 5);
+    ASSERT_FALSE(full.empty()) << json;
+    EXPECT_FALSE(full.front().warm) << json;
+    EXPECT_TRUE(full.back().warm) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+  }
+}
+
+namespace {
+// The registry's market.tick on a pool-less Dispatcher, driven tick by tick
+// with explicit event times and an optional price, for the answer's edges.
+struct LateRig {
+  OnlyMarketTick only { true };
+  AtomicStore store;
+  util::Config cfg;
+  std::unique_ptr<Dispatcher> disp;
+  explicit LateRig(int historyMax) {
+    cfg.taHistoryMax = historyMax;
+    disp = std::make_unique<Dispatcher>(nullptr, &store, cfg);
+  }
+  void tick(std::int64_t ns, std::optional<double> price) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    if (price) p->AddMember("price", *price, p->GetAllocator());
+    p->AddMember("volume", 1.0, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = ns;
+    disp->onTick(ev);
+  }
+  bool warm(std::int64_t ns) const { return disp->derivedWarmAt(kSym, "mean", ns); }
+};
+constexpr std::int64_t kSpan = 1'000'000;   // a lookback wider than every test
+} // namespace
+
+// The returned time, for a lookback declared once the warm-up is met inside
+// what is kept: warm from the same time as when the lookback was declared
+// from the start (live's first warm write), cold before it, and the same
+// values as of every time. In order (warm from the 5th trade, at 500), and
+// with a tick arriving late below that point (live's first warm write is
+// still at 500: the late tick, though at 150, came after it) — once with the
+// oldest tick dropped, and once with every tick kept (a lookback on another
+// key, `vwap`, keeps them), where the late tick's window is known and its
+// call is past the warm-up, yet live was not warm at 150.
+TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
+  struct Case { std::vector<std::int64_t> times; bool keepAll; };
+  const std::vector<Case> cases = {
+    {{100, 200, 300, 400, 500}, false},
+    {{100, 200, 300, 400, 500, 150}, false},
+    {{100, 200, 300, 400, 500, 150}, true}};
+  for (const auto& c : cases) {
+    const std::string at = " arrivals " + std::to_string(c.times.size()) +
+                           (c.keepAll ? " keepAll" : "");
+    const bool nothingDropped = c.keepAll || std::is_sorted(c.times.begin(), c.times.end());
+    auto feed = [&c](LateRig& r) {
+      for (std::size_t i = 0; i < c.times.size(); ++i)
+        r.tick(c.times[i], 10.0 + 1.5 * static_cast<double>(i));
+    };
+    LateRig late(5);
+    if (c.keepAll) late.store.declareLookback(kSym, "vwap", kSpan);
+    feed(late);
+    late.store.declareLookback(kSym, "mean", kSpan);
+    LateRig all(5);
+    if (c.keepAll) all.store.declareLookback(kSym, "vwap", kSpan);
+    all.store.declareLookback(kSym, "mean", kSpan);
+    feed(all);
+    for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
+      EXPECT_EQ(late.warm(t), all.warm(t)) << t << at;
+      // Warm means exact. With nothing dropped every time is; with the oldest
+      // tick dropped, the windows that need it are not written (cold, never
+      // guessed).
+      if (late.warm(t) || nothingDropped)
+        EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t)))
+            << t << at;
+    }
+    EXPECT_FALSE(all.warm(400)) << at;
+    EXPECT_TRUE(all.warm(500)) << at;
+    for (LateRig* r : {&late, &all}) {
+      r->store.withdrawLookback(kSym, "mean", kSpan);
+      if (c.keepAll) r->store.withdrawLookback(kSym, "vwap", kSpan);
+    }
+  }
+}
+
+// A clocked child's own order (second review): its pull read is declared
+// first (answered for the latest only, which makes the key read) and its
+// lookback right after. The lookback still gets every version it may read:
+// as of every time, the same values and warm bits as a lookback declared
+// from the start.
+TEST(MarketTALateRead, APullReadThenALookbackGetsEveryVersionTheLookbackReads) {
+  const std::vector<std::int64_t> times = {100, 200, 300, 400, 500};
+  auto feed = [&times](LateRig& r) {
+    for (std::size_t i = 0; i < times.size(); ++i)
+      r.tick(times[i], 10.0 + 1.5 * static_cast<double>(i));
   };
-  // Refused BY THE LAZY-BUILD RULE, named on the split node — not by
-  // anything else a malformed request could trip.
-  auto lazyRefused = [](const engine::FillAnalysis& a, const std::string& split) {
-    for (const auto& r : a.refusals)
-      if (r.culprit.find(split) != std::string::npos &&
-          r.reason.find("builds its children lazily") != std::string::npos)
-        return true;
-    return false;
+  LateRig late(5);
+  feed(late);
+  late.store.declareRead(kSym, "mean");
+  late.store.declareLookback(kSym, "mean", kSpan);
+  LateRig all(5);
+  all.store.declareRead(kSym, "mean");
+  all.store.declareLookback(kSym, "mean", kSpan);
+  feed(all);
+  for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
+    EXPECT_EQ(late.warm(t), all.warm(t)) << t;
+    EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t))) << t;
+  }
+  EXPECT_TRUE(late.store.getAsOf(kSym, "mean", 200).has_value());
+  late.store.withdrawLookback(kSym, "mean", kSpan);
+  all.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
+// Review finding 1: after a late tick, a trade with no price is not a write.
+// `mean` (taHistoryMax 5: warm-up 4) has had 4 priced trades (one late) and a
+// priceless one; read all along it was never written warm, so neither is the
+// answer — not warmed by counting the priceless call.
+TEST(MarketTALateRead, APricelessCallDoesNotWarmTheAnswerAfterALateTick) {
+  auto feed = [](LateRig& r) {
+    r.tick(100, 10.0);
+    r.tick(200, 11.0);
+    r.tick(300, 12.0);
+    r.tick(50, 9.0);         // late
+    r.tick(400, std::nullopt);
   };
-  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
-    const std::string pull = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
-        split + R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
-    const auto a = analyze(pull);
-    EXPECT_FALSE(a.fillable()) << pull;
-    EXPECT_TRUE(lazyRefused(a, split)) << pull;
-    const std::string clock = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
-        split + R"(","child":{"type":"TumblingWindow","periodMs":60000}}})";
-    const auto b = analyze(clock);
-    EXPECT_FALSE(b.fillable()) << clock;
-    EXPECT_TRUE(lazyRefused(b, split)) << clock;
+  LateRig late(5);
+  feed(late);
+  late.store.declareRead(kSym, "mean");
+  LateRig all(5);
+  all.store.declareRead(kSym, "mean");
+  feed(all);
+  for (std::int64_t t : {50, 100, 200, 300, 400}) {
+    EXPECT_FALSE(all.warm(t)) << t;
+    EXPECT_FALSE(late.warm(t)) << t;
+  }
+  EXPECT_TRUE(sameValue(late.store.get(kSym, "mean"), all.store.get(kSym, "mean")));
+}
+
+// Review finding 2: one request's late read never changes what another reads.
+// `mean` is read from the start; priceless trades before the symbol's first
+// price count toward the engine's warm-up but not the computer's. Another
+// request's lookback on the key must leave the co-reader's warmth as it was.
+TEST(MarketTALateRead, ALateReadOfAKeyAlreadyReadLeavesItsWarmthAlone) {
+  LateRig r(5);
+  r.store.declareRead(kSym, "mean");
+  for (std::int64_t t : {10, 20, 30, 40, 50}) r.tick(t, std::nullopt);
+  r.tick(100, 10.0);
+  r.tick(200, 11.0);
+  r.tick(300, 12.0);
+  const bool before = r.warm(300);
+  ASSERT_TRUE(before);   // the engine's count: 7 earlier records
+  r.store.declareLookback(kSym, "mean", kSpan);
+  EXPECT_EQ(r.warm(300), before);
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
+// Review finding 3: a key read, then unread, then read again with a lookback.
+// The store may still hold versions from before it went unread, under the
+// key's old warmth; the answer cannot recompute the dropped span, so the key
+// is cold until a compute's warm write, never warm over a stale value.
+TEST(MarketTALateRead, AKeyReadAgainAfterAnUnreadSpanIsColdUntilItsNextWrite) {
+  LateRig r(5);
+  auto rec = std::make_shared<Recorder>();
+  r.disp->registerListener(kSym, "mean", rec);
+  std::int64_t t = 0;
+  for (int i = 1; i <= 10; ++i) r.tick(t = 100 * i, 10.0 + i);
+  ASSERT_TRUE(r.warm(t));
+  r.disp->unregisterListener(kSym, "mean", rec);
+  for (int i = 11; i <= 30; ++i) r.tick(t = 100 * i, 10.0 + 3 * i);
+  r.store.declareLookback(kSym, "mean", kSpan);
+  for (std::int64_t at : {1500, 2500, 2900, 3000}) EXPECT_FALSE(r.warm(at)) << at;
+  r.tick(3100, 200.0);
+  EXPECT_TRUE(r.warm(3100));
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
+// THE CONTROL, for each tree above. The same run with the answer switched off
+// misses the child's first read: one value fewer alone than read all along
+// (89 against 90, 16 against 17), while a co-reader hides it — the co-tenancy
+// dependence the answer removes.
+TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
+  for (const auto& json : lateTrees()) {
+    const auto full = runLate(json, Reads::All, false);
+    const auto alone = runLate(json, Reads::Selected, false);
+    const auto shared = runLate(json, Reads::CoReader, false);
+    EXPECT_EQ(alone.size() + 1, full.size()) << json;
+    EXPECT_TRUE(shared == full) << json;
+  }
+}
+
+// THE TICKET'S ORIGINAL SHAPES (ENC-1913's measurement): a split headed on a
+// TA key, so its child is built by the computer's own push of that key, and
+// the child pulls sma_20. krn ENC-1931 delivers that push after the computer
+// loops, so the hook answers before the child's first read: alone, read all
+// along and with a co-reader, 119 = 119 = 119, bit for bit, warm bits
+// included.
+TEST(MarketTALateRead, AChildBuiltByTheComputersOwnPushEqualsTheIndicatorReadAllAlong) {
+  for (const auto& json : midPushTrees()) {
+    const auto full = runLate(json, Reads::All, true);
+    const auto alone = runLate(json, Reads::Selected, true);
+    const auto shared = runLate(json, Reads::CoReader, true);
+    EXPECT_EQ(full.size(), 119u) << json;
+    EXPECT_EQ(alone.size(), full.size()) << json;
+    EXPECT_EQ(shared.size(), full.size()) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return o.warm; })) << json;
+  }
+}
+
+// ITS CONTROL: the answer switched off, the lone child misses its first read
+// (118 against 119) and a co-reader hides it.
+TEST(MarketTALateRead, ControlWithoutTheAnswerAChildBuiltByAPushMissesItsFirstRead) {
+  for (const auto& json : midPushTrees()) {
+    const auto full = runLate(json, Reads::All, false);
+    const auto alone = runLate(json, Reads::Selected, false);
+    const auto shared = runLate(json, Reads::CoReader, false);
+    EXPECT_EQ(alone.size() + 1, full.size()) << json;
+    EXPECT_TRUE(shared == full) << json;
   }
 }

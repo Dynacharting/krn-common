@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 
@@ -478,6 +479,19 @@ void initSkipFields(std::unordered_set<std::string>& dst) {
     dst.insert(name);
   });
 }
+
+// ENC-1921: each slot's declared warm-up, exactly as `tickOutputWarmups`
+// declares it to the engine (one formula, so the two cannot drift).
+std::vector<std::uint64_t> slotWarmups(const market::TASlots& slots,
+                                       const market::MarketConfig& cfg,
+                                       std::size_t taHistoryMax) {
+  const std::size_t H = std::max<std::size_t>(1, taHistoryMax);
+  std::unordered_map<std::string, std::uint64_t> byKey;
+  for (const auto& [key, count] : market::tickOutputWarmups(cfg, H)) byKey[key] = count;
+  std::vector<std::uint64_t> out(slots.names.size(), 0);
+  for (std::size_t i = 0; i < slots.names.size(); ++i) out[i] = byKey.at(slots.names[i]);
+  return out;
+}
 } // namespace
 
 MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketConfig ta)
@@ -486,6 +500,7 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketCo
   , _fieldMap()  // default field-map (NASDAQ-style names)
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
+  , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
 }
@@ -498,6 +513,7 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   , _fieldMap(std::move(fieldMap))
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
+  , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
 }
@@ -512,12 +528,10 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
 // answers all three per key, and `compute` calls this only when the engine's
 // read-interest generation moved since the symbol's mask was derived (the
 // caller loads the generation first). A reader that appears mid-stream is
-// seen at the symbol's next trade. That includes a `GroupSplit`/`SymbolSplit`
-// child, built when its key's first value arrives (after this trade's
-// compute): a pull or lookback read in it finds nothing for that first trade.
-// Live only: the fill walk refuses a lazily built node over any history node,
-// `AtomicAccessor` and the clocks included (krn Fillability `finish`, pinned
-// by MarketTAReadSelectionTest).
+// seen at the symbol's next trade — unless the engine tells the computer
+// first (`onLateRead`, ENC-1921): a `GroupSplit`/`SymbolSplit` child built
+// when its key's first value arrives (after this trade's compute) has the
+// output it pulls or clocks written for it before its first read.
 void MarketTickComputer::readMask(const std::string& symbol,
                                   const engine::ComputeContext& ctx,
                                   std::vector<char>& want) const {
@@ -534,12 +548,13 @@ void MarketTickComputer::readMask(const std::string& symbol,
 // event-time order (a dropped tick at an equal time arrived first), so a
 // window starting at or after `droppedMaxNs` holds exactly the right ticks.
 bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
-                                   std::vector<std::pair<std::string, ArgType>>& out) const {
+                                   std::vector<std::pair<std::string, ArgType>>& out,
+                                   const std::vector<char>& want) const {
   out.clear();
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
   if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, s.want);
+  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, want);
   return true;
 }
 
@@ -600,7 +615,15 @@ void MarketTickComputer::compute(const std::string& symbol,
       break;
     }
   }
-  if (!hasPrice) return;
+  if (!hasPrice) {
+    // ENC-1921: still one of the symbol's records (the engine counts it
+    // toward every output's warm-up), so an admitted symbol counts it too.
+    if (SymbolState* st = findSymbol(symbol)) {
+      std::lock_guard<std::mutex> lk(st->mx);
+      ++st->calls;
+    }
+    return;
+  }
 
   // Extract optional volume / bid / ask / timestamp.
   double volume = 0.0;
@@ -631,12 +654,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // written below. A brand-new symbol that exceeds _maxSymbols is dropped
   // outright so it cannot leak bid/ask/spread/timestamp atomics into the store
   // (which would grow AtomicStore unboundedly despite the cap).
-  SymbolState* statePtr = nullptr;
-  {
-    std::shared_lock<std::shared_mutex> rlock(_histMutex);
-    auto it = _symbols.find(symbol);
-    if (it != _symbols.end()) statePtr = it->second.get();
-  }
+  SymbolState* statePtr = findSymbol(symbol);
   if (!statePtr) {
     std::unique_lock<std::shared_mutex> lock(_histMutex);
     auto it = _symbols.find(symbol);
@@ -648,6 +666,8 @@ void MarketTickComputer::compute(const std::string& symbol,
   }
   SymbolState& s = *statePtr;
   std::unique_lock<std::mutex> symLock(s.mx);
+  const std::uint64_t call = s.calls++;
+  s.lastPricedCall = call;   // ENC-1921
 
   // Symbol admitted — now safe to publish the base atomics. Each is a value
   // of this tick alone, so it is written at this tick's event time.
@@ -666,7 +686,8 @@ void MarketTickComputer::compute(const std::string& symbol,
       [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
   const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
   std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
-  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
+  if (pos != kept.end()) s.lateSeen = true;   // ENC-1921
+  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}, call});
   if (newTime) ++s.times;
   const std::size_t H = _maxHistory;
   // Within one event time only the last H ticks can ever enter a window: a
@@ -888,6 +909,151 @@ void MarketTickComputer::compute(const std::string& symbol,
     res = std::move(wider);
     i = at;   // resume after it (the loop's ++i)
   }
+}
+
+MarketTickComputer::SymbolState*
+MarketTickComputer::findSymbol(const std::string& symbol) const {
+  std::shared_lock<std::shared_mutex> rlock(_histMutex);
+  auto it = _symbols.find(symbol);
+  return it == _symbols.end() ? nullptr : it->second.get();
+}
+
+// ENC-1921 (krn ENC-1920). See the header. Every value written here is one
+// `resultsAt` computes over the same kept window `compute` would have used,
+// so it is bit for bit the full suite's; what cannot be known is not written,
+// and the returned time keeps the engine from calling it warm.
+std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRead& read,
+                                                           engine::ComputeContext& ctx) {
+  if (!ctx.store) return std::nullopt;
+  const auto ks = _slots.bySlotName.find(read.field);
+  if (ks == _slots.bySlotName.end()) return std::nullopt;   // not a selected output
+  SymbolState* sp = findSymbol(read.streamKey);
+  if (!sp) return std::nullopt;   // never admitted: nothing written, nothing to write
+  SymbolState& s = *sp;
+  std::lock_guard<std::mutex> lk(s.mx);
+  const auto& kept = s.kept;
+  const std::size_t n = kept.size();
+  if (n == 0) return std::nullopt;
+
+  // Already read (by another request, or by this one's earlier answer, on
+  // this store and dispatcher) and written: its warmth is what its writes
+  // earned, and is left alone — a throw would reset it under that other
+  // reader (review finding, ENC-1921). Its versions are still written back
+  // to this reader's horizon: a clocked child declares its pull read first
+  // (answered for the latest only) and its lookback right after, and the
+  // lookback must find the versions it may read (second review, ENC-1921).
+  const bool sameSource = s.wantStore == ctx.store && s.wantDisp == ctx.dispatcher;
+  bool wasWanted = sameSource && !s.want.empty();
+  for (std::size_t slot : ks->second) wasWanted = wasWanted && s.want[slot];
+  const bool keepWarmth = wasWanted && s.written.count(read.field) > 0;
+  // Written once and unread since: the store may hold its stale versions over
+  // the times it was not computed, which this answer cannot all rewrite (their
+  // windows may be dropped), and the engine keeps the key's old warmth. So
+  // the answer below is written and then reported cold (see the end).
+  const bool staleWritten = !wasWanted && s.written.count(read.field) > 0;
+
+  // Read from now on, as if all along. The generation is loaded first (the
+  // isRead contract); the key's own slots are set whether or not the new
+  // read is visible in the mask yet — it is declared, and a later change to
+  // it moves the generation and re-derives the mask.
+  const std::uint64_t gen = ctx.readInterestGeneration();
+  readMask(read.streamKey, ctx, s.want);
+  std::vector<char> only(_slots.names.size(), 0);
+  std::uint64_t warmup = 0;
+  for (std::size_t slot : ks->second) {
+    s.want[slot] = 1;
+    only[slot] = 1;
+    warmup = std::max(warmup, _slotWarmup[slot]);
+  }
+  s.anyWanted = true;
+  s.wantGen = gen;
+  s.wantStore = ctx.store;
+  s.wantDisp = ctx.dispatcher;
+
+  // `vf`: the version in force at the oldest time the reader can ask about
+  // (the newest tick before it), as `compute` takes it for a cutoff.
+  const std::int64_t from = read.fromNs();
+  std::size_t vf = 0;
+  if (from != std::numeric_limits<std::int64_t>::min()) {
+    const auto c = std::lower_bound(kept.begin(), kept.end(), from,
+        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
+    const auto ci = static_cast<std::size_t>(c - kept.begin());
+    vf = ci > 0 ? ci - 1 : 0;
+  }
+
+  // One pass, oldest first. Versions: every event time from `vf` on (one per
+  // time, after its last tick), each whose window is known. Warmth: live's
+  // first warm write was the first call at or past the key's warm-up count
+  // that wrote it, and a key once produced is written by every later call;
+  // in event-time order the kept ticks are in call order, so that is the
+  // first kept tick j with call >= warm-up at or after one producing the key.
+  // Starting at the oldest KNOWN window can only find it later (colder).
+  using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
+  Versions vs;
+  std::optional<std::size_t> firstVersion;
+  bool produced = false;
+  std::optional<std::int64_t> warmFrom;
+  std::vector<std::pair<std::string, ArgType>> res;
+  for (std::size_t i = 0; i < n; ++i) {
+    const bool lastOfTime = i + 1 == n || kept[i + 1].timeNs != kept[i].timeNs;
+    const bool version = i >= vf && lastOfTime;
+    const bool scanWarm = !warmFrom && !s.lateSeen;
+    if (!version && !scanWarm) {
+      if (i < vf) { i = vf - 1; continue; }   // nothing more before `vf`
+      continue;
+    }
+    if (!resultsAt(s, i, res, only)) continue;   // window not known
+    std::optional<ArgType> val;
+    for (auto& kv : res)
+      if (kv.first == read.field) { val = std::move(kv.second); break; }
+    produced = produced || val.has_value();
+    if (scanWarm && produced && kept[i].call >= warmup) warmFrom = kept[i].timeNs;
+    if (version) {
+      if (!firstVersion) firstVersion = i;
+      vs.emplace_back(kept[i].timeNs, std::move(val));
+    }
+  }
+  // A tick arrived late: arrival order is not event-time order, so live's
+  // first warm write cannot be placed. Its time was at most the newest time
+  // seen when it was made, so only the newest is called warm (colder, never
+  // warmer), once some PRICED call past the warm-up could have written the
+  // key (a call with no price writes nothing; review finding, ENC-1921).
+  if (s.lateSeen && produced && s.lastPricedCall >= warmup)
+    warmFrom = kept.back().timeNs;
+
+  if (!firstVersion) {
+    // No window from the reader's oldest time on is known (every one needs a
+    // dropped tick). A key never written holds no value to mislabel.
+    if (!s.written.count(read.field) || keepWarmth) return std::nullopt;
+    throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
+                             ": no kept window answers this read (cold)");
+  }
+  if (!s.written.count(read.field)) {
+    // A key never written has nothing to remove.
+    auto firstVal = std::find_if(vs.begin(), vs.end(),
+                                 [](const auto& e) { return e.second.has_value(); });
+    vs.erase(vs.begin(), firstVal);
+    if (vs.empty()) return std::nullopt;   // no value: live wrote none either
+  }
+  ctx.setVersions(read.streamKey, read.field, vs);
+  s.written.insert(read.field);
+  // Already read and written: versions written, warmth left as its writes
+  // made it (nullopt: the engine changes nothing for the key).
+  if (keepWarmth) return std::nullopt;
+  if (staleWritten) {
+    // Read before, then unread: versions from the unread span may still be
+    // in the store under the key's old warmth. Cold until a later compute's
+    // warm write, never warm over a value this answer could not recompute.
+    throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
+                             ": written before and unread since (cold)");
+  }
+  if (!warmFrom) {
+    // Not warm by this computer's count: cold until a later compute's warm
+    // write (the engine's cold path; a returned time would be kept as warm).
+    throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
+                             ": warm-up not met (cold)");
+  }
+  return std::max(kept[*firstVersion].timeNs, *warmFrom);
 }
 
 } // namespace krn

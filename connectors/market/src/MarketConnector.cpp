@@ -383,7 +383,15 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       d.count = static_cast<std::uint64_t>(H);
       // L1 source: trades (ENC-1865, D-i): trade ticks from the trades table
       // or derived from MBO executions (ENC-1768).
-      auto f = engine::FillDeclaration::replayableWith(d).readingL1("trades").writingAsOf();
+      // Late reads (ENC-1921, krn ENC-1920/ENC-1931): answered. A reader of a
+      // TA output that appears mid-stream (a split child built on its key's
+      // first value, including one headed on a TA key: krn delivers the
+      // computer's pushes after the computer loops) gets the output written
+      // before its first read, exact or cold (MarketTickComputer::onLateRead).
+      // Without it krn refuses every fill whose lazily built node reads one of
+      // the listed outputs.
+      auto f = engine::FillDeclaration::replayableWith(d)
+                   .readingL1("trades").writingAsOf().answeringLateReads();
       // Per output field (ENC-1905, krn ENC-1904; chart-fill SPEC D-p): every
       // key the computer writes or notifies, each with the earlier trades
       // after which it equals live (market::tickOutputWarmups). So a tree
