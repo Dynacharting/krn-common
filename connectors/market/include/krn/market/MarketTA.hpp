@@ -142,13 +142,15 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // a clock's lookback. That set is re-derived from the engine whenever its
 // read-interest generation moves (krn ENC-1900; ENC-1905 here), and only then,
 // so a fill, whose trees are built before its replay, writes exactly the
-// values it did before for every key it reads. Live, a key a NEW reader reads
-// (a new subscription, or a split child built on its key's first value) gets
-// its first value at the symbol's next trade — except a Listener built by this
-// computer's own push (a split child, pool-less), which gets the same trade's
-// later keys exactly as before: the generation is compared after each push.
-// An embedder that reads
-// the store directly declares the read first, as under store-write elision.
+// values it did before for every key it reads. A key a NEW pull or lookback
+// reader reads (a new subscription, or a split child built on its key's first
+// value) is written for it before its first read (`onLateRead`, ENC-1921). A
+// NEW Listener hears from the symbol's next trade's pushes on. Under a
+// Dispatcher a push is delivered after the computer loops (krn ENC-1931), so
+// a Listener it builds does too; a caller that delivers a push inline is
+// covered by the generation check after each push, which gives such a
+// Listener the same trade's later keys. An embedder that reads the store
+// directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
   // A safety cap on kept event times per symbol beyond the windows (a reader
