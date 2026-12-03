@@ -667,6 +667,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   SymbolState& s = *statePtr;
   std::unique_lock<std::mutex> symLock(s.mx);
   const std::uint64_t call = s.calls++;
+  s.lastPricedCall = call;   // ENC-1921
 
   // Symbol admitted — now safe to publish the base atomics. Each is a value
   // of this tick alone, so it is written at this tick's event time.
@@ -934,6 +935,20 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   const std::size_t n = kept.size();
   if (n == 0) return std::nullopt;
 
+  // Already read (by another request, on this store and dispatcher): the key
+  // was computed by every compute all along, so there is nothing to answer,
+  // and its warmth is its real computes' — a throw here would reset it under
+  // that other reader (review finding, ENC-1921).
+  const bool sameSource = s.wantStore == ctx.store && s.wantDisp == ctx.dispatcher;
+  bool wasWanted = sameSource && !s.want.empty();
+  for (std::size_t slot : ks->second) wasWanted = wasWanted && s.want[slot];
+  if (wasWanted) return std::nullopt;
+  // Written once and unread since: the store may hold its stale versions over
+  // the times it was not computed, which this answer cannot all rewrite (their
+  // windows may be dropped), and the engine keeps the key's old warmth. So
+  // the answer below is written and then reported cold (see the end).
+  const bool staleWritten = s.written.count(read.field) > 0;
+
   // Read from now on, as if all along. The generation is loaded first (the
   // isRead contract); the key's own slots are set whether or not the new
   // read is visible in the mask yet — it is declared, and a later change to
@@ -998,8 +1013,9 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   // A tick arrived late: arrival order is not event-time order, so live's
   // first warm write cannot be placed. Its time was at most the newest time
   // seen when it was made, so only the newest is called warm (colder, never
-  // warmer), once some call past the warm-up could have written the key.
-  if (s.lateSeen && produced && s.calls > 0 && s.calls - 1 >= warmup)
+  // warmer), once some PRICED call past the warm-up could have written the
+  // key (a call with no price writes nothing; review finding, ENC-1921).
+  if (s.lateSeen && produced && s.lastPricedCall >= warmup)
     warmFrom = kept.back().timeNs;
 
   if (!firstVersion) {
@@ -1018,6 +1034,13 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   }
   ctx.setVersions(read.streamKey, read.field, vs);
   s.written.insert(read.field);
+  if (staleWritten) {
+    // Read before, then unread: versions from the unread span may still be
+    // in the store under the key's old warmth. Cold until a later compute's
+    // warm write, never warm over a value this answer could not recompute.
+    throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
+                             ": written before and unread since (cold)");
+  }
   if (!warmFrom) {
     // Not warm by this computer's count: cold until a later compute's warm
     // write (the engine's cold path; a returned time would be kept as warm).

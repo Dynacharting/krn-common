@@ -142,13 +142,15 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
 // a clock's lookback. That set is re-derived from the engine whenever its
 // read-interest generation moves (krn ENC-1900; ENC-1905 here), and only then,
 // so a fill, whose trees are built before its replay, writes exactly the
-// values it did before for every key it reads. Live, a key a NEW reader reads
-// (a new subscription, or a split child built on its key's first value) gets
-// its first value at the symbol's next trade — except a Listener built by this
-// computer's own push (a split child, pool-less), which gets the same trade's
-// later keys exactly as before: the generation is compared after each push.
-// An embedder that reads
-// the store directly declares the read first, as under store-write elision.
+// values it did before for every key it reads. A key a NEW pull or lookback
+// reader reads (a new subscription, or a split child built on its key's first
+// value) is written for it before its first read (`onLateRead`, ENC-1921). A
+// NEW Listener hears from the symbol's next trade's pushes on. Under a
+// Dispatcher a push is delivered after the computer loops (krn ENC-1931), so
+// a Listener it builds does too; a caller that delivers a push inline is
+// covered by the generation check after each push, which gives such a
+// Listener the same trade's later keys. An embedder that reads the store
+// directly declares the read first, as under store-write elision.
 class MarketTickComputer final : public engine::IEventComputer {
 public:
   // A safety cap on kept event times per symbol beyond the windows (a reader
@@ -197,16 +199,19 @@ public:
   //     count can only be lower than the engine's: colder, never warmer.
   // nullopt (not its key, so the engine leaves the key as it is) for a key
   // that is not a TA output (bid, ask, spread and timestamp are written on
-  // every trade, read or not), for a symbol not admitted, and when the
-  // answer writes no value (live would have written none either).
+  // every trade, read or not), for a symbol not admitted, for a key some
+  // other reader already reads (computed all along: its warmth is its real
+  // computes', untouched), and when the answer writes no value (live would
+  // have written none either). Cold (a throw, krn's cold path) when the
+  // warm-up is not met by that count, when no kept window answers a key
+  // written before, and for a key written before and unread since (the
+  // store may hold its stale versions under the old warmth).
   //
-  // A reader built by this computer's OWN push (a split child under a TA key,
-  // pool-less) is answered by the engine after the computer loops, after that
-  // reader's first read inside the push: that read is governed by the
-  // re-check after each push in `compute` (krn ENC-1920's stated limit), which
-  // reaches a later pushed key but not a pull already made. So the connector
-  // does NOT declare `FillDeclaration::answersLateReads` yet, and krn refuses
-  // those fills (krn ENC-1931; LIMITATIONS.md KC-L-1921).
+  // A reader built by this computer's OWN push (a split child under a TA key)
+  // is answered too: krn ENC-1931 delivers a push made inside the computer
+  // loops after them, so the child is built, and declares its read, outside
+  // every compute. Declared `FillDeclaration::answersLateReads`
+  // (MarketConnector.cpp).
   std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
                                          engine::ComputeContext& ctx) override;
 
@@ -244,6 +249,7 @@ private:
     // ENC-1921: calls for this symbol so far (priced or not, once admitted),
     // and whether a tick ever arrived before the newest kept time (late).
     std::uint64_t                   calls { 0 };
+    std::uint64_t                   lastPricedCall { 0 };   // the newest priced call's index
     bool                            lateSeen { false };
   };
 
