@@ -963,7 +963,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   for (std::size_t slot : ks->second) {
     s.want[slot] = 1;
     only[slot] = 1;
-    (void)warmup;
+    warmup = std::max(warmup, _slotWarmup[slot]);
   }
   s.anyWanted = true;
   s.wantGen = gen;
@@ -1053,7 +1053,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
                              ": warm-up not met (cold)");
   }
-  return std::max(kept[*firstVersion].timeNs, *warmFrom);
+  return std::numeric_limits<std::int64_t>::min();
 }
 
 } // namespace krn
