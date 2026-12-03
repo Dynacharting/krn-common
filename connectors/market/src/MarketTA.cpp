@@ -478,6 +478,19 @@ void initSkipFields(std::unordered_set<std::string>& dst) {
     dst.insert(name);
   });
 }
+
+// ENC-1921: each slot's declared warm-up, exactly as `tickOutputWarmups`
+// declares it to the engine (one formula, so the two cannot drift).
+std::vector<std::uint64_t> slotWarmups(const market::TASlots& slots,
+                                       const market::MarketConfig& cfg,
+                                       std::size_t taHistoryMax) {
+  const std::size_t H = std::max<std::size_t>(1, taHistoryMax);
+  std::unordered_map<std::string, std::uint64_t> byKey;
+  for (const auto& [key, count] : market::tickOutputWarmups(cfg, H)) byKey[key] = count;
+  std::vector<std::uint64_t> out(slots.names.size(), 0);
+  for (std::size_t i = 0; i < slots.names.size(); ++i) out[i] = byKey.at(slots.names[i]);
+  return out;
+}
 } // namespace
 
 MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketConfig ta)
@@ -486,6 +499,7 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketCo
   , _fieldMap()  // default field-map (NASDAQ-style names)
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
+  , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
 }
@@ -498,6 +512,7 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   , _fieldMap(std::move(fieldMap))
   , _maxHistory(static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)))
   , _maxSymbols(static_cast<std::size_t>(std::max(1, cfg.maxSymbols)))
+  , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
 }
@@ -512,12 +527,10 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
 // answers all three per key, and `compute` calls this only when the engine's
 // read-interest generation moved since the symbol's mask was derived (the
 // caller loads the generation first). A reader that appears mid-stream is
-// seen at the symbol's next trade. That includes a `GroupSplit`/`SymbolSplit`
-// child, built when its key's first value arrives (after this trade's
-// compute): a pull or lookback read in it finds nothing for that first trade.
-// Live only: the fill walk refuses a lazily built node over any history node,
-// `AtomicAccessor` and the clocks included (krn Fillability `finish`, pinned
-// by MarketTAReadSelectionTest).
+// seen at the symbol's next trade — unless the engine tells the computer
+// first (`onLateRead`, ENC-1921): a `GroupSplit`/`SymbolSplit` child built
+// when its key's first value arrives (after this trade's compute) has the
+// output it pulls or clocks written for it before its first read.
 void MarketTickComputer::readMask(const std::string& symbol,
                                   const engine::ComputeContext& ctx,
                                   std::vector<char>& want) const {
@@ -534,12 +547,13 @@ void MarketTickComputer::readMask(const std::string& symbol,
 // event-time order (a dropped tick at an equal time arrived first), so a
 // window starting at or after `droppedMaxNs` holds exactly the right ticks.
 bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
-                                   std::vector<std::pair<std::string, ArgType>>& out) const {
+                                   std::vector<std::pair<std::string, ArgType>>& out,
+                                   const std::vector<char>& want) const {
   out.clear();
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
   if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, s.want);
+  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, want);
   return true;
 }
 
@@ -600,7 +614,15 @@ void MarketTickComputer::compute(const std::string& symbol,
       break;
     }
   }
-  if (!hasPrice) return;
+  if (!hasPrice) {
+    // ENC-1921: still one of the symbol's records (the engine counts it
+    // toward every output's warm-up), so an admitted symbol counts it too.
+    if (SymbolState* st = findSymbol(symbol)) {
+      std::lock_guard<std::mutex> lk(st->mx);
+      ++st->calls;
+    }
+    return;
+  }
 
   // Extract optional volume / bid / ask / timestamp.
   double volume = 0.0;

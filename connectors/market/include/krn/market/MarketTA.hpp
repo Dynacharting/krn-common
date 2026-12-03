@@ -171,10 +171,50 @@ public:
                const engine::FieldSource& fields,
                engine::ComputeContext& ctx) override;
 
+  // A LATE-DECLARED READ (ENC-1921; krn ENC-1920; chart-fill SPEC D-g,
+  // history = live; refuse, never approximate). A reader of an output that
+  // appeared after the symbol's trades started flowing (a `GroupSplit` /
+  // `SymbolSplit` child built on its key's first value, a request subscribed
+  // mid-stream) is told about here by the engine, before its first read. The
+  // output is computed over the ticks still kept, for every event time from
+  // the version in force at `read.fromNs()` to the newest, and written with
+  // `setVersions` — bit for bit what `compute` would have written had it been
+  // read all along — and is read from then on (`want`).
+  //
+  // Returns the oldest event time from which the answer is exact, the key's
+  // own warm-up included (the engine marks it cold before that):
+  //   * a version whose window needs a dropped tick is not written (as in
+  //     `compute`), and the answer is exact only from the first version whose
+  //     window is known. With no lookback declared before, only the newest
+  //     window is kept, so a new lookback reader is cold before the newest
+  //     tick: refused, never computed over a short window;
+  //   * warm from the first kept tick that produces the key after at least
+  //     its warm-up count of earlier calls for the symbol (`tickOutputWarmups`),
+  //     which is when live's first warm write was. That is exact while the
+  //     symbol's ticks arrived in event-time order; once a tick arrived late,
+  //     only the newest tick (never warmer than live). A call before the
+  //     symbol was admitted (a trade with no price) is not counted, so the
+  //     count can only be lower than the engine's: colder, never warmer.
+  // nullopt (not its key, so the engine leaves the key as it is) for a key
+  // that is not a TA output (bid, ask, spread and timestamp are written on
+  // every trade, read or not), for a symbol not admitted, and when the
+  // answer writes no value (live would have written none either).
+  //
+  // A reader built by this computer's OWN push (a split child under a TA key,
+  // pool-less) is answered by the engine after the computer loops, after that
+  // reader's first read inside the push: that read is governed by the
+  // re-check after each push in `compute` (krn ENC-1920's stated limit).
+  std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
+                                         engine::ComputeContext& ctx) override;
+
 private:
   struct KeptTick {
-    std::int64_t timeNs { 0 };
-    TickEntry    entry  {};
+    std::int64_t  timeNs { 0 };
+    TickEntry     entry  {};
+    // ENC-1921: how many calls for this symbol came before the one that
+    // delivered this tick (the engine's record count, ENC-1839, as far as the
+    // computer sees it).
+    std::uint64_t call   { 0 };
   };
   // One symbol's ticks in event-time order. compute() may be entered
   // concurrently (IEventComputer's contract): `mx` is held across the store
@@ -198,6 +238,10 @@ private:
     std::uint64_t                   wantGen { 0 };
     const AtomicStore*              wantStore { nullptr };
     const Dispatcher*               wantDisp { nullptr };
+    // ENC-1921: calls for this symbol so far (priced or not, once admitted),
+    // and whether a tick ever arrived before the newest kept time (late).
+    std::uint64_t                   calls { 0 };
+    bool                            lateSeen { false };
   };
 
   // One flag per `_slots` slot: read by a Listener, a declared pull read or a
@@ -205,10 +249,18 @@ private:
   void readMask(const std::string& symbol, const engine::ComputeContext& ctx,
                 std::vector<char>& want) const;
 
-  // The outputs in `s.want` for the tick at `i`, or false when its window
-  // needs a dropped tick (not known).
+  // The outputs in `want` (default `s.want`) for the tick at `i`, or false
+  // when its window needs a dropped tick (not known).
   bool resultsAt(const SymbolState& s, std::size_t i,
-                 std::vector<std::pair<std::string, ArgType>>& out) const;
+                 std::vector<std::pair<std::string, ArgType>>& out) const {
+    return resultsAt(s, i, out, s.want);
+  }
+  bool resultsAt(const SymbolState& s, std::size_t i,
+                 std::vector<std::pair<std::string, ArgType>>& out,
+                 const std::vector<char>& want) const;
+
+  // ENC-1921: the symbol's state, or null when it was never admitted.
+  SymbolState* findSymbol(const std::string& symbol) const;
 
   // The outputs selected by `want` over one window (oldest first).
   template <class W>
@@ -223,6 +275,8 @@ private:
   mutable std::shared_mutex                          _histMutex;   // guards _symbols
   std::size_t                                        _maxHistory;
   std::size_t                                        _maxSymbols;
+  // ENC-1921: per `_slots` slot, its declared warm-up (`tickOutputWarmups`).
+  std::vector<std::uint64_t>                         _slotWarmup;
 };
 
 } // namespace krn
