@@ -502,9 +502,15 @@ std::vector<double> runTree(const std::string& json, bool preRead) {
 // Review finding (94b7717): a split child built DURING the computer's own
 // pushes. Head on one TA key, child listening to another: pool-less, the
 // head's push builds the child inline, and the full suite then pushed it the
-// keys after the head's in the suite's order, the same trade. The tree is
-// fillable, so the selection must do the same: it re-reads the read set
-// after each push and computes a newly read key for that tick.
+// keys after the head's in the suite's order, the same trade. The selection
+// must do the same: it re-reads the read set after each push and computes a
+// newly read key for that tick.
+//
+// ENC-1921: since krn ENC-1920 a lazily built node reading a computer's key
+// is fillable only when the computer declares `answersLateReads`, which
+// market.tick does not yet (krn ENC-1931, LIMITATIONS.md KC-L-1921). So this
+// tree is now refused for a fill, by that rule and no other; live, the output
+// is still exactly the full suite's.
 TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   const market::TASlots slots{market::MarketConfig{}};
   using S = market::TASlots;
@@ -521,7 +527,13 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
         R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json << refusals(engine::analyzeFill(d, cfg));
+    const auto a = engine::analyzeFill(d, cfg);
+    EXPECT_FALSE(a.fillable()) << json;
+    ASSERT_FALSE(a.refusals.empty()) << json;
+    for (const auto& r : a.refusals) {
+      EXPECT_NE(r.culprit.find("market.tick"), std::string::npos) << json << refusals(a);
+      EXPECT_NE(r.reason.find("answersLateReads"), std::string::npos) << json << refusals(a);
+    }
     const auto now = runTree(json, false);
     const auto old = runTree(json, true);
     ASSERT_GT(old.size(), 40u) << json;
