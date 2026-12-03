@@ -936,16 +936,33 @@ TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
   }
 }
 
-// THE KNOWN LIMIT (krn ENC-1931, LIMITATIONS.md KC-L-1921), pinned so its fix
-// is seen: a child built inside the computer's own push reads before krn
-// answers, so with the answer ON it still misses its first read (118 against
-// 119 on these trades). When this fails, declare `answeringLateReads()` on
-// market.tick and turn these trees into exact-match cases.
-TEST(MarketTALateRead, AChildBuiltByTheComputersOwnPushStillMissesItsFirstRead) {
+// THE TICKET'S ORIGINAL SHAPES (ENC-1913's measurement): a split headed on a
+// TA key, so its child is built by the computer's own push of that key, and
+// the child pulls sma_20. krn ENC-1931 delivers that push after the computer
+// loops, so the hook answers before the child's first read: alone, read all
+// along and with a co-reader, 119 = 119 = 119, bit for bit, warm bits
+// included.
+TEST(MarketTALateRead, AChildBuiltByTheComputersOwnPushEqualsTheIndicatorReadAllAlong) {
   for (const auto& json : midPushTrees()) {
     const auto full = runLate(json, Reads::All, true);
     const auto alone = runLate(json, Reads::Selected, true);
     const auto shared = runLate(json, Reads::CoReader, true);
+    EXPECT_EQ(full.size(), 119u) << json;
+    EXPECT_EQ(alone.size(), full.size()) << json;
+    EXPECT_EQ(shared.size(), full.size()) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return o.warm; })) << json;
+  }
+}
+
+// ITS CONTROL: the answer switched off, the lone child misses its first read
+// (118 against 119) and a co-reader hides it.
+TEST(MarketTALateRead, ControlWithoutTheAnswerAChildBuiltByAPushMissesItsFirstRead) {
+  for (const auto& json : midPushTrees()) {
+    const auto full = runLate(json, Reads::All, false);
+    const auto alone = runLate(json, Reads::Selected, false);
+    const auto shared = runLate(json, Reads::CoReader, false);
     EXPECT_EQ(alone.size() + 1, full.size()) << json;
     EXPECT_TRUE(shared == full) << json;
   }
