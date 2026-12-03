@@ -506,11 +506,11 @@ std::vector<double> runTree(const std::string& json, bool preRead) {
 // must do the same: it re-reads the read set after each push and computes a
 // newly read key for that tick.
 //
-// ENC-1921: since krn ENC-1920 a lazily built node reading a computer's key
-// is fillable only when the computer declares `answersLateReads`, which
-// market.tick does not yet (krn ENC-1931, LIMITATIONS.md KC-L-1921). So this
-// tree is now refused for a fill, by that rule and no other; live, the output
-// is still exactly the full suite's.
+// ENC-1921: since krn ENC-1931 a push made inside the computer loops is
+// delivered after them, with the listener snapshot it had when made, so a
+// child it builds hears from the next trade's pushes on — with the selection
+// and with the full suite alike, which this still compares. The tree is
+// fillable because market.tick declares `answersLateReads` (krn ENC-1920).
 TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   const market::TASlots slots{market::MarketConfig{}};
   using S = market::TASlots;
