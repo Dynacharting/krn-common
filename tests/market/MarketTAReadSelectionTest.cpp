@@ -859,6 +859,34 @@ TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
   }
 }
 
+// A clocked child's own order (second review): its pull read is declared
+// first (answered for the latest only, which makes the key read) and its
+// lookback right after. The lookback still gets every version it may read:
+// as of every time, the same values and warm bits as a lookback declared
+// from the start.
+TEST(MarketTALateRead, APullReadThenALookbackGetsEveryVersionTheLookbackReads) {
+  const std::vector<std::int64_t> times = {100, 200, 300, 400, 500};
+  auto feed = [&times](LateRig& r) {
+    for (std::size_t i = 0; i < times.size(); ++i)
+      r.tick(times[i], 10.0 + 1.5 * static_cast<double>(i));
+  };
+  LateRig late(5);
+  feed(late);
+  late.store.declareRead(kSym, "mean");
+  late.store.declareLookback(kSym, "mean", kSpan);
+  LateRig all(5);
+  all.store.declareRead(kSym, "mean");
+  all.store.declareLookback(kSym, "mean", kSpan);
+  feed(all);
+  for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
+    EXPECT_EQ(late.warm(t), all.warm(t)) << t;
+    EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t))) << t;
+  }
+  EXPECT_TRUE(late.store.getAsOf(kSym, "mean", 200).has_value());
+  late.store.withdrawLookback(kSym, "mean", kSpan);
+  all.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
 // Review finding 1: after a late tick, a trade with no price is not a write.
 // `mean` (taHistoryMax 5: warm-up 4) has had 4 priced trades (one late) and a
 // priceless one; read all along it was never written warm, so neither is the
