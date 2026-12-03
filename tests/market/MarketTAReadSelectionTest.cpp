@@ -538,9 +538,13 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
 // declared after the computer chose what to compute. krn ENC-1920 tells the
 // computer before that reader's first read (`IEventComputer::onLateRead`), and
 // MarketTickComputer writes the output then (ENC-1921). These tests replace
-// the canary that pinned the old refusal (TheFillRefusesALazyChildThatPulls-
-// OrClocks): the engine now accepts the tree, and its output is exactly the
-// output with the indicator read all along.
+// the canary TheFillRefusesALazyChildThatPullsOrClocks: where krn calls the
+// hook before the child reads (the split headed on a value the Dispatcher
+// delivers), the output is exactly the output with the indicator read all
+// along. A split headed on a TA key builds its child inside the computer's
+// own push, where krn answers only after the child read (krn ENC-1931,
+// LIMITATIONS.md KC-L-1921), so the connector does not declare the answer for
+// fills and krn still refuses them.
 namespace {
 
 struct Out {

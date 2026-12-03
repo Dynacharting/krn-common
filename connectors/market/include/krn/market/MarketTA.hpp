@@ -203,7 +203,10 @@ public:
   // A reader built by this computer's OWN push (a split child under a TA key,
   // pool-less) is answered by the engine after the computer loops, after that
   // reader's first read inside the push: that read is governed by the
-  // re-check after each push in `compute` (krn ENC-1920's stated limit).
+  // re-check after each push in `compute` (krn ENC-1920's stated limit), which
+  // reaches a later pushed key but not a pull already made. So the connector
+  // does NOT declare `FillDeclaration::answersLateReads` yet, and krn refuses
+  // those fills (krn ENC-1931; LIMITATIONS.md KC-L-1921).
   std::optional<std::int64_t> onLateRead(const engine::LateRead& read,
                                          engine::ComputeContext& ctx) override;
 
