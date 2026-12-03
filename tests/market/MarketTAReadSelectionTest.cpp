@@ -524,27 +524,6 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   }
 }
 
-TEST(MarketTAReadSelection, ZZProbeLazyPull) {
-  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
-   for (const std::string head : {"lastPrice", "sma_5", "macd_line"}) {
-    const std::string json = R"({"streamKey":"NVDA","field":")" + head + R"(","node":{"type":")" +
-        split + R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
-    std::cout << json << "\n";
-    rapidjson::Document d; d.Parse(json.c_str());
-    util::Config cfg;
-    const auto a = engine::analyzeFill(d, cfg);
-    const auto now = runTree(json, false);
-    const auto old = runTree(json, true);
-    std::cout << split << " fillable=" << a.fillable() << " now=" << now.size() << " old=" << old.size() << "\n";
-    for (std::size_t i = 0; i < std::min<std::size_t>(now.size(), 3); ++i) std::cout << "  now[" << i << "]=" << now[i] << "\n";
-    for (std::size_t i = 0; i < std::min<std::size_t>(old.size(), 3); ++i) std::cout << "  old[" << i << "]=" << old[i] << "\n";
-    std::size_t diff = 0, off = old.size() - std::min(old.size(), now.size());
-    for (std::size_t i = 0; i < now.size() && i + off < old.size(); ++i) diff += std::memcmp(&now[i], &old[i + off], 8) != 0;
-    std::cout << "  differing(aligned-at-end)=" << diff << "\n";
-   }
-  }
-}
-
 // THE ASSUMPTION THE FILL'S EXACTNESS RESTS ON. A GroupSplit/SymbolSplit
 // builds its child when the child's first value arrives, after that trade's
 // compute, so a pull or lookback read inside it is declared too late for
