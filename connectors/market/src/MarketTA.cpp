@@ -960,7 +960,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   for (std::size_t slot : ks->second) {
     s.want[slot] = 1;
     only[slot] = 1;
-    warmup = std::max(warmup, _slotWarmup[slot]);
+    (void)warmup;
   }
   s.anyWanted = true;
   s.wantGen = gen;
