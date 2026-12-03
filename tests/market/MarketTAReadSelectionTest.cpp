@@ -1192,3 +1192,33 @@ TEST(ReviewScratch, ReadUnreadListenerReadLookback) {
   r.store.withdrawLookback(kSym, "mean", kSpan);
   all.store.withdrawLookback(kSym, "mean", kSpan);
 }
+
+namespace {
+struct Builder final : INode {
+  Dispatcher* d; std::string key; std::shared_ptr<Recorder> child; bool built = false;
+  void onValue(const StreamValue&) override {
+    if (!built) { built = true; d->registerListener(kSym, key, child); }
+  }
+  void shutdown() noexcept override {}
+};
+}
+TEST(ReviewScratch, InlineRecheck) {
+  const auto ta = shortTa();
+  const auto ticks = makeTicks(60);
+  for (std::string later : {"ema_5", "macd_signal", "sma_3"}) {
+    std::vector<double> got[2];
+    for (int mode = 0; mode < 2; ++mode) {
+      Rig r(40, ta);
+      if (mode == 1) for (const auto& k : allKeys(ta)) r.store.declareRead(kSym, k);
+      auto b = std::make_shared<Builder>();
+      b->d = r.dispatcher.get(); b->key = later; b->child = std::make_shared<Recorder>();
+      r.dispatcher->registerListener(kSym, "sma_3", b);
+      r.feed(ticks);
+      got[mode] = b->child->seen;
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(6, got[0].size()); ++i) std::printf("  #%zu sel=%.17g full=%.17g\n", i, got[0][i], got[1][i]);
+    std::size_t nd = 0; for (std::size_t i = 0; i < got[0].size(); ++i) nd += got[0][i] != got[1][i];
+    std::printf("  ndiff=%zu\n", nd);
+    std::printf("INLINE later=%s sel=%zu full=%zu equal=%d\n", later.c_str(), got[0].size(), got[1].size(), got[0] == got[1]);
+  }
+}
