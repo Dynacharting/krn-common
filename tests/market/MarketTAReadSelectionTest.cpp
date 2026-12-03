@@ -756,6 +756,115 @@ TEST(MarketTALateRead, ALateReadEqualsTheIndicatorReadAllAlong) {
   }
 }
 
+// The same, with the child built at trade 5, before sma_20's warm-up (19
+// earlier trades) is met: the answer's returned time and its cold path decide
+// the warm bits there, and they must be live's — cold, then warm from the
+// same trade as read all along. Values bit for bit as above.
+TEST(MarketTALateRead, ALateReadBeforeTheWarmUpIsColdExactlyAsLive) {
+  for (const auto& json : lateTrees()) {
+    const auto full = runLate(json, Reads::All, true, 5);
+    const auto alone = runLate(json, Reads::Selected, true, 5);
+    const auto shared = runLate(json, Reads::CoReader, true, 5);
+    ASSERT_FALSE(full.empty()) << json;
+    EXPECT_FALSE(full.front().warm) << json;
+    EXPECT_TRUE(full.back().warm) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+  }
+}
+
+namespace {
+// The registry's market.tick on a pool-less Dispatcher, driven tick by tick
+// with explicit event times and an optional price, for the answer's edges.
+struct LateRig {
+  OnlyMarketTick only { true };
+  AtomicStore store;
+  util::Config cfg;
+  std::unique_ptr<Dispatcher> disp;
+  explicit LateRig(int historyMax) {
+    cfg.taHistoryMax = historyMax;
+    disp = std::make_unique<Dispatcher>(nullptr, &store, cfg);
+  }
+  void tick(std::int64_t ns, std::optional<double> price) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    if (price) p->AddMember("price", *price, p->GetAllocator());
+    p->AddMember("volume", 1.0, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = ns;
+    disp->onTick(ev);
+  }
+  bool warm(std::int64_t ns) const { return disp->derivedWarmAt(kSym, "mean", ns); }
+};
+constexpr std::int64_t kSpan = 1'000'000;   // a lookback wider than every test
+} // namespace
+
+// Review finding 1: after a late tick, a trade with no price is not a write.
+// `mean` (taHistoryMax 5: warm-up 4) has had 4 priced trades (one late) and a
+// priceless one; read all along it was never written warm, so neither is the
+// answer — not warmed by counting the priceless call.
+TEST(MarketTALateRead, APricelessCallDoesNotWarmTheAnswerAfterALateTick) {
+  auto feed = [](LateRig& r) {
+    r.tick(100, 10.0);
+    r.tick(200, 11.0);
+    r.tick(300, 12.0);
+    r.tick(50, 9.0);         // late
+    r.tick(400, std::nullopt);
+  };
+  LateRig late(5);
+  feed(late);
+  late.store.declareRead(kSym, "mean");
+  LateRig all(5);
+  all.store.declareRead(kSym, "mean");
+  feed(all);
+  for (std::int64_t t : {50, 100, 200, 300, 400}) {
+    EXPECT_FALSE(all.warm(t)) << t;
+    EXPECT_FALSE(late.warm(t)) << t;
+  }
+  EXPECT_TRUE(sameValue(late.store.get(kSym, "mean"), all.store.get(kSym, "mean")));
+}
+
+// Review finding 2: one request's late read never changes what another reads.
+// `mean` is read from the start; priceless trades before the symbol's first
+// price count toward the engine's warm-up but not the computer's. Another
+// request's lookback on the key must leave the co-reader's warmth as it was.
+TEST(MarketTALateRead, ALateReadOfAKeyAlreadyReadLeavesItsWarmthAlone) {
+  LateRig r(5);
+  r.store.declareRead(kSym, "mean");
+  for (std::int64_t t : {10, 20, 30, 40, 50}) r.tick(t, std::nullopt);
+  r.tick(100, 10.0);
+  r.tick(200, 11.0);
+  r.tick(300, 12.0);
+  const bool before = r.warm(300);
+  ASSERT_TRUE(before);   // the engine's count: 7 earlier records
+  r.store.declareLookback(kSym, "mean", kSpan);
+  EXPECT_EQ(r.warm(300), before);
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
+// Review finding 3: a key read, then unread, then read again with a lookback.
+// The store may still hold versions from before it went unread, under the
+// key's old warmth; the answer cannot recompute the dropped span, so the key
+// is cold until a compute's warm write, never warm over a stale value.
+TEST(MarketTALateRead, AKeyReadAgainAfterAnUnreadSpanIsColdUntilItsNextWrite) {
+  LateRig r(5);
+  auto rec = std::make_shared<Recorder>();
+  r.disp->registerListener(kSym, "mean", rec);
+  std::int64_t t = 0;
+  for (int i = 1; i <= 10; ++i) r.tick(t = 100 * i, 10.0 + i);
+  ASSERT_TRUE(r.warm(t));
+  r.disp->unregisterListener(kSym, "mean", rec);
+  for (int i = 11; i <= 30; ++i) r.tick(t = 100 * i, 10.0 + 3 * i);
+  r.store.declareLookback(kSym, "mean", kSpan);
+  for (std::int64_t at : {1500, 2500, 2900, 3000}) EXPECT_FALSE(r.warm(at)) << at;
+  r.tick(3100, 200.0);
+  EXPECT_TRUE(r.warm(3100));
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
 // THE CONTROL, for each tree above. The same run with the answer switched off
 // misses the child's first read: one value fewer alone than read all along
 // (89 against 90, 16 against 17), while a co-reader hides it — the co-tenancy
