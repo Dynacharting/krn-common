@@ -20,6 +20,7 @@
 #include "krn/nodes/INode.hpp"
 #include "krn/StreamValue.hpp"
 #include "krn/TreeBuilder.hpp"
+#include "krn/engine/EventComputerRegistry.hpp"
 #include "krn/engine/Fillability.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "LegacyTASuite.hpp"
@@ -530,40 +531,187 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   }
 }
 
-// THE ASSUMPTION THE FILL'S EXACTNESS RESTS ON. A GroupSplit/SymbolSplit
-// builds its child when the child's first value arrives, after that trade's
-// compute, so a pull or lookback read inside it is declared too late for
-// that trade (live only). The fill walk refuses such a tree: a lazily built
-// node over any history node, AtomicAccessor and the clocks included. If krn
-// ever accepts it, this test fails and MarketTickComputer's selection must
-// learn of reads before they happen (ENC-1900).
-TEST(MarketTAReadSelection, TheFillRefusesALazyChildThatPullsOrClocks) {
+// ---------- ENC-1921: a late-declared read is answered exactly ----------
+//
+// A GroupSplit/SymbolSplit builds its child when the child's first value
+// arrives, after that trade's compute, so a pull or lookback read inside it is
+// declared after the computer chose what to compute. krn ENC-1920 tells the
+// computer before that reader's first read (`IEventComputer::onLateRead`), and
+// MarketTickComputer writes the output then (ENC-1921). These tests replace
+// the canary that pinned the old refusal (TheFillRefusesALazyChildThatPulls-
+// OrClocks): the engine now accepts the tree, and its output is exactly the
+// output with the indicator read all along.
+namespace {
+
+struct Out {
+  std::int64_t t { 0 };
+  double       v { 0.0 };
+  bool         warm { false };
+  bool operator==(const Out& o) const {
+    return t == o.t && warm == o.warm && std::memcmp(&v, &o.v, sizeof(double)) == 0;
+  }
+};
+
+struct OutSink final : INode {
+  std::vector<Out> out;
+  void onValue(const StreamValue& sv) override {
+    if (const double* d = std::get_if<double>(&sv.value))
+      out.push_back(Out{sv.eventTimeNs, *d, sv.warm});
+  }
+  void shutdown() noexcept override {}
+};
+
+// The fix switched off: the same computer, without the late-read answer (the
+// engine's default `onLateRead`, as before ENC-1921).
+struct WithoutLateReads final : engine::IEventComputer {
+  std::unique_ptr<engine::IEventComputer> inner;
+  explicit WithoutLateReads(std::unique_ptr<engine::IEventComputer> c) : inner(std::move(c)) {}
+  std::string_view eventType() const override { return inner->eventType(); }
+  void compute(const std::string& symbol, const engine::FieldSource& fields,
+               engine::ComputeContext& ctx) override {
+    inner->compute(symbol, fields, ctx);
+  }
+};
+
+// While alive, the process's computer registry holds only the market
+// connector's own "tick" registration (the test bootstrap's: its factory and
+// fill declaration), its factory wrapped when `lateReads` is false. Put back
+// on destruction.
+class OnlyMarketTick {
+public:
+  explicit OnlyMarketTick(bool lateReads) {
+    using Reg = engine::EventComputerRegistry;
+    saved_ = Reg::exchangeForTest({});
+    Reg::Table mine;
+    for (const auto& e : saved_["tick"]) {
+      if (e.name != "market.tick") continue;
+      Reg::Entry entry = e;
+      if (!lateReads)
+        entry.factory = [f = e.factory](const util::Config& c) -> std::unique_ptr<engine::IEventComputer> {
+          return std::make_unique<WithoutLateReads>(f(c));
+        };
+      mine["tick"].push_back(std::move(entry));
+    }
+    found_ = mine["tick"].size();
+    Reg::exchangeForTest(std::move(mine));
+  }
+  ~OnlyMarketTick() { engine::EventComputerRegistry::exchangeForTest(std::move(saved_)); }
+  OnlyMarketTick(const OnlyMarketTick&) = delete;
+  OnlyMarketTick& operator=(const OnlyMarketTick&) = delete;
+  std::size_t found() const { return found_; }
+private:
+  engine::EventComputerRegistry::Table saved_;
+  std::size_t found_ { 0 };
+};
+
+enum class Reads {
+  Selected,   // only what the tree reads (the late reader is the only one)
+  CoReader,   // another request reads the same indicator from the start
+  All,        // every output read from the start: the full suite
+};
+
+constexpr std::size_t kLateTicks = 120;
+
+// The tree on a pool-less Dispatcher (the fill replay's shape) whose tick
+// computer is the registry's market.tick, over `kLateTicks` trades.
+std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads) {
+  OnlyMarketTick only(lateReads);
+  EXPECT_EQ(only.found(), 1u) << "the bootstrap's market.tick registration";
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
   util::Config cfg;
-  auto analyze = [&cfg](const std::string& json) {
+  cfg.taHistoryMax = 40;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  if (reads == Reads::All)
+    for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(kSym, k);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  std::vector<tree::BuiltChain> chains;
+  if (reads == Reads::CoReader) {
+    rapidjson::Document co;
+    co.Parse(R"({"streamKey":"NVDA","field":"sma_20"})");
+    chains.push_back(tree::buildForRequest(co, deps, std::make_shared<OutSink>()));
+  }
+  auto sink = std::make_shared<OutSink>();
+  chains.push_back(tree::buildForRequest(d, deps, sink));
+  for (const Tick& t : makeTicks(kLateTicks)) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    p->AddMember("price", t.price, p->GetAllocator());
+    p->AddMember("volume", t.volume, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& c : chains) {
+    for (auto& n : c.keepAlive) if (n) n->shutdown();
+    if (c.head) c.head->shutdown();
+  }
+  return sink->out;
+}
+
+std::vector<std::string> lateTrees() {
+  std::vector<std::string> out;
+  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
+    // A pulled child: reads sma_20 as each trade's price arrives.
+    out.push_back(R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" + split +
+                  R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
+    // A clocked child: the split under a bucketing clock, which re-reads
+    // sma_20 as of each bar's own last event time (a lookback).
+    out.push_back(R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":"BucketTime","ms":5000,)"
+                  R"("child":{"type":")" + split +
+                  R"(","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}}})");
+  }
+  return out;
+}
+
+} // namespace
+
+// The engine accepts each tree for a fill: the computer declares that it
+// answers late reads, so the lazy child no longer refuses it.
+TEST(MarketTALateRead, TheFillAcceptsALazyChildThatPullsOrClocks) {
+  for (const auto& json : lateTrees()) {
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_FALSE(d.HasParseError()) << json;
-    return engine::analyzeFill(d, cfg);
-  };
-  // Refused BY THE LAZY-BUILD RULE, named on the split node — not by
-  // anything else a malformed request could trip.
-  auto lazyRefused = [](const engine::FillAnalysis& a, const std::string& split) {
-    for (const auto& r : a.refusals)
-      if (r.culprit.find(split) != std::string::npos &&
-          r.reason.find("builds its children lazily") != std::string::npos)
-        return true;
-    return false;
-  };
-  for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
-    const std::string pull = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
-        split + R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
-    const auto a = analyze(pull);
-    EXPECT_FALSE(a.fillable()) << pull;
-    EXPECT_TRUE(lazyRefused(a, split)) << pull;
-    const std::string clock = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
-        split + R"(","child":{"type":"TumblingWindow","periodMs":60000}}})";
-    const auto b = analyze(clock);
-    EXPECT_FALSE(b.fillable()) << clock;
-    EXPECT_TRUE(lazyRefused(b, split)) << clock;
+    ASSERT_FALSE(d.HasParseError()) << json;
+    const auto a = engine::analyzeFill(d, util::Config{});
+    EXPECT_TRUE(a.fillable()) << json << refusals(a);
   }
+}
+
+// THE EXACT-MATCH TEST. With only the tree reading sma_20, its output is the
+// output with every key read all along (the full suite), element by element
+// and bit for bit, warm bits included; and the same again with another
+// request reading sma_20 from the start. Co-tenancy no longer changes it.
+TEST(MarketTALateRead, ALateReadEqualsTheIndicatorReadAllAlong) {
+  for (const auto& json : lateTrees()) {
+    const auto full = runLate(json, Reads::All, true);
+    const auto alone = runLate(json, Reads::Selected, true);
+    const auto shared = runLate(json, Reads::CoReader, true);
+    ASSERT_GT(full.size(), 20u) << json;
+    EXPECT_EQ(alone.size(), full.size()) << json;
+    EXPECT_EQ(shared.size(), full.size()) << json;
+    EXPECT_TRUE(alone == full) << json;
+    EXPECT_TRUE(shared == full) << json;
+    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return o.warm; })) << json;
+    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return !o.warm; })) << json;
+  }
+}
+
+// THE CONTROL. The same run with the answer switched off misses the child's
+// first read: one value fewer alone than read all along, while a co-reader
+// still hides it — the co-tenancy dependence the answer removes.
+TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
+  const std::string json = lateTrees().front();
+  const auto full = runLate(json, Reads::All, false);
+  const auto alone = runLate(json, Reads::Selected, false);
+  const auto shared = runLate(json, Reads::CoReader, false);
+  EXPECT_EQ(alone.size() + 1, full.size()) << json;
+  EXPECT_EQ(shared.size(), full.size()) << json;
 }
