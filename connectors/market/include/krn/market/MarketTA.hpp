@@ -199,10 +199,11 @@ public:
   //     count can only be lower than the engine's: colder, never warmer.
   // nullopt (not its key, so the engine leaves the key as it is) for a key
   // that is not a TA output (bid, ask, spread and timestamp are written on
-  // every trade, read or not), for a symbol not admitted, for a key some
-  // other reader already reads (computed all along: its warmth is its real
-  // computes', untouched), and when the answer writes no value (live would
-  // have written none either). Cold (a throw, krn's cold path) when the
+  // every trade, read or not), for a symbol not admitted, for a key already
+  // read and written (by another request, or by this reader's own pull read
+  // answered just before its lookback: its versions are still written back
+  // to `read.fromNs()`, and its warmth is left as its writes made it), and
+  // when the answer writes no value (live would have written none either). Cold (a throw, krn's cold path) when the
   // warm-up is not met by that count, when no kept window answers a key
   // written before, and for a key written before and unread since (the
   // store may hold its stale versions under the old warmth).

@@ -859,6 +859,34 @@ TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
   }
 }
 
+// A clocked child's own order (second review): its pull read is declared
+// first (answered for the latest only, which makes the key read) and its
+// lookback right after. The lookback still gets every version it may read:
+// as of every time, the same values and warm bits as a lookback declared
+// from the start.
+TEST(MarketTALateRead, APullReadThenALookbackGetsEveryVersionTheLookbackReads) {
+  const std::vector<std::int64_t> times = {100, 200, 300, 400, 500};
+  auto feed = [&times](LateRig& r) {
+    for (std::size_t i = 0; i < times.size(); ++i)
+      r.tick(times[i], 10.0 + 1.5 * static_cast<double>(i));
+  };
+  LateRig late(5);
+  feed(late);
+  late.store.declareRead(kSym, "mean");
+  late.store.declareLookback(kSym, "mean", kSpan);
+  LateRig all(5);
+  all.store.declareRead(kSym, "mean");
+  all.store.declareLookback(kSym, "mean", kSpan);
+  feed(all);
+  for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
+    EXPECT_EQ(late.warm(t), all.warm(t)) << t;
+    EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t))) << t;
+  }
+  EXPECT_TRUE(late.store.getAsOf(kSym, "mean", 200).has_value());
+  late.store.withdrawLookback(kSym, "mean", kSpan);
+  all.store.withdrawLookback(kSym, "mean", kSpan);
+}
+
 // Review finding 1: after a late tick, a trade with no price is not a write.
 // `mean` (taHistoryMax 5: warm-up 4) has had 4 priced trades (one late) and a
 // priceless one; read all along it was never written warm, so neither is the
@@ -966,273 +994,4 @@ TEST(MarketTALateRead, ControlWithoutTheAnswerAChildBuiltByAPushMissesItsFirstRe
     EXPECT_EQ(alone.size() + 1, full.size()) << json;
     EXPECT_TRUE(shared == full) << json;
   }
-}
-
-// ===== SCRATCH (review) =====
-namespace {
-struct Ev { std::string sym; std::int64_t ms; std::optional<double> price; bool signal; };
-std::vector<Out> runGen(const std::string& json, Reads reads, const std::vector<Ev>& evs,
-                        int H = 40, std::vector<std::string> coJsons = {},
-                        std::vector<std::string> allSyms = {"NVDA"},
-                        std::vector<Out>* coOut = nullptr, bool preLookback = false) {
-  OnlyMarketTick only(true);
-  rapidjson::Document d;
-  d.Parse(json.c_str());
-  EXPECT_FALSE(d.HasParseError()) << json;
-  util::Config cfg;
-  cfg.taHistoryMax = H;
-  AtomicStore store;
-  Dispatcher disp(nullptr, &store, cfg);
-  if (reads == Reads::All)
-    for (const auto& s : allSyms)
-      for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(s, k);
-  if (preLookback)
-    for (const auto& s : allSyms)
-      for (const auto& k : allKeys(market::MarketConfig{})) store.declareLookback(s, k, 1'000'000'000'000LL);
-  tree::Deps deps;
-  deps.store = &store;
-  deps.dispatcher = &disp;
-  std::vector<tree::BuiltChain> chains;
-  std::vector<std::shared_ptr<OutSink>> cos;
-  if (reads == Reads::CoReader) {
-    for (auto& cj : coJsons) {
-      rapidjson::Document co;
-      co.Parse(cj.c_str());
-      EXPECT_FALSE(co.HasParseError()) << cj;
-      cos.push_back(std::make_shared<OutSink>());
-      chains.push_back(tree::buildForRequest(co, deps, cos.back()));
-    }
-  }
-  auto sink = std::make_shared<OutSink>();
-  chains.push_back(tree::buildForRequest(d, deps, sink));
-  for (const auto& e : evs) {
-    auto p = std::make_shared<rapidjson::Document>();
-    p->SetObject();
-    if (e.price) p->AddMember("price", *e.price, p->GetAllocator());
-    p->AddMember("volume", 3.0, p->GetAllocator());
-    if (e.signal) p->AddMember("signal", e.price ? *e.price : 1.0, p->GetAllocator());
-    Event ev;
-    ev.type = "tick";
-    ev.symbol = e.sym;
-    ev.payload = p;
-    ev.eventTimeNs = (kT0Ms + e.ms) * kMsNs;
-    disp.onTick(ev);
-  }
-  for (auto& c : chains) {
-    for (auto& n : c.keepAlive) if (n) n->shutdown();
-    if (c.head) c.head->shutdown();
-  }
-  if (coOut && !cos.empty()) *coOut = cos.front()->out;
-  return sink->out;
-}
-std::string dump(const std::vector<Out>& o) {
-  std::string s;
-  for (auto& x : o) s += std::to_string((x.t / kMsNs) - kT0Ms) + ":" + std::to_string(x.v) + (x.warm ? "w " : "c ");
-  return s;
-}
-void cmp3(const std::string& tag, const std::vector<Out>& full, const std::vector<Out>& alone,
-          const std::vector<Out>& shared) {
-  bool a = alone == full, s = shared == full;
-  std::printf("[%s] full=%zu alone=%zu shared=%zu  alone==full:%d shared==full:%d\n", tag.c_str(),
-              full.size(), alone.size(), shared.size(), a, s);
-  if (!a || !s) {
-    std::printf("  full : %s\n  alone: %s\n  share: %s\n", dump(full).c_str(), dump(alone).c_str(), dump(shared).c_str());
-  }
-}
-std::vector<Ev> evsFrom(const std::vector<Tick>& t, std::size_t signalFrom, const std::string& sym = "NVDA") {
-  std::vector<Ev> out;
-  for (std::size_t i = 0; i < t.size(); ++i) out.push_back(Ev{sym, t[i].ms, t[i].price, i >= signalFrom});
-  return out;
-}
-} // namespace
-
-TEST(ReviewScratch, Stragglers) {
-  const auto ordered = makeTicks(120);
-  const auto live = withStragglers(ordered, {{7, 5}, {28, 6}, {29, 3}, {45, 20}, {60, 2}, {90, 1}});
-  // signal from arrival 30
-  auto evs = evsFrom(live, 30);
-  for (const auto& json : lateTrees()) {
-    auto full = runGen(json, Reads::All, evs);
-    auto alone = runGen(json, Reads::Selected, evs);
-    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})"});
-    cmp3("straggler " + json, full, alone, shared);
-  }
-  for (const auto& json : midPushTrees()) {
-    auto full = runGen(json, Reads::All, evs);
-    auto alone = runGen(json, Reads::Selected, evs);
-    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})"});
-    cmp3("straggler-mid " + json, full, alone, shared);
-  }
-}
-
-TEST(ReviewScratch, ListenerAndNested) {
-  auto evs = evsFrom(makeTicks(120), 30);
-  std::vector<std::string> trees = {
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_20"}}})",
-    R"({"streamKey":"NVDA","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_20"}}})",
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}}}})",
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"Listener","field":"rsi_14","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}}}}}})",
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"rsi_14"}}}})",
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":3000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_5"}}}})",
-  };
-  for (const auto& json : trees) {
-    rapidjson::Document d; d.Parse(json.c_str());
-    auto a = engine::analyzeFill(d, util::Config{});
-    std::printf("fillable=%d %s%s\n", a.fillable(), json.c_str(), refusals(a).c_str());
-    auto full = runGen(json, Reads::All, evs);
-    auto alone = runGen(json, Reads::Selected, evs);
-    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})", R"({"streamKey":"NVDA","field":"rsi_14"})", R"({"streamKey":"NVDA","field":"sma_5"})"});
-    cmp3(json, full, alone, shared);
-  }
-}
-
-TEST(ReviewScratch, TwoSymbols) {
-  auto a = makeTicks(120, 1), b = makeTicks(120, 2);
-  std::vector<Ev> evs;
-  for (std::size_t i = 0; i < 120; ++i) {
-    evs.push_back(Ev{"NVDA", a[i].ms, a[i].price, i >= 30});
-    evs.push_back(Ev{"AMD", b[i].ms + 1, b[i].price, i >= 50});
-  }
-  std::vector<std::string> trees = {
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"SymbolSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}})",
-    R"({"streamKey":"AMD","field":"signal","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}})",
-    R"({"streamKey":"NVDA","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"AMD","field":"sma_20"}}})",
-    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"AMD","field":"sma_20"}}}})",
-  };
-  for (const auto& json : trees) {
-    rapidjson::Document d; d.Parse(json.c_str());
-    auto an = engine::analyzeFill(d, util::Config{});
-    std::printf("fillable=%d %s%s\n", an.fillable(), json.c_str(), refusals(an).c_str());
-    auto full = runGen(json, Reads::All, evs, 40, {}, {"NVDA", "AMD"});
-    auto alone = runGen(json, Reads::Selected, evs);
-    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})", R"({"streamKey":"AMD","field":"sma_20"})"});
-    cmp3(json, full, alone, shared);
-  }
-}
-
-TEST(ReviewScratch, LatenessRefire) {
-  const auto ordered = makeTicks(120);
-  for (auto delays : std::vector<std::map<std::size_t, std::size_t>>{
-         {{25, 15}}, {{25, 15}, {33, 10}}, {{12, 30}, {26, 20}}, {{5, 40}}}) {
-    const auto live = withStragglers(ordered, delays);
-    auto evs = evsFrom(live, 30);
-    for (const std::string key : {"sma_20", "sma_5", "rsi_14"}) {
-      for (const std::string ms : {"5000", "2000"}) {
-        std::string json = R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":)" + ms +
-            R"(,"latenessMs":60000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":")" + key + R"("}}}})";
-        rapidjson::Document d; d.Parse(json.c_str());
-        auto an = engine::analyzeFill(d, util::Config{});
-        auto full = runGen(json, Reads::All, evs);
-        auto alone = runGen(json, Reads::Selected, evs);
-        auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":")" + key + R"("})"});
-        cmp3("fillable=" + std::to_string(an.fillable()) + " d" + std::to_string(delays.begin()->first) + " " + key + " ms" + ms, full, alone, shared);
-      }
-    }
-  }
-}
-
-TEST(ReviewScratch, ClockTruth) {
-  auto evs = evsFrom(makeTicks(120), 30);
-  for (const std::string key : {"sma_20", "sma_5", "lastPrice"}) {
-    std::string json = R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":")" + key + R"("}}}})";
-    auto truth = runGen(json, Reads::All, evs, 40, {}, {"NVDA"}, nullptr, true);
-    auto full = runGen(json, Reads::All, evs);
-    auto alone = runGen(json, Reads::Selected, evs);
-    cmp3("truth-vs " + key + " (full slot=truth)", truth, alone, full);
-  }
-}
-
-TEST(ReviewScratch, ReadUnreadListenerRead) {
-  for (bool viaListener : {false, true}) {
-    LateRig r(5);
-    LateRig all(5);
-    all.store.declareLookback(kSym, "mean", kSpan);
-    auto rec = std::make_shared<Recorder>();
-    r.disp->registerListener(kSym, "mean", rec);
-    std::int64_t t = 0;
-    for (int i = 1; i <= 10; ++i) { r.tick(t = 100 * i, 10.0 + i); all.tick(t, 10.0 + i); }
-    r.disp->unregisterListener(kSym, "mean", rec);
-    for (int i = 11; i <= 30; ++i) { r.tick(t = 100 * i, 10.0 + 3 * i); all.tick(t, 10.0 + 3 * i); }
-    auto rec2 = std::make_shared<Recorder>();
-    if (viaListener) r.disp->registerListener(kSym, "mean", rec2);
-    r.tick(3100, 200.0); all.tick(3100, 200.0);
-    r.store.declareLookback(kSym, "mean", kSpan);
-    for (std::int64_t at : {1000, 1500, 2500, 2900, 3000, 3100}) {
-      auto a = r.store.getAsOf(kSym, "mean", at), b = all.store.getAsOf(kSym, "mean", at);
-      std::printf("viaListener=%d at=%lld warm=%d allwarm=%d val=%s all=%s same=%d\n", viaListener, (long long)at,
-                  r.warm(at), all.warm(at),
-                  a ? std::to_string(std::get<double>(*a)).c_str() : "-",
-                  b ? std::to_string(std::get<double>(*b)).c_str() : "-", sameValue(a, b));
-    }
-    r.store.withdrawLookback(kSym, "mean", kSpan);
-    all.store.withdrawLookback(kSym, "mean", kSpan);
-  }
-}
-
-TEST(ReviewScratch, ReadUnreadListenerReadLookback) {
-  LateRig r(5);
-  LateRig all(5);
-  all.store.declareLookback(kSym, "mean", kSpan);
-  r.store.declareLookback(kSym, "mean", kSpan);
-  std::int64_t t = 0;
-  for (int i = 1; i <= 10; ++i) { r.tick(t = 100 * i, 10.0 + i); all.tick(t, 10.0 + i); }
-  r.store.withdrawLookback(kSym, "mean", kSpan);
-  for (int i = 11; i <= 30; ++i) { r.tick(t = 100 * i, 10.0 + 3 * i); all.tick(t, 10.0 + 3 * i); }
-  auto rec2 = std::make_shared<Recorder>();
-  r.disp->registerListener(kSym, "mean", rec2);
-  r.tick(3100, 200.0); all.tick(3100, 200.0);
-  r.store.declareLookback(kSym, "mean", kSpan);
-  for (std::int64_t at : {1000, 1500, 2500, 2900, 3000, 3100}) {
-    auto a = r.store.getAsOf(kSym, "mean", at), b = all.store.getAsOf(kSym, "mean", at);
-    std::printf("LB at=%lld warm=%d allwarm=%d val=%s all=%s same=%d\n", (long long)at,
-                r.warm(at), all.warm(at),
-                a ? std::to_string(std::get<double>(*a)).c_str() : "-",
-                b ? std::to_string(std::get<double>(*b)).c_str() : "-", sameValue(a, b));
-  }
-  r.store.withdrawLookback(kSym, "mean", kSpan);
-  all.store.withdrawLookback(kSym, "mean", kSpan);
-}
-
-namespace {
-struct Builder final : INode {
-  Dispatcher* d; std::string key; std::shared_ptr<Recorder> child; bool built = false;
-  void onValue(const StreamValue&) override {
-    if (!built) { built = true; d->registerListener(kSym, key, child); }
-  }
-  void shutdown() noexcept override {}
-};
-}
-TEST(ReviewScratch, InlineRecheck) {
-  const auto ta = shortTa();
-  const auto ticks = makeTicks(60);
-  for (std::string later : {"ema_5", "macd_signal", "sma_3"}) {
-    std::vector<double> got[2];
-    for (int mode = 0; mode < 2; ++mode) {
-      Rig r(40, ta);
-      if (mode == 1) for (const auto& k : allKeys(ta)) r.store.declareRead(kSym, k);
-      auto b = std::make_shared<Builder>();
-      b->d = r.dispatcher.get(); b->key = later; b->child = std::make_shared<Recorder>();
-      r.dispatcher->registerListener(kSym, "sma_3", b);
-      r.feed(ticks);
-      got[mode] = b->child->seen;
-    }
-    for (std::size_t i = 0; i < std::min<std::size_t>(6, got[0].size()); ++i) std::printf("  #%zu sel=%.17g full=%.17g\n", i, got[0][i], got[1][i]);
-    std::size_t nd = 0; for (std::size_t i = 0; i < got[0].size(); ++i) nd += got[0][i] != got[1][i];
-    std::printf("  ndiff=%zu\n", nd);
-    std::printf("INLINE later=%s sel=%zu full=%zu equal=%d\n", later.c_str(), got[0].size(), got[1].size(), got[0] == got[1]);
-  }
-}
-
-TEST(ReviewScratch, PricelessBeforeAdmissionAlone) {
-  LateRig alone(5), co(5);
-  co.store.declareRead(kSym, "mean");
-  for (LateRig* r : {&alone, &co}) {
-    for (std::int64_t t : {10, 20, 30, 40, 50}) r->tick(t, std::nullopt);
-    r->tick(100, 10.0); r->tick(200, 11.0); r->tick(300, 12.0);
-  }
-  alone.store.declareRead(kSym, "mean");
-  std::printf("PB at300 alone=%d co=%d same=%d\n", alone.warm(300), co.warm(300),
-              sameValue(alone.store.get(kSym, "mean"), co.store.get(kSym, "mean")));
-  alone.tick(400, 13.0); co.tick(400, 13.0);
-  std::printf("PB at400 alone=%d co=%d\n", alone.warm(400), co.warm(400));
 }
