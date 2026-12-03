@@ -1106,3 +1106,24 @@ TEST(ReviewScratch, TwoSymbols) {
     cmp3(json, full, alone, shared);
   }
 }
+
+TEST(ReviewScratch, LatenessRefire) {
+  const auto ordered = makeTicks(120);
+  for (auto delays : std::vector<std::map<std::size_t, std::size_t>>{
+         {{25, 15}}, {{25, 15}, {33, 10}}, {{12, 30}, {26, 20}}, {{5, 40}}}) {
+    const auto live = withStragglers(ordered, delays);
+    auto evs = evsFrom(live, 30);
+    for (const std::string key : {"sma_20", "sma_5", "rsi_14"}) {
+      for (const std::string ms : {"5000", "2000"}) {
+        std::string json = R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":)" + ms +
+            R"(,"latenessMs":60000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":")" + key + R"("}}}})";
+        rapidjson::Document d; d.Parse(json.c_str());
+        auto an = engine::analyzeFill(d, util::Config{});
+        auto full = runGen(json, Reads::All, evs);
+        auto alone = runGen(json, Reads::Selected, evs);
+        auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":")" + key + R"("})"});
+        cmp3("fillable=" + std::to_string(an.fillable()) + " d" + std::to_string(delays.begin()->first) + " " + key + " ms" + ms, full, alone, shared);
+      }
+    }
+  }
+}
