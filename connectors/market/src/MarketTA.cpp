@@ -1044,9 +1044,10 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   if (!warmFrom) {
     // Not warm by this computer's count: cold until a later compute's warm
     // write (the engine's cold path; a returned time would be kept as warm).
-    return kept[*firstVersion].timeNs;
+    throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
+                             ": warm-up not met (cold)");
   }
-  return std::max(kept[*firstVersion].timeNs, *warmFrom);
+  return kept[*firstVersion].timeNs;
 }
 
 } // namespace krn
