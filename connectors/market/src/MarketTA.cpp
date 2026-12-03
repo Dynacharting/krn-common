@@ -13,6 +13,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <cstdio>
 #include <type_traits>
 #include <unordered_map>
 
@@ -942,6 +943,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   const bool sameSource = s.wantStore == ctx.store && s.wantDisp == ctx.dispatcher;
   bool wasWanted = sameSource && !s.want.empty();
   for (std::size_t slot : ks->second) wasWanted = wasWanted && s.want[slot];
+  std::fprintf(stderr, "LATEREAD %s/%s retDecl=%d wasWanted=%d from=%lld newest=%lld\n", read.streamKey.c_str(), read.field.c_str(), (int)read.retention.declared(), (int)wasWanted, (long long)read.fromNs(), (long long)read.newestNs);
   if (wasWanted) return std::nullopt;
   // Written once and unread since: the store may hold its stale versions over
   // the times it was not computed, which this answer cannot all rewrite (their
