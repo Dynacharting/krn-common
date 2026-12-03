@@ -715,3 +715,17 @@ TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
   EXPECT_EQ(alone.size() + 1, full.size()) << json;
   EXPECT_EQ(shared.size(), full.size()) << json;
 }
+
+TEST(MarketTALateRead, ZZProbe) {
+  for (const std::string head : {"sma_5", "macd_line", "momentum_10"})
+    for (bool on : {true, false}) {
+      const std::string json = R"({"streamKey":"NVDA","field":")" + head +
+          R"(","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
+      const auto full = runLate(json, Reads::All, on);
+      const auto alone = runLate(json, Reads::Selected, on);
+      const auto shared = runLate(json, Reads::CoReader, on);
+      std::printf("PROBE head=%s hook=%d full=%zu alone=%zu shared=%zu eqAlone=%d eqShared=%d\n",
+                  head.c_str(), on, full.size(), alone.size(), shared.size(),
+                  int(alone == full), int(shared == full));
+    }
+}
