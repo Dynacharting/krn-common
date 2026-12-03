@@ -1168,3 +1168,27 @@ TEST(ReviewScratch, ReadUnreadListenerRead) {
     all.store.withdrawLookback(kSym, "mean", kSpan);
   }
 }
+
+TEST(ReviewScratch, ReadUnreadListenerReadLookback) {
+  LateRig r(5);
+  LateRig all(5);
+  all.store.declareLookback(kSym, "mean", kSpan);
+  r.store.declareLookback(kSym, "mean", kSpan);
+  std::int64_t t = 0;
+  for (int i = 1; i <= 10; ++i) { r.tick(t = 100 * i, 10.0 + i); all.tick(t, 10.0 + i); }
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+  for (int i = 11; i <= 30; ++i) { r.tick(t = 100 * i, 10.0 + 3 * i); all.tick(t, 10.0 + 3 * i); }
+  auto rec2 = std::make_shared<Recorder>();
+  r.disp->registerListener(kSym, "mean", rec2);
+  r.tick(3100, 200.0); all.tick(3100, 200.0);
+  r.store.declareLookback(kSym, "mean", kSpan);
+  for (std::int64_t at : {1000, 1500, 2500, 2900, 3000, 3100}) {
+    auto a = r.store.getAsOf(kSym, "mean", at), b = all.store.getAsOf(kSym, "mean", at);
+    std::printf("LB at=%lld warm=%d allwarm=%d val=%s all=%s same=%d\n", (long long)at,
+                r.warm(at), all.warm(at),
+                a ? std::to_string(std::get<double>(*a)).c_str() : "-",
+                b ? std::to_string(std::get<double>(*b)).c_str() : "-", sameValue(a, b));
+  }
+  r.store.withdrawLookback(kSym, "mean", kSpan);
+  all.store.withdrawLookback(kSym, "mean", kSpan);
+}
