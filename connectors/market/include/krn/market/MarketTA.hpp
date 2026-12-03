@@ -197,8 +197,13 @@ public:
   //     count can only be lower than the engine's: colder, never warmer.
   // nullopt (not its key, so the engine leaves the key as it is) for a key
   // that is not a TA output (bid, ask, spread and timestamp are written on
-  // every trade, read or not), for a symbol not admitted, and when the
-  // answer writes no value (live would have written none either).
+  // every trade, read or not), for a symbol not admitted, for a key some
+  // other reader already reads (computed all along: its warmth is its real
+  // computes', untouched), and when the answer writes no value (live would
+  // have written none either). Cold (a throw, krn's cold path) when the
+  // warm-up is not met by that count, when no kept window answers a key
+  // written before, and for a key written before and unread since (the
+  // store may hold its stale versions under the old warmth).
   //
   // A reader built by this computer's OWN push (a split child under a TA key,
   // pool-less) is answered by the engine after the computer loops, after that
@@ -244,6 +249,7 @@ private:
     // ENC-1921: calls for this symbol so far (priced or not, once admitted),
     // and whether a tick ever arrived before the newest kept time (late).
     std::uint64_t                   calls { 0 };
+    std::uint64_t                   lastPricedCall { 0 };   // the newest priced call's index
     bool                            lateSeen { false };
   };
 
