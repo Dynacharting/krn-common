@@ -447,6 +447,12 @@ TEST(MarketTAReadSelection, ASealedReadSetSelectsTheSame) {
 }
 
 namespace {
+std::string refusals(const engine::FillAnalysis& a) {
+  std::string out;
+  for (const auto& r : a.refusals) out += "\n  refused: " + r.culprit + ": " + r.reason;
+  return out;
+}
+
 struct Sink final : INode {
   std::vector<double> out;
   void onValue(const StreamValue& sv) override {
@@ -514,7 +520,7 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
         R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json;
+    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json << refusals(engine::analyzeFill(d, cfg));
     const auto now = runTree(json, false);
     const auto old = runTree(json, true);
     ASSERT_GT(old.size(), 40u) << json;
