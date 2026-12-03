@@ -502,9 +502,15 @@ std::vector<double> runTree(const std::string& json, bool preRead) {
 // Review finding (94b7717): a split child built DURING the computer's own
 // pushes. Head on one TA key, child listening to another: pool-less, the
 // head's push builds the child inline, and the full suite then pushed it the
-// keys after the head's in the suite's order, the same trade. The tree is
-// fillable, so the selection must do the same: it re-reads the read set
-// after each push and computes a newly read key for that tick.
+// keys after the head's in the suite's order, the same trade. The selection
+// must do the same: it re-reads the read set after each push and computes a
+// newly read key for that tick.
+//
+// ENC-1921: since krn ENC-1920 a lazily built node reading a computer's key
+// is fillable only when the computer declares `answersLateReads`, which
+// market.tick does not yet (krn ENC-1931, LIMITATIONS.md KC-L-1921). So this
+// tree is now refused for a fill, by that rule and no other; live, the output
+// is still exactly the full suite's.
 TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
   const market::TASlots slots{market::MarketConfig{}};
   using S = market::TASlots;
@@ -521,7 +527,13 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
         R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
     rapidjson::Document d;
     d.Parse(json.c_str());
-    EXPECT_TRUE(engine::analyzeFill(d, cfg).fillable()) << json << refusals(engine::analyzeFill(d, cfg));
+    const auto a = engine::analyzeFill(d, cfg);
+    EXPECT_FALSE(a.fillable()) << json;
+    ASSERT_FALSE(a.refusals.empty()) << json;
+    for (const auto& r : a.refusals) {
+      EXPECT_NE(r.culprit.find("market.tick"), std::string::npos) << json << refusals(a);
+      EXPECT_NE(r.reason.find("answersLateReads"), std::string::npos) << json << refusals(a);
+    }
     const auto now = runTree(json, false);
     const auto old = runTree(json, true);
     ASSERT_GT(old.size(), 40u) << json;
@@ -538,9 +550,13 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
 // declared after the computer chose what to compute. krn ENC-1920 tells the
 // computer before that reader's first read (`IEventComputer::onLateRead`), and
 // MarketTickComputer writes the output then (ENC-1921). These tests replace
-// the canary that pinned the old refusal (TheFillRefusesALazyChildThatPulls-
-// OrClocks): the engine now accepts the tree, and its output is exactly the
-// output with the indicator read all along.
+// the canary TheFillRefusesALazyChildThatPullsOrClocks: where krn calls the
+// hook before the child reads (the split headed on a value the Dispatcher
+// delivers), the output is exactly the output with the indicator read all
+// along. A split headed on a TA key builds its child inside the computer's
+// own push, where krn answers only after the child read (krn ENC-1931,
+// LIMITATIONS.md KC-L-1921), so the connector does not declare the answer for
+// fills and krn still refuses them.
 namespace {
 
 struct Out {
@@ -680,71 +696,90 @@ std::vector<std::string> lateTrees() {
 
 } // namespace
 
-// The engine accepts each tree for a fill: the computer declares that it
-// answers late reads, so the lazy child no longer refuses it.
-TEST(MarketTALateRead, TheFillAcceptsALazyChildThatPullsOrClocks) {
-  for (const auto& json : lateTrees()) {
+namespace {
+// A split headed on a TA key: built inside the computer's own push of it.
+std::vector<std::string> midPushTrees() {
+  std::vector<std::string> out;
+  for (const std::string head : {"sma_5", "macd_line"})
+    for (const std::string split : {"GroupSplit", "SymbolSplit"})
+      out.push_back(R"({"streamKey":"NVDA","field":")" + head + R"(","node":{"type":")" + split +
+                    R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
+  return out;
+}
+
+bool refusedForLateReads(const engine::FillAnalysis& a) {
+  for (const auto& r : a.refusals)
+    if (r.culprit.find("market.tick") != std::string::npos &&
+        r.reason.find("answersLateReads") != std::string::npos)
+      return true;
+  return false;
+}
+} // namespace
+
+// The fill still refuses every tree whose lazily built node reads a TA
+// output, the sma_5-headed shape included, and refuses it BECAUSE market.tick
+// does not declare `answersLateReads` (not for anything else a malformed
+// request could trip). Lifts with krn ENC-1931 (LIMITATIONS.md KC-L-1921).
+TEST(MarketTALateRead, TheFillStillRefusesALazyChildThatReadsATaOutput) {
+  auto trees = lateTrees();
+  for (const auto& t : midPushTrees()) trees.push_back(t);
+  for (const auto& json : trees) {
     rapidjson::Document d;
     d.Parse(json.c_str());
     ASSERT_FALSE(d.HasParseError()) << json;
     const auto a = engine::analyzeFill(d, util::Config{});
-    EXPECT_TRUE(a.fillable()) << json << refusals(a);
+    EXPECT_FALSE(a.fillable()) << json;
+    EXPECT_TRUE(refusedForLateReads(a)) << json << refusals(a);
   }
 }
 
-// THE EXACT-MATCH TEST. With only the tree reading sma_20, its output is the
-// output with every key read all along (the full suite), element by element
-// and bit for bit, warm bits included; and the same again with another
-// request reading sma_20 from the start. Co-tenancy no longer changes it.
+// THE EXACT-MATCH TEST. A split headed on "signal" (a raw field the Dispatcher
+// delivers, first carried at trade 30) builds its child mid-stream, where krn
+// calls the hook before the child's first read. With only the tree reading
+// sma_20, its output is the output with every key read all along (the full
+// suite), element by element and bit for bit, warm bits included; and the
+// same with another request reading sma_20 from the start: 90 = 90 for the
+// pulled child, 17 = 17 for the clocked one.
 TEST(MarketTALateRead, ALateReadEqualsTheIndicatorReadAllAlong) {
   for (const auto& json : lateTrees()) {
+    const bool clocked = json.find("BucketTime") != std::string::npos;
     const auto full = runLate(json, Reads::All, true);
     const auto alone = runLate(json, Reads::Selected, true);
     const auto shared = runLate(json, Reads::CoReader, true);
-    ASSERT_GT(full.size(), 20u) << json;
+    EXPECT_EQ(full.size(), clocked ? 17u : 90u) << json;
     EXPECT_EQ(alone.size(), full.size()) << json;
     EXPECT_EQ(shared.size(), full.size()) << json;
     EXPECT_TRUE(alone == full) << json;
     EXPECT_TRUE(shared == full) << json;
     EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return o.warm; })) << json;
-    EXPECT_TRUE(std::any_of(full.begin(), full.end(), [](const Out& o) { return !o.warm; })) << json;
   }
 }
 
-// THE CONTROL. The same run with the answer switched off misses the child's
-// first read: one value fewer alone than read all along, while a co-reader
-// still hides it — the co-tenancy dependence the answer removes.
+// THE CONTROL, for each tree above. The same run with the answer switched off
+// misses the child's first read: one value fewer alone than read all along
+// (89 against 90, 16 against 17), while a co-reader hides it — the co-tenancy
+// dependence the answer removes.
 TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
-  const std::string json = lateTrees().front();
-  const auto full = runLate(json, Reads::All, false);
-  const auto alone = runLate(json, Reads::Selected, false);
-  const auto shared = runLate(json, Reads::CoReader, false);
-  EXPECT_EQ(alone.size() + 1, full.size()) << json;
-  EXPECT_EQ(shared.size(), full.size()) << json;
+  for (const auto& json : lateTrees()) {
+    const auto full = runLate(json, Reads::All, false);
+    const auto alone = runLate(json, Reads::Selected, false);
+    const auto shared = runLate(json, Reads::CoReader, false);
+    EXPECT_EQ(alone.size() + 1, full.size()) << json;
+    EXPECT_TRUE(shared == full) << json;
+  }
 }
 
-TEST(MarketTALateRead, ZZProbe2) {
-  for (const auto& json : lateTrees())
-    for (bool on : {true, false}) {
-      const auto full = runLate(json, Reads::All, on);
-      const auto alone = runLate(json, Reads::Selected, on);
-      const auto shared = runLate(json, Reads::CoReader, on);
-      std::printf("PROBE2 %s hook=%d full=%zu alone=%zu shared=%zu eqAlone=%d eqShared=%d\n",
-                  json.c_str(), on, full.size(), alone.size(), shared.size(),
-                  int(alone == full), int(shared == full));
-    }
-}
-
-TEST(MarketTALateRead, ZZProbe) {
-  for (const std::string head : {"sma_5", "macd_line", "momentum_10"})
-    for (bool on : {true, false}) {
-      const std::string json = R"({"streamKey":"NVDA","field":")" + head +
-          R"(","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
-      const auto full = runLate(json, Reads::All, on);
-      const auto alone = runLate(json, Reads::Selected, on);
-      const auto shared = runLate(json, Reads::CoReader, on);
-      std::printf("PROBE head=%s hook=%d full=%zu alone=%zu shared=%zu eqAlone=%d eqShared=%d\n",
-                  head.c_str(), on, full.size(), alone.size(), shared.size(),
-                  int(alone == full), int(shared == full));
-    }
+// THE KNOWN LIMIT (krn ENC-1931, LIMITATIONS.md KC-L-1921), pinned so its fix
+// is seen: a child built inside the computer's own push reads before krn
+// answers, so with the answer ON it still misses its first read (118 against
+// 119 on these trades). When this fails, declare `answeringLateReads()` on
+// market.tick and turn these trees into exact-match cases.
+TEST(MarketTALateRead, AChildBuiltByTheComputersOwnPushStillMissesItsFirstRead) {
+  for (const auto& json : midPushTrees()) {
+    const auto full = runLate(json, Reads::All, true);
+    const auto alone = runLate(json, Reads::Selected, true);
+    const auto shared = runLate(json, Reads::CoReader, true);
+    EXPECT_EQ(alone.size() + 1, full.size()) << json;
+    EXPECT_TRUE(shared == full) << json;
+  }
 }

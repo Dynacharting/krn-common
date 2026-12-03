@@ -383,13 +383,16 @@ void MarketConnector::registerWith(engine::EngineRegistries& reg) {
       d.count = static_cast<std::uint64_t>(H);
       // L1 source: trades (ENC-1865, D-i): trade ticks from the trades table
       // or derived from MBO executions (ENC-1768).
-      // Late reads (ENC-1921, krn ENC-1920): answered. A reader of a TA
-      // output that appears mid-stream (a split child built on its key's
-      // first value) gets the output written before its first read, exact or
-      // cold (MarketTickComputer::onLateRead). Without it krn refuses every
-      // fill whose lazily built node reads one of the listed outputs.
-      auto f = engine::FillDeclaration::replayableWith(d)
-                   .readingL1("trades").writingAsOf().answeringLateReads();
+      // Late reads (ENC-1921, krn ENC-1920): implemented, NOT declared. The
+      // computer answers a reader of a TA output that appears mid-stream
+      // (MarketTickComputer::onLateRead), live and in a replay alike. But a
+      // split child built by the computer's OWN push (a split headed on a TA
+      // key) is answered by krn only after that push, after the child's first
+      // read, so its output still depends on co-tenancy (krn ENC-1931;
+      // LIMITATIONS.md KC-L-1921). Until krn fixes that, `answersLateReads`
+      // stays undeclared and krn refuses every fill whose lazily built node
+      // reads one of the listed outputs: refused, never approximated.
+      auto f = engine::FillDeclaration::replayableWith(d).readingL1("trades").writingAsOf();
       // Per output field (ENC-1905, krn ENC-1904; chart-fill SPEC D-p): every
       // key the computer writes or notifies, each with the earlier trades
       // after which it equals live (market::tickOutputWarmups). So a tree
