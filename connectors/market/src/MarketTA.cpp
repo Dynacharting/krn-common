@@ -653,12 +653,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   // written below. A brand-new symbol that exceeds _maxSymbols is dropped
   // outright so it cannot leak bid/ask/spread/timestamp atomics into the store
   // (which would grow AtomicStore unboundedly despite the cap).
-  SymbolState* statePtr = nullptr;
-  {
-    std::shared_lock<std::shared_mutex> rlock(_histMutex);
-    auto it = _symbols.find(symbol);
-    if (it != _symbols.end()) statePtr = it->second.get();
-  }
+  SymbolState* statePtr = findSymbol(symbol);
   if (!statePtr) {
     std::unique_lock<std::shared_mutex> lock(_histMutex);
     auto it = _symbols.find(symbol);
@@ -670,6 +665,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   }
   SymbolState& s = *statePtr;
   std::unique_lock<std::mutex> symLock(s.mx);
+  const std::uint64_t call = s.calls++;
 
   // Symbol admitted — now safe to publish the base atomics. Each is a value
   // of this tick alone, so it is written at this tick's event time.
@@ -688,7 +684,8 @@ void MarketTickComputer::compute(const std::string& symbol,
       [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
   const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
   std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
-  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}});
+  if (pos != kept.end()) s.lateSeen = true;   // ENC-1921
+  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}, call});
   if (newTime) ++s.times;
   const std::size_t H = _maxHistory;
   // Within one event time only the last H ticks can ever enter a window: a
