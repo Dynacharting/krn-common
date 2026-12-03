@@ -967,3 +967,142 @@ TEST(MarketTALateRead, ControlWithoutTheAnswerAChildBuiltByAPushMissesItsFirstRe
     EXPECT_TRUE(shared == full) << json;
   }
 }
+
+// ===== SCRATCH (review) =====
+namespace {
+struct Ev { std::string sym; std::int64_t ms; std::optional<double> price; bool signal; };
+std::vector<Out> runGen(const std::string& json, Reads reads, const std::vector<Ev>& evs,
+                        int H = 40, std::vector<std::string> coJsons = {},
+                        std::vector<std::string> allSyms = {"NVDA"},
+                        std::vector<Out>* coOut = nullptr) {
+  OnlyMarketTick only(true);
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  util::Config cfg;
+  cfg.taHistoryMax = H;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  if (reads == Reads::All)
+    for (const auto& s : allSyms)
+      for (const auto& k : allKeys(market::MarketConfig{})) store.declareRead(s, k);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  std::vector<tree::BuiltChain> chains;
+  std::vector<std::shared_ptr<OutSink>> cos;
+  if (reads == Reads::CoReader) {
+    for (auto& cj : coJsons) {
+      rapidjson::Document co;
+      co.Parse(cj.c_str());
+      EXPECT_FALSE(co.HasParseError()) << cj;
+      cos.push_back(std::make_shared<OutSink>());
+      chains.push_back(tree::buildForRequest(co, deps, cos.back()));
+    }
+  }
+  auto sink = std::make_shared<OutSink>();
+  chains.push_back(tree::buildForRequest(d, deps, sink));
+  for (const auto& e : evs) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    if (e.price) p->AddMember("price", *e.price, p->GetAllocator());
+    p->AddMember("volume", 3.0, p->GetAllocator());
+    if (e.signal) p->AddMember("signal", e.price ? *e.price : 1.0, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = e.sym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + e.ms) * kMsNs;
+    disp.onTick(ev);
+  }
+  for (auto& c : chains) {
+    for (auto& n : c.keepAlive) if (n) n->shutdown();
+    if (c.head) c.head->shutdown();
+  }
+  if (coOut && !cos.empty()) *coOut = cos.front()->out;
+  return sink->out;
+}
+std::string dump(const std::vector<Out>& o) {
+  std::string s;
+  for (auto& x : o) s += std::to_string((x.t / kMsNs) - kT0Ms) + ":" + std::to_string(x.v) + (x.warm ? "w " : "c ");
+  return s;
+}
+void cmp3(const std::string& tag, const std::vector<Out>& full, const std::vector<Out>& alone,
+          const std::vector<Out>& shared) {
+  bool a = alone == full, s = shared == full;
+  std::printf("[%s] full=%zu alone=%zu shared=%zu  alone==full:%d shared==full:%d\n", tag.c_str(),
+              full.size(), alone.size(), shared.size(), a, s);
+  if (!a || !s) {
+    std::printf("  full : %s\n  alone: %s\n  share: %s\n", dump(full).c_str(), dump(alone).c_str(), dump(shared).c_str());
+  }
+}
+std::vector<Ev> evsFrom(const std::vector<Tick>& t, std::size_t signalFrom, const std::string& sym = "NVDA") {
+  std::vector<Ev> out;
+  for (std::size_t i = 0; i < t.size(); ++i) out.push_back(Ev{sym, t[i].ms, t[i].price, i >= signalFrom});
+  return out;
+}
+} // namespace
+
+TEST(ReviewScratch, Stragglers) {
+  const auto ordered = makeTicks(120);
+  const auto live = withStragglers(ordered, {{7, 5}, {28, 6}, {29, 3}, {45, 20}, {60, 2}, {90, 1}});
+  // signal from arrival 30
+  auto evs = evsFrom(live, 30);
+  for (const auto& json : lateTrees()) {
+    auto full = runGen(json, Reads::All, evs);
+    auto alone = runGen(json, Reads::Selected, evs);
+    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})"});
+    cmp3("straggler " + json, full, alone, shared);
+  }
+  for (const auto& json : midPushTrees()) {
+    auto full = runGen(json, Reads::All, evs);
+    auto alone = runGen(json, Reads::Selected, evs);
+    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})"});
+    cmp3("straggler-mid " + json, full, alone, shared);
+  }
+}
+
+TEST(ReviewScratch, ListenerAndNested) {
+  auto evs = evsFrom(makeTicks(120), 30);
+  std::vector<std::string> trees = {
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_20"}}})",
+    R"({"streamKey":"NVDA","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_20"}}})",
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}}}})",
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"GroupSplit","child":{"type":"Listener","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"Listener","field":"rsi_14","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}}}}}})",
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"rsi_14"}}}})",
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":3000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_5"}}}})",
+  };
+  for (const auto& json : trees) {
+    rapidjson::Document d; d.Parse(json.c_str());
+    auto a = engine::analyzeFill(d, util::Config{});
+    std::printf("fillable=%d %s%s\n", a.fillable(), json.c_str(), refusals(a).c_str());
+    auto full = runGen(json, Reads::All, evs);
+    auto alone = runGen(json, Reads::Selected, evs);
+    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})", R"({"streamKey":"NVDA","field":"rsi_14"})", R"({"streamKey":"NVDA","field":"sma_5"})"});
+    cmp3(json, full, alone, shared);
+  }
+}
+
+TEST(ReviewScratch, TwoSymbols) {
+  auto a = makeTicks(120, 1), b = makeTicks(120, 2);
+  std::vector<Ev> evs;
+  for (std::size_t i = 0; i < 120; ++i) {
+    evs.push_back(Ev{"NVDA", a[i].ms, a[i].price, i >= 30});
+    evs.push_back(Ev{"AMD", b[i].ms + 1, b[i].price, i >= 50});
+  }
+  std::vector<std::string> trees = {
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"SymbolSplit","child":{"type":"AtomicAccessor","field":"sma_20"}}})",
+    R"({"streamKey":"AMD","field":"signal","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}})",
+    R"({"streamKey":"NVDA","field":"sma_5","node":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"AMD","field":"sma_20"}}})",
+    R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,"child":{"type":"GroupSplit","child":{"type":"AtomicAccessor","streamKey":"AMD","field":"sma_20"}}}})",
+  };
+  for (const auto& json : trees) {
+    rapidjson::Document d; d.Parse(json.c_str());
+    auto an = engine::analyzeFill(d, util::Config{});
+    std::printf("fillable=%d %s%s\n", an.fillable(), json.c_str(), refusals(an).c_str());
+    auto full = runGen(json, Reads::All, evs, 40, {}, {"NVDA", "AMD"});
+    auto alone = runGen(json, Reads::Selected, evs);
+    auto shared = runGen(json, Reads::CoReader, evs, 40, {R"({"streamKey":"NVDA","field":"sma_20"})", R"({"streamKey":"AMD","field":"sma_20"})"});
+    cmp3(json, full, alone, shared);
+  }
+}

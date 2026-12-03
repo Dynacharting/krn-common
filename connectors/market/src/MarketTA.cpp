@@ -942,7 +942,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   const bool sameSource = s.wantStore == ctx.store && s.wantDisp == ctx.dispatcher;
   bool wasWanted = sameSource && !s.want.empty();
   for (std::size_t slot : ks->second) wasWanted = wasWanted && s.want[slot];
-  (void)wasWanted;
+  if (wasWanted) return std::nullopt;
   // Written once and unread since: the store may hold its stale versions over
   // the times it was not computed, which this answer cannot all rewrite (their
   // windows may be dropped), and the engine keeps the key's old warmth. So
