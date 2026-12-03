@@ -1040,7 +1040,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   // Already read and written: versions written, warmth left as its writes
   // made it (nullopt: the engine changes nothing for the key).
   if (keepWarmth) return std::nullopt;
-  if (false && staleWritten) {
+  if (staleWritten) {
     // Read before, then unread: versions from the unread span may still be
     // in the store under the key's old warmth. Cold until a later compute's
     // warm write, never warm over a value this answer could not recompute.
