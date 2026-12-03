@@ -634,7 +634,8 @@ constexpr std::size_t kSignalFrom = 30;
 
 // The tree on a pool-less Dispatcher (the fill replay's shape) whose tick
 // computer is the registry's market.tick, over `kLateTicks` trades.
-std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads) {
+std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads,
+                         std::size_t signalFrom = kSignalFrom) {
   OnlyMarketTick only(lateReads);
   EXPECT_EQ(only.found(), 1u) << "the bootstrap's market.tick registration";
   rapidjson::Document d;
@@ -664,7 +665,7 @@ std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads) {
     p->SetObject();
     p->AddMember("price", t.price, p->GetAllocator());
     p->AddMember("volume", t.volume, p->GetAllocator());
-    if (i >= kSignalFrom) p->AddMember("signal", t.price, p->GetAllocator());
+    if (i >= signalFrom) p->AddMember("signal", t.price, p->GetAllocator());
     Event ev;
     ev.type = "tick";
     ev.symbol = kSym;
