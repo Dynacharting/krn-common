@@ -660,11 +660,11 @@ std::vector<std::string> lateTrees() {
   std::vector<std::string> out;
   for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
     // A pulled child: reads sma_20 as each trade's price arrives.
-    out.push_back(R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" + split +
+    out.push_back(R"({"streamKey":"NVDA","field":"price","node":{"type":")" + split +
                   R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
     // A clocked child: the split under a bucketing clock, which re-reads
     // sma_20 as of each bar's own last event time (a lookback).
-    out.push_back(R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":"BucketTime","ms":5000,)"
+    out.push_back(R"({"streamKey":"NVDA","field":"price","node":{"type":"BucketTime","ms":5000,)"
                   R"("child":{"type":")" + split +
                   R"(","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}}})");
   }
