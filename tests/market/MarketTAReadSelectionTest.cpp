@@ -807,35 +807,47 @@ constexpr std::int64_t kSpan = 1'000'000;   // a lookback wider than every test
 // from the start (live's first warm write), cold before it, and the same
 // values as of every time. In order (warm from the 5th trade, at 500), and
 // with a tick arriving late below that point (live's first warm write is
-// still at 500: the late tick, though at 150, came after it).
+// still at 500: the late tick, though at 150, came after it) — once with the
+// oldest tick dropped, and once with every tick kept (a lookback on another
+// key, `vwap`, keeps them), where the late tick's window is known and its
+// call is past the warm-up, yet live was not warm at 150.
 TEST(MarketTALateRead, ALateLookbackIsWarmFromLivesFirstWarmWrite) {
-  const std::vector<std::vector<std::int64_t>> arrivals = {
-    {100, 200, 300, 400, 500},
-    {100, 200, 300, 400, 500, 150}};
-  for (const auto& times : arrivals) {
-    const bool inOrder = std::is_sorted(times.begin(), times.end());
-    auto feed = [&times](LateRig& r) {
-      for (std::size_t i = 0; i < times.size(); ++i) r.tick(times[i], 10.0 + 1.5 * static_cast<double>(i));
+  struct Case { std::vector<std::int64_t> times; bool keepAll; };
+  const std::vector<Case> cases = {
+    {{100, 200, 300, 400, 500}, false},
+    {{100, 200, 300, 400, 500, 150}, false},
+    {{100, 200, 300, 400, 500, 150}, true}};
+  for (const auto& c : cases) {
+    const std::string at = " arrivals " + std::to_string(c.times.size()) +
+                           (c.keepAll ? " keepAll" : "");
+    const bool nothingDropped = c.keepAll || std::is_sorted(c.times.begin(), c.times.end());
+    auto feed = [&c](LateRig& r) {
+      for (std::size_t i = 0; i < c.times.size(); ++i)
+        r.tick(c.times[i], 10.0 + 1.5 * static_cast<double>(i));
     };
     LateRig late(5);
+    if (c.keepAll) late.store.declareLookback(kSym, "vwap", kSpan);
     feed(late);
     late.store.declareLookback(kSym, "mean", kSpan);
     LateRig all(5);
+    if (c.keepAll) all.store.declareLookback(kSym, "vwap", kSpan);
     all.store.declareLookback(kSym, "mean", kSpan);
     feed(all);
     for (std::int64_t t : {100, 150, 200, 300, 400, 499, 500}) {
-      EXPECT_EQ(late.warm(t), all.warm(t)) << t << " arrivals " << times.size();
-      // Warm means exact. In order nothing was dropped, so every time is;
-      // with the late tick, the oldest kept tick was dropped and the windows
-      // that need it are not written (cold, never guessed).
-      if (late.warm(t) || inOrder)
+      EXPECT_EQ(late.warm(t), all.warm(t)) << t << at;
+      // Warm means exact. With nothing dropped every time is; with the oldest
+      // tick dropped, the windows that need it are not written (cold, never
+      // guessed).
+      if (late.warm(t) || nothingDropped)
         EXPECT_TRUE(sameValue(late.store.getAsOf(kSym, "mean", t), all.store.getAsOf(kSym, "mean", t)))
-            << t << " arrivals " << times.size();
+            << t << at;
     }
-    EXPECT_FALSE(all.warm(400));
-    EXPECT_TRUE(all.warm(500));
-    late.store.withdrawLookback(kSym, "mean", kSpan);
-    all.store.withdrawLookback(kSym, "mean", kSpan);
+    EXPECT_FALSE(all.warm(400)) << at;
+    EXPECT_TRUE(all.warm(500)) << at;
+    for (LateRig* r : {&late, &all}) {
+      r->store.withdrawLookback(kSym, "mean", kSpan);
+      if (c.keepAll) r->store.withdrawLookback(kSym, "vwap", kSpan);
+    }
   }
 }
 
