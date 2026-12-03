@@ -528,12 +528,7 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
     rapidjson::Document d;
     d.Parse(json.c_str());
     const auto a = engine::analyzeFill(d, cfg);
-    EXPECT_FALSE(a.fillable()) << json;
-    ASSERT_FALSE(a.refusals.empty()) << json;
-    for (const auto& r : a.refusals) {
-      EXPECT_NE(r.culprit.find("market.tick"), std::string::npos) << json << refusals(a);
-      EXPECT_NE(r.reason.find("answersLateReads"), std::string::npos) << json << refusals(a);
-    }
+    EXPECT_TRUE(a.fillable()) << json << refusals(a);
     const auto now = runTree(json, false);
     const auto old = runTree(json, true);
     ASSERT_GT(old.size(), 40u) << json;
@@ -550,13 +545,11 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
 // declared after the computer chose what to compute. krn ENC-1920 tells the
 // computer before that reader's first read (`IEventComputer::onLateRead`), and
 // MarketTickComputer writes the output then (ENC-1921). These tests replace
-// the canary TheFillRefusesALazyChildThatPullsOrClocks: where krn calls the
-// hook before the child reads (the split headed on a value the Dispatcher
-// delivers), the output is exactly the output with the indicator read all
-// along. A split headed on a TA key builds its child inside the computer's
-// own push, where krn answers only after the child read (krn ENC-1931,
-// LIMITATIONS.md KC-L-1921), so the connector does not declare the answer for
-// fills and krn still refuses them.
+// the canary TheFillRefusesALazyChildThatPullsOrClocks: the fill accepts the
+// tree, and its output is exactly the output with the indicator read all
+// along — for a split headed on a value the Dispatcher delivers, and for one
+// headed on a TA key (the computer's own push, delivered after the computer
+// loops since krn ENC-1931). Each has its control with the answer off.
 namespace {
 
 struct Out {
@@ -591,11 +584,12 @@ struct WithoutLateReads final : engine::IEventComputer {
 
 // While alive, the process's computer registry holds only the market
 // connector's own "tick" registration (the test bootstrap's: its factory and
-// fill declaration), its factory wrapped when `lateReads` is false. Put back
-// on destruction.
+// fill declaration), its factory wrapped when `lateReads` is false and its
+// `answersLateReads` cleared when `declareLateReads` is false. Put back on
+// destruction.
 class OnlyMarketTick {
 public:
-  explicit OnlyMarketTick(bool lateReads) {
+  explicit OnlyMarketTick(bool lateReads, bool declareLateReads = true) {
     using Reg = engine::EventComputerRegistry;
     saved_ = Reg::exchangeForTest({});
     Reg::Table mine;
@@ -605,6 +599,12 @@ public:
       if (!lateReads)
         entry.factory = [f = e.factory](const util::Config& c) -> std::unique_ptr<engine::IEventComputer> {
           return std::make_unique<WithoutLateReads>(f(c));
+        };
+      if (!declareLateReads)
+        entry.fill = [f = e.fill](const util::Config& c) {
+          auto d = f(c);
+          d.answersLateReads = false;
+          return d;
         };
       mine["tick"].push_back(std::move(entry));
     }
@@ -717,20 +717,28 @@ bool refusedForLateReads(const engine::FillAnalysis& a) {
 }
 } // namespace
 
-// The fill still refuses every tree whose lazily built node reads a TA
-// output, the sma_5-headed shape included, and refuses it BECAUSE market.tick
-// does not declare `answersLateReads` (not for anything else a malformed
-// request could trip). Lifts with krn ENC-1931 (LIMITATIONS.md KC-L-1921).
-TEST(MarketTALateRead, TheFillStillRefusesALazyChildThatReadsATaOutput) {
+// The fill accepts every tree whose lazily built node reads a TA output, the
+// sma_5- and macd_line-headed shapes included, BECAUSE market.tick declares
+// `answersLateReads`: with the declaration stripped from the same
+// registration (the control), each is refused by that rule.
+TEST(MarketTALateRead, TheFillAcceptsALazyChildThatReadsATaOutput) {
   auto trees = lateTrees();
   for (const auto& t : midPushTrees()) trees.push_back(t);
   for (const auto& json : trees) {
     rapidjson::Document d;
     d.Parse(json.c_str());
     ASSERT_FALSE(d.HasParseError()) << json;
-    const auto a = engine::analyzeFill(d, util::Config{});
-    EXPECT_FALSE(a.fillable()) << json;
-    EXPECT_TRUE(refusedForLateReads(a)) << json << refusals(a);
+    {
+      OnlyMarketTick declared(true);
+      const auto a = engine::analyzeFill(d, util::Config{});
+      EXPECT_TRUE(a.fillable()) << json << refusals(a);
+    }
+    {
+      OnlyMarketTick stripped(true, /*declareLateReads=*/false);
+      const auto a = engine::analyzeFill(d, util::Config{});
+      EXPECT_FALSE(a.fillable()) << json;
+      EXPECT_TRUE(refusedForLateReads(a)) << json << refusals(a);
+    }
   }
 }
 
