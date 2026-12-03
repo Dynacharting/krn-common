@@ -526,8 +526,10 @@ TEST(MarketTAReadSelection, ASplitChildBuiltByAPushGetsTheSameTradesLaterKeys) {
 
 TEST(MarketTAReadSelection, ZZProbeLazyPull) {
   for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
-    const std::string json = R"({"streamKey":"NVDA","field":"lastPrice","node":{"type":")" +
+   for (const std::string head : {"lastPrice", "sma_5", "macd_line"}) {
+    const std::string json = R"({"streamKey":"NVDA","field":")" + head + R"(","node":{"type":")" +
         split + R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})";
+    std::cout << json << "\n";
     rapidjson::Document d; d.Parse(json.c_str());
     util::Config cfg;
     const auto a = engine::analyzeFill(d, cfg);
@@ -539,6 +541,7 @@ TEST(MarketTAReadSelection, ZZProbeLazyPull) {
     std::size_t diff = 0, off = old.size() - std::min(old.size(), now.size());
     for (std::size_t i = 0; i < now.size() && i + off < old.size(); ++i) diff += std::memcmp(&now[i], &old[i + off], 8) != 0;
     std::cout << "  differing(aligned-at-end)=" << diff << "\n";
+   }
   }
 }
 
