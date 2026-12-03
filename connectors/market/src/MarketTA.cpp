@@ -898,6 +898,7 @@ void MarketTickComputer::compute(const std::string& symbol,
     bool grew = false;
     for (std::size_t j = 0; j < now.size(); ++j)
       if (now[j] && !ownWant[j]) { ownWant[j] = 1; grew = true; }
+    std::fprintf(stderr, "RECHECK gen moved grew=%d\n", (int)grew);
     if (!grew) continue;
     // The pushed entry is the c-th one named `key` (a period listed twice is
     // two entries of one key); find it in the wider, same-ordered result.
