@@ -611,6 +611,10 @@ enum class Reads {
 };
 
 constexpr std::size_t kLateTicks = 120;
+// The trade from which the feed carries the raw field "signal" (its price).
+// A split headed on it builds its child there, mid-stream, with sma_20
+// already flowing: the child's first read is the late one.
+constexpr std::size_t kSignalFrom = 30;
 
 // The tree on a pool-less Dispatcher (the fill replay's shape) whose tick
 // computer is the registry's market.tick, over `kLateTicks` trades.
@@ -637,11 +641,14 @@ std::vector<Out> runLate(const std::string& json, Reads reads, bool lateReads) {
   }
   auto sink = std::make_shared<OutSink>();
   chains.push_back(tree::buildForRequest(d, deps, sink));
-  for (const Tick& t : makeTicks(kLateTicks)) {
+  const auto ticks = makeTicks(kLateTicks);
+  for (std::size_t i = 0; i < ticks.size(); ++i) {
+    const Tick& t = ticks[i];
     auto p = std::make_shared<rapidjson::Document>();
     p->SetObject();
     p->AddMember("price", t.price, p->GetAllocator());
     p->AddMember("volume", t.volume, p->GetAllocator());
+    if (i >= kSignalFrom) p->AddMember("signal", t.price, p->GetAllocator());
     Event ev;
     ev.type = "tick";
     ev.symbol = kSym;
@@ -660,11 +667,11 @@ std::vector<std::string> lateTrees() {
   std::vector<std::string> out;
   for (const std::string split : {"GroupSplit", "SymbolSplit"}) {
     // A pulled child: reads sma_20 as each trade's price arrives.
-    out.push_back(R"({"streamKey":"NVDA","field":"price","node":{"type":")" + split +
+    out.push_back(R"({"streamKey":"NVDA","field":"signal","node":{"type":")" + split +
                   R"(","child":{"type":"AtomicAccessor","field":"sma_20"}}})");
     // A clocked child: the split under a bucketing clock, which re-reads
     // sma_20 as of each bar's own last event time (a lookback).
-    out.push_back(R"({"streamKey":"NVDA","field":"price","node":{"type":"BucketTime","ms":5000,)"
+    out.push_back(R"({"streamKey":"NVDA","field":"signal","node":{"type":"BucketTime","ms":5000,)"
                   R"("child":{"type":")" + split +
                   R"(","child":{"type":"AtomicAccessor","streamKey":"NVDA","field":"sma_20"}}}})");
   }
@@ -714,6 +721,18 @@ TEST(MarketTALateRead, ControlWithoutTheAnswerTheLoneChildMissesItsFirstRead) {
   const auto shared = runLate(json, Reads::CoReader, false);
   EXPECT_EQ(alone.size() + 1, full.size()) << json;
   EXPECT_EQ(shared.size(), full.size()) << json;
+}
+
+TEST(MarketTALateRead, ZZProbe2) {
+  for (const auto& json : lateTrees())
+    for (bool on : {true, false}) {
+      const auto full = runLate(json, Reads::All, on);
+      const auto alone = runLate(json, Reads::Selected, on);
+      const auto shared = runLate(json, Reads::CoReader, on);
+      std::printf("PROBE2 %s hook=%d full=%zu alone=%zu shared=%zu eqAlone=%d eqShared=%d\n",
+                  json.c_str(), on, full.size(), alone.size(), shared.size(),
+                  int(alone == full), int(shared == full));
+    }
 }
 
 TEST(MarketTALateRead, ZZProbe) {
