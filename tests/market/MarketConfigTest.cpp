@@ -201,6 +201,17 @@ TEST(ConfigTest, FeedEnvUnsetOrEmptyChangesNothing) {
     }
 }
 
+TEST(ConfigTest, FeedEnvWithoutAWsSchemeIsRefused) {
+    for (const char* url : {"localhost:8100/feed", "http://h:1/feed", "wsx://h"}) {
+        Config cfg;
+        MarketConfig market;
+        const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+        EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, url, nullptr),
+                  MarketConfig::FeedEnvOutcome::IgnoredBadUrl) << url;
+        EXPECT_EQ(cfg.ingress.size(), 1u) << url;
+    }
+}
+
 TEST(ConfigTest, FeedEnvLosesToExplicitIngress) {
     Config cfg;
     MarketConfig market;

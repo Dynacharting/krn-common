@@ -122,9 +122,13 @@ class FakeFeed:
         opcode, payload = read_frame(conn)
         if opcode == 1:
             self.subscribes.append(payload.decode())
-        # Feed one directory message, then hold the connection open.
+        # Feed a directory message and one order, then hold the connection
+        # open. krn's metrics report counts what its ITCH adapter applied.
         send_text(conn, json.dumps({"type": "stock_directory", "stock": "NEXO",
                                     "stockLocate": 1, "timestamp": 1}))
+        send_text(conn, json.dumps({"type": "add_order", "stock": "NEXO", "stockLocate": 1,
+                                    "orderRef": 1, "side": "B", "shares": 100,
+                                    "price": "10.0000", "timestamp": 2}))
         while not self.stop:
             try:
                 if not conn.recv(4096):
@@ -143,7 +147,8 @@ def run_server(server, conf_text, env_extra, wait_for):
     with tempfile.TemporaryDirectory() as workdir:
         conf = os.path.join(workdir, "krn.conf")
         with open(conf, "w") as fh:
-            fh.write("threadPoolSize=2\nmetricsEnabled=false\n" + conf_text)
+            fh.write("threadPoolSize=2\n" + (conf_text if "metricsEnabled" in conf_text
+                                             else "metricsEnabled=false\n" + conf_text))
         env = dict(os.environ)
         for key in ("FORUM_URL", "FORUM_TENANT_ID", "FORUM_AGENT_TOKEN",
                     "KRN_FEED_URL", "KRN_FEED_SYMBOLS"):
@@ -188,9 +193,9 @@ def main():
     feed = FakeFeed()
     url = "ws://127.0.0.1:%d%s" % (feed.port, FEED_PATH)
     try:
-        log, rc = run_server(server, "",
+        log, rc = run_server(server, "metricsEnabled=true\nmetricsIntervalSec=1\n",
                              {"KRN_FEED_URL": url, "KRN_FEED_SYMBOLS": "NEXO, VALT"},
-                             lambda out: feed.subscribes)
+                             lambda out: "feed_ws.add_order=" in out)
         deadline = time.time() + 5
         while not feed.subscribes and time.time() < deadline:
             time.sleep(0.1)
@@ -211,6 +216,9 @@ def main():
         if not sub or sorted(sub.get("symbols", [])) != ["NEXO", "VALT"]:
             problems.append("env: subscribe frame does not carry KRN_FEED_SYMBOLS: %r"
                             % feed.subscribes[0])
+    if "feed_ws.add_order=" not in log:
+        problems.append("env: krn never applied the add_order the feed sent "
+                        "(no feed_ws.add_order in its metrics report)")
     if "config.feed_from_env" not in log:
         problems.append("env: no config.feed_from_env log line")
     if "config.no_feed_source" in log:

@@ -216,7 +216,8 @@ The config file wins. The environment applies only when the file declares no
 `ingress.N.*` entries and no legacy `feedUrl` / `feed.N.url`, and the boot log
 then says `config.feed_from_env`. When `KRN_FEED_URL` is set but cannot apply,
 the log says `config.env_ignored` with the reason, unless the file already
-dials that same URL (as `tools/stack.sh`'s generated conf does). A forum pull
+dials that same URL (as `tools/stack.sh`'s generated conf does). A value that
+is not `ws://` / `wss://` is refused the same way, at error level. A forum pull
 (`FORUM_URL`) still replaces the whole ingress list afterwards.
 
 A server with no pulling ingress at all, only the `market.feedserver`

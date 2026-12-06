@@ -267,6 +267,14 @@ MarketConfig::FeedEnvOutcome MarketConfig::applyFeedEnv(util::Config& cfg,
   const std::string envUrl = url ? trim(url) : std::string{};
   if (envUrl.empty()) return FeedEnvOutcome::Unset;
 
+  if (envUrl.rfind("ws://", 0) != 0 && envUrl.rfind("wss://", 0) != 0) {
+    krn::util::logger().log(krn::util::LogLevel::Error, "config.env_ignored",
+        {{"env", "KRN_FEED_URL"}, {"value", envUrl},
+         {"reason", "not a ws:// or wss:// URL"},
+         {"fix", "e.g. KRN_FEED_URL=ws://localhost:8100/feed"}});
+    return FeedEnvOutcome::IgnoredBadUrl;
+  }
+
   for (const auto& entry : cfg.ingress) {
     if (entry.kind != "market.wsclient") continue;
     auto it = entry.params.find("url");
