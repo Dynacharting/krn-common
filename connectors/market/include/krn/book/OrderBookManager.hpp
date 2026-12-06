@@ -364,6 +364,9 @@ private:
         std::mutex mu;
         uint64_t   mutationSeq = 0;
         AsOfJournal asOf;          // guarded by `mu`
+        // ENC-1909: subscribeAsOfChanges subscribers of this symbol. With
+        // none, nothing is recorded or announced, and no lock is taken.
+        std::atomic<uint32_t> asOfSubs{0};
     };
     mutable std::mutex symbolLocksMx_;
     mutable std::unordered_map<std::string, std::unique_ptr<SymbolSlot>> symbolLocks_;
@@ -423,27 +426,32 @@ private:
     std::vector<std::pair<Side,Price>> addCandidates_(const std::string& symbol, const Order& o,
                                                       FeedScope scope, bool idMissing);
     // noteChangeTime's half: stamp the newest pending entry with `tsNs`.
-    void stampAsOf_(const std::string& symbol, uint64_t tsNs);
+    void stampAsOf_(SymbolSlot& slot, uint64_t tsNs);
     static void diffRaw_(const RawBook& before, const RawBook& after,
                          std::vector<AsOfChange>& out);
 
     // ENC-1909: buildDepthViewAsOf, as known through `knownThrough` when set.
     DepthView depthViewAsOf_(const std::string& symbol, size_t levels, LadderView view,
                              int64_t asOfNs, std::optional<uint64_t> knownThrough) const;
-    // ENC-1909: an entry is finished at `ts` (caller holds slot.mu).
-    static void finished_(AsOfJournal& j, int64_t ts) {
-        if (ts < j.unannouncedTs) j.unannouncedTs = ts;
+    // ENC-1909: an entry is finished at `ts` (caller holds slot.mu). Recorded
+    // only while the symbol has a subscriber (subscribing clears it), so a
+    // subscriber never hears of a change older than its subscription.
+    static void finished_(SymbolSlot& slot, int64_t ts) {
+        if (slot.asOfSubs.load(std::memory_order_acquire) == 0) return;
+        if (ts < slot.asOf.unannouncedTs) slot.asOf.unannouncedTs = ts;
     }
     // ENC-1909: tell the symbol's subscribers of the changes finished since
     // the last announcement. Takes the symbol's lock briefly, then calls them
-    // with no lock of this manager held. Never throws.
-    void announceAsOf_(const std::string& symbol) const noexcept;
+    // with no lock of this manager held. Never throws. `slot` may be null
+    // (looked up only when some symbol has a subscriber).
+    void announceAsOf_(const std::string& symbol, SymbolSlot* slot) const noexcept;
     // Declared BEFORE a public mutator's symbol lock, so it announces after
     // that lock is released (destruction runs in reverse).
     struct AsOfAnnouncer {
         const OrderBookManager& m;
         const std::string& symbol;
-        ~AsOfAnnouncer() { m.announceAsOf_(symbol); }
+        SymbolSlot* slot = nullptr;
+        ~AsOfAnnouncer() { m.announceAsOf_(symbol, slot); }
     };
     mutable std::mutex asOfSubsMx_;
     mutable std::unordered_map<std::string, std::map<uint64_t, AsOfChangeFn>> asOfSubs_;
