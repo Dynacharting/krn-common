@@ -49,7 +49,18 @@ namespace krn::feed {
 // order within a message varies. The live ItchAdapter emits ONE trade per
 // execution, so here each F is paired with an unpaired T at its price and
 // size, and the pair is one trade: aggressor from the T (else the F), resting
-// order from the F. An unpaired T or F is one trade on its own. A mutation of
+// order from the F. An unpaired T is one trade on its own, and so is an
+// unpaired F in a message that carries a T.
+//
+// AN F-ONLY MESSAGE IS NOT A PRINT (ENC-2022). At an opening or closing cross,
+// Databento MBO carries each displayed order filled in the cross as its own
+// message, an F plus the Delete/Update that takes it off, with NO T; the cross
+// print is a separate message, one lone T (order id 0, no side). So an F in a
+// message with no T is a book-only fill: its removal row still applies (cause
+// Execution), but it derives no ObTradeEvent and no trade tick, or the cross's
+// displayed shares would be counted twice. Measured on NVDA (ENC-1777): 19
+// such messages over 2026-10-27/29 and 11-05, the only derived trades the
+// `trades` table did not have. Counted in Stats::bookOnlyFills. A mutation of
 // the order an F names, in the same message, is cause Execution; every other
 // mutation is cause Unknown (a book_events row does not say why). Known
 // limits: if a venue's Cancel for a fill ever lands under a different
@@ -140,6 +151,7 @@ public:
         std::uint64_t frames         = 0;   // frames applied
         std::uint64_t trades         = 0;   // derived trades (one per execution)
         std::uint64_t pairedFills    = 0;   // F rows folded into a T
+        std::uint64_t bookOnlyFills  = 0;   // F rows of a message with no T: not prints
         std::uint64_t refusedNoSide  = 0;   // Add with RecordSide::None
         std::uint64_t refusedNoPrice = 0;   // Add / TickSize / trade with no price
         std::uint64_t unknownSymbol  = 0;   // records whose symbol id is not in the table
