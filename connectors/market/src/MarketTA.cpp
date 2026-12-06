@@ -281,8 +281,8 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
 
     // Bollinger Bands
     if (haveBB) {
-        if (on(S::BollingerUpper)) results.emplace_back("bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
-        if (on(S::BollingerLower)) results.emplace_back("bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerUpper)) put(S::BollingerUpper, "bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerLower)) put(S::BollingerLower, "bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
     }
 
     // Momentum and ROC
@@ -290,9 +290,9 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     if (n >= momP + 1) {
         double prevM = hist[n - momP - 1].price;
         if (on(S::Momentum))
-          results.emplace_back("momentum_" + std::to_string(cfg.taMomentum), last - prevM);
+          put(S::Momentum, "momentum_" + std::to_string(cfg.taMomentum), last - prevM);
         if (on(S::Roc))
-          results.emplace_back("roc_" + std::to_string(cfg.taMomentum),
+          put(S::Roc, "roc_" + std::to_string(cfg.taMomentum),
               std::abs(prevM) > EPSILON ? 100.0 * (last - prevM) / prevM
                                         : std::numeric_limits<double>::quiet_NaN());
     }
@@ -304,16 +304,16 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
         for (size_t i = n - atrP; i < n; ++i)
             trSum += std::abs(hist[i].price - hist[i-1].price);
         // Simplified ATR using |close-to-close| deltas (no high/low data available).
-        results.emplace_back("atr_" + std::to_string(cfg.taATR), trSum / static_cast<double>(atrP));
+        put(S::Atr, "atr_" + std::to_string(cfg.taATR), trSum / static_cast<double>(atrP));
     }
 
     // Volume metrics
-    if (on(S::Volume)) results.emplace_back("volume", hist[n - 1].volume);
+    if (on(S::Volume)) put(S::Volume, "volume", hist[n - 1].volume);
     const size_t volP = static_cast<size_t>(cfg.taVolAvg);
     if (on(S::VolumeAvg) && n >= volP) {
         double vol = 0.0;
         for (size_t i = n - volP; i < n; ++i) vol += hist[i].volume;
-        results.emplace_back("volume_avg_" + std::to_string(cfg.taVolAvg), vol / static_cast<double>(volP));
+        put(S::VolumeAvg, "volume_avg_" + std::to_string(cfg.taVolAvg), vol / static_cast<double>(volP));
     }
 
     // On-balance volume
@@ -322,12 +322,12 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
       for (size_t i = 1; i < n; ++i)
           obv += (hist[i].price > hist[i-1].price ? hist[i].volume :
                   (hist[i].price < hist[i-1].price ? -hist[i].volume : 0.0));
-      results.emplace_back("obv", obv);
+      put(S::Obv, "obv", obv);
     }
 
     // Volatility rank (stddev/mean capped at 1) — reuses smaBB/stddevBB
     if (on(S::VolatilityRank) && mean != 0.0 && haveBB) {
-        results.emplace_back("volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
+        put(S::VolatilityRank, "volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
     }
 
     return results;
@@ -363,6 +363,7 @@ TASlots::TASlots(const MarketConfig& cfg) {
   for (int p : cfg.taSMA) names.push_back("sma_" + std::to_string(p));
   for (int p : cfg.taEMA) names.push_back("ema_" + std::to_string(p));
   for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
+  sharedNames = bySlotName.size() != names.size();
 }
 
 // ENC-1905. How many of the newest ticks each output's value needs, by the
@@ -451,7 +452,7 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const std::vector<TickEntry>& hist,
     const market::MarketConfig& cfg
 ) {
-    return computeSuite(VectorWindow{hist}, cfg, nullptr);
+    return computeSuite(SpanWindow{hist.data(), hist.size()}, cfg, nullptr);
 }
 
 std::vector<std::pair<std::string, ArgType>> computeTAValues(
@@ -459,7 +460,7 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const market::MarketConfig& cfg,
     const std::vector<char>& want
 ) {
-    return computeSuite(VectorWindow{hist}, cfg, &want);
+    return computeSuite(SpanWindow{hist.data(), hist.size()}, cfg, &want);
 }
 
 // ---------- MarketTickComputer ----------
@@ -547,37 +548,52 @@ void MarketTickComputer::readMask(const std::string& symbol,
 // window starting at or after `droppedMaxNs` holds exactly the right ticks.
 bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
                                    std::vector<std::pair<std::string, ArgType>>& out,
-                                   const std::vector<char>& want) const {
+                                   const std::vector<char>& want,
+                                   std::vector<std::size_t>* slots) const {
   out.clear();
+  if (slots) slots->clear();
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
-  if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, want);
+  if (s.dropped > 0 && (i + 1 < H || s.kept.timeNs(lo) < s.droppedMaxNs)) return false;
+  out = outputsOver(s.kept.entries() + lo, i + 1 - lo, want, slots);
   return true;
 }
 
 // The selected outputs over one window: the TA suite, or with it off the
 // lightweight base metrics.
-template <class W>
 std::vector<std::pair<std::string, ArgType>>
-MarketTickComputer::outputsOver(const W& window, const std::vector<char>& want) const {
-  if (_fieldMap.taEnabled) return computeSuite(window, _ta, &want);
+MarketTickComputer::outputsOver(const TickEntry* w, std::size_t n,
+                                const std::vector<char>& want,
+                                std::vector<std::size_t>* slots) const {
+  const SpanWindow window{w, n};
+  if (_fieldMap.taEnabled) return computeSuite(window, _ta, &want, slots);
   std::vector<std::pair<std::string, ArgType>> out;
   using S = market::TASlots;
-  const std::size_t n = window.size();
-  if (want[S::LastPrice]) out.emplace_back("lastPrice", window[n - 1].price);
-  if (want[S::Volume])    out.emplace_back("volume", window[n - 1].volume);
-  if (want[S::OpenPrice]) out.emplace_back("openPrice", window[0].price);
+  auto put = [&](std::size_t slot, const char* key, double v) {
+    out.emplace_back(key, v);
+    if (slots) slots->push_back(slot);
+  };
+  if (want[S::LastPrice]) put(S::LastPrice, "lastPrice", window[n - 1].price);
+  if (want[S::Volume])    put(S::Volume, "volume", window[n - 1].volume);
+  if (want[S::OpenPrice]) put(S::OpenPrice, "openPrice", window[0].price);
   if (want[S::HighPrice] || want[S::LowPrice]) {
     double high = window[0].price, low = high;
     for (std::size_t j = 0; j < n; ++j) {
       high = std::max(high, window[j].price);
       low  = std::min(low, window[j].price);
     }
-    if (want[S::HighPrice]) out.emplace_back("highPrice", high);
-    if (want[S::LowPrice])  out.emplace_back("lowPrice", low);
+    if (want[S::HighPrice]) put(S::HighPrice, "highPrice", high);
+    if (want[S::LowPrice])  put(S::LowPrice, "lowPrice", low);
   }
   return out;
+}
+
+void MarketTickComputer::markWritten(SymbolState& s, const std::string& key) const {
+  if (!s.written.insert(key).second) return;
+  if (s.writtenSlot.size() != _slots.names.size()) s.writtenSlot.assign(_slots.names.size(), 0);
+  const auto it = _slots.bySlotName.find(key);
+  if (it != _slots.bySlotName.end())
+    for (std::size_t slot : it->second) s.writtenSlot[slot] = 1;
 }
 
 // ENC-1486 — reads its inputs through an `engine::FieldSource` rather than a
