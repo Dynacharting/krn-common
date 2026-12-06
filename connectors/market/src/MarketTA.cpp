@@ -1075,7 +1075,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     if (vs.empty()) return std::nullopt;   // no value: live wrote none either
   }
   ctx.setVersions(read.streamKey, read.field, vs);
-  s.written.insert(read.field);
+  markWritten(s, read.field);
   // Already read and written: versions written, warmth left as its writes
   // made it (nullopt: the engine changes nothing for the key).
   if (keepWarmth) return std::nullopt;
@@ -1092,7 +1092,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
                              ": warm-up not met (cold)");
   }
-  return std::max(kept[*firstVersion].timeNs, *warmFrom);
+  return std::max(kept.timeNs(*firstVersion), *warmFrom);
 }
 
 } // namespace krn
