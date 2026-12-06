@@ -15,7 +15,6 @@
 #include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
 #include "krn/StreamValue.hpp"
-#include "krn/TreeBuilder.hpp"
 #include "krn/engine/IEventComputer.hpp"
 #include "krn/nodes/INode.hpp"
 #include "LegacyTASuite.hpp"
@@ -217,9 +216,9 @@ std::vector<double> runInline(const std::string& head, const std::string& child,
     ctx.eventTimeNs = ev.eventTimeNs;
     computer.computeEvent(ev, ctx);
   }
-  for (auto& n : chain.keepAlive) if (n) n->shutdown();
-  if (chain.head) chain.head->shutdown();
-  return sink->out;
+  disp.unregisterListener(kSym, head, split);
+  if (split->built) disp.unregisterListener(kSym, child, split->rec);
+  return split->rec->seen;
 }
 
 } // namespace
@@ -230,15 +229,14 @@ std::vector<double> runInline(const std::string& head, const std::string& child,
 // the arriving tick's window, so that window must have been kept.
 TEST(MarketTAHotPath, AnInlinePushWidensTheSameTradeOverItsWindow) {
   for (const auto& [head, child] : std::vector<std::pair<std::string, std::string>>{
-           {"sma_3", "ema_9"}, {"macd_line", "macd_histogram"}, {"lastPrice", "obv"}}) {
-    const std::string json = R"({"streamKey":"NVDA","field":")" + head +
-        R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
-    const auto sel = runInline(json, false);
-    const auto full = runInline(json, true);
-    ASSERT_GT(full.size(), 40u) << json;
-    ASSERT_EQ(sel.size(), full.size()) << json;
+           {"sma_3", "ema_9"}, {"macd_line", "macd_histogram"}, {"rsi_4", "volume_avg_5"}}) {
+    const auto sel = runInline(head, child, false);
+    const auto full = runInline(head, child, true);
+    ASSERT_GT(full.size(), 40u) << head << " -> " << child;
+    ASSERT_EQ(sel.size(), full.size()) << head << " -> " << child;
     for (std::size_t i = 0; i < sel.size(); ++i)
-      EXPECT_EQ(std::memcmp(&sel[i], &full[i], sizeof(double)), 0) << json << " #" << i;
+      EXPECT_EQ(std::memcmp(&sel[i], &full[i], sizeof(double)), 0)
+          << head << " -> " << child << " #" << i;
   }
 }
 
