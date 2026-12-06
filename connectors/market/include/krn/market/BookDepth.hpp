@@ -67,27 +67,50 @@
 // Otherwise it reads at the clock, like AtomicAccessor: a newest-state read
 // deferred to hand-out would be the next bucket's book (look-ahead).
 //
+// EXACT WHATEVER THE DELIVERY TIMING (ENC-1909). When the book behind `ob`
+// keeps as-of history (the connector's always does), the read at hand-out is
+// PINNED at the bind: the bind, on the clock's thread, takes the book's
+// journal position (`OrderBookManager::asOfKnownMark`, one locked read), and
+// the delivery reads as of the bucket's last event AS KNOWN THERE
+// (`PinnedBookRead`), with every change that arrived since taken back out. So
+// a book change landing between a bucket's close and its delivery on a pool
+// worker never decides what the bucket shows. The ladder is built once per
+// delivered sample, at `levels` deep, and every key is read off it.
+// A change at or before a time already bound is announced by the book
+// (`subscribeAsOfChanges`) and passed to the clock's watcher, as the store
+// passes a late write (krn ENC-1869): the clock re-samples every kept bar
+// whose last event is at or after it, pinned again (now knowing it), and
+// re-takes the open bar's sample; the re-sent bars ride its next value. So
+// a late book change reaches its bars as the event-time-ordered fill reads
+// them, and the records are a function of the input order alone.
+//
 // KNOWN LIMITS:
-//   * krn's provider limit (AtomicProviderRegistry.hpp): a book change at a
-//     past time re-fires no bucket by itself; a bucket re-reads the book only
-//     when it is re-fired for another reason (its clock's straggler). Book
-//     events and trades share one MBO stream, so a late book event is as rare
-//     as a late trade.
+//   * a re-sent bar rides the clock's NEXT value: a late book change after
+//     the clock's last value reaches its bars only when another arrives.
+//   * a book that keeps no as-of history (or an `ob` provider other than the
+//     connector's, e.g. a test's) is read through `ob` at hand-out, unpinned:
+//     krn's provider limit (AtomicProviderRegistry.hpp) applies there — a
+//     book change at a past time re-fires no bucket by itself, and one that
+//     lands between a bucket's close and its delivery is included or not
+//     depending on timing.
+//   * a delivery that runs later than the book's history (its retention, in
+//     event time) reads nothing: the pin can no longer be answered.
+//   * the tick is not pinned: the price conversion and the declared-tick
+//     check read the symbol's tick at delivery. ITCH sets it once, on the
+//     symbol's first message, so only a bucket bound before that message and
+//     delivered after it can differ by timing.
+//   * pinned, the node reads the connector's book directly, not through the
+//     `ob` registry entry (the same book, the connector's own provider).
 //   * the clock's lookback is not passed on to the provider: the `ob` provider
 //     keeps its own as-of history (ENC-1894), as for AtomicAccessor.
-//   * a sample is 1 + 4 x levels provider reads, each capturing up to that
-//     level of the book: quadratic in `levels`, once per handed-out bucket.
+//   * unpinned, a sample is 1 + 4 x levels provider reads, each capturing up
+//     to that level of the book: quadratic in `levels`, once per handed-out
+//     bucket (pinned, one ladder build).
 //   * NaN from the provider ends a side; a provider that throws mid-ladder
 //     (caught as NaN by ob::Provider) therefore truncates it.
 //   * a re-fire whose as-of read is not answered (older than the provider
 //     keeps) emits nothing, so the bucket's earlier records stand. The
 //     provider must keep at least the clock's lateness (ENC-1894).
-//   * read at hand-out on a pool worker, a late book event that arrives
-//     between a bucket's close and its delivery is included or not depending
-//     on timing (the bind-time read never saw it): no worse than the first
-//     limit above, but not deterministic run to run in live (a replay is).
-//     Accepted for the demo (manager, 2026-12-02); the exact read at the
-//     bucket's last event is ENC-1909.
 //   * withdrawals rely on reaching the consumer: a `Filter` after the depth
 //     that drops zero sizes brings stale cells back.
 //   * one node read by two clocks (a `Let` binding behind two `Ref`s with
@@ -105,6 +128,7 @@
 #include <set>
 #include <utility>
 #include <string>
+#include <vector>
 
 #include "krn/nodes/INode.hpp"
 
@@ -131,12 +155,23 @@ public:
   using Reader = std::function<std::optional<double>(
       const std::string& symbol, const std::string& key, std::int64_t asOfNs)>;
 
+  // ENC-1909: takes the book's state as known NOW (on the clock's thread, at
+  // the bind) and returns a reader that answers as of a time as known then,
+  // whenever and wherever it runs. Called once per bind; the reader is used
+  // by one delivery, on one thread.
+  using Pin = std::function<Reader(const std::string& symbol)>;
+
   // The reader defaults to `AtomicProviderRegistry` (tryResolve /
   // tryResolveAsOf). `books` may be null: then only the grid is checked.
+  // With no reader given and `books` keeping as-of history, an as-of clock's
+  // reads are PINNED to `books` (ENC-1909: PinnedBookRead), and a book change
+  // at or before a time already bound re-samples through the clock's
+  // watcher. `pin`, when given, replaces that pin (tests).
   BookDepth(std::string symbol, double tick, int levels,
             std::shared_ptr<const OrderBookManager> books,
             std::shared_ptr<INode> downstream, Reader reader = {},
-            std::function<bool()> readsAsOf = {});
+            std::function<bool()> readsAsOf = {}, Pin pin = {});
+  ~BookDepth() override;
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -161,9 +196,11 @@ private:
   void refuse(const char* what, const std::string& detail);
   // The book's best levels as of `asOfNs` (0: latest), or nullopt when the
   // book then is unknown or the sample is refused.
-  std::optional<Ladder> sample(std::int64_t asOfNs);
+  std::optional<Ladder> sample(std::int64_t asOfNs, const Reader& read);
   // Emits `ladder` for the clock's bucket, withdrawing what it no longer has.
   void deliver(const StreamValue& clock, const Ladder& ladder);
+  // ENC-1909: drop every book-change subscription (idempotent).
+  void unsubscribe() noexcept;
 
   std::string symbol_;
   double      tick_;
@@ -171,6 +208,11 @@ private:
   std::shared_ptr<const OrderBookManager> books_;
   Reader      reader_;
   std::function<bool()> readsAsOf_;   // the reader answers as of a time
+  Pin         pin_;                   // ENC-1909; empty: reads at hand-out
+  // ENC-1909: the newest event time a pinned sample was bound as of. A book
+  // change at or before it may move a bound sample.
+  std::atomic<std::int64_t> newestBoundNs_{0};
+  std::vector<std::uint64_t> subs_;   // book-change subscriptions; under mx_
   std::atomic<bool> stopping_{false};
   std::atomic<bool> asOf_{false};
   std::atomic<bool> warned_{false};
