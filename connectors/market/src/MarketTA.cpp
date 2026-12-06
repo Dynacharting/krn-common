@@ -23,27 +23,18 @@ static constexpr double EPSILON = 1e-6;
 
 namespace {
 
-// A window, oldest first, read in place. `computeTAValues` hands the suite a
-// vector; the tick computer hands it the kept ticks [lo, lo+n) of its deque,
-// so no tick is copied out per trade (ENC-1896: the copy alone was ~12% of a
-// replay, ENC-1778's profile).
-struct VectorWindow {
-  const std::vector<TickEntry>& v;
-  std::size_t size() const { return v.size(); }
-  const TickEntry& operator[](std::size_t i) const { return v[i]; }
-};
-
-template <class Kept>
-struct DequeWindow {
-  const Kept& d;
-  std::size_t lo;
+// A window, oldest first, read in place: `n` contiguous entries. The tick
+// computer's kept entries are one array (ENC-1893), so its window is the
+// ticks [lo, lo+n) of it with no copy and no deque indexing; `computeTAValues`
+// hands the suite its vector's data.
+struct SpanWindow {
+  const TickEntry* p;
   std::size_t n;
   std::size_t size() const { return n; }
-  const TickEntry& operator[](std::size_t i) const { return d[lo + i].entry; }
+  const TickEntry& operator[](std::size_t i) const { return p[i]; }
 };
 
-template <class W>
-double computeMedian(const W& prices) {
+double computeMedian(const SpanWindow& prices) {
     if (prices.size() == 0) return std::numeric_limits<double>::quiet_NaN();
     std::vector<double> vals;
     vals.reserve(prices.size());
@@ -75,12 +66,14 @@ using S = market::TASlots;
 // compute (ENC-1896); null computes every one. SELECTION NEVER CHANGES A
 // VALUE: each output's arithmetic, operand order and emission condition is
 // the full suite's, an unwanted output is only not computed and not emitted,
-// and the emitted ones keep the full suite's order.
-template <class W>
+// and the emitted ones keep the full suite's order. With `slotsOut`, each
+// emitted output's TASlots slot is appended to it, in the same order
+// (ENC-1893).
 std::vector<std::pair<std::string, ArgType>> computeSuite(
-    const W& hist,
+    const SpanWindow& hist,
     const market::MarketConfig& cfg,
-    const std::vector<char>* want
+    const std::vector<char>* want,
+    std::vector<std::size_t>* slotsOut = nullptr
 ) {
     const size_t n = hist.size();
     if (n == 0) return {};
@@ -105,6 +98,10 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     // Accumulate all results locally, then write via a single setBatch call.
     std::vector<std::pair<std::string, ArgType>> results;
     results.reserve(24); // typical max fields
+    auto put = [&](std::size_t slot, std::string key, double v) {
+      results.emplace_back(std::move(key), v);
+      if (slotsOut) slotsOut->push_back(slot);
+    };
 
     // Basic prices
     double open = hist[0].price;
@@ -123,22 +120,22 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     }
     double mean = sum / static_cast<double>(n);
 
-    if (on(S::LastPrice))  results.emplace_back("lastPrice", last);
-    if (on(S::OpenPrice))  results.emplace_back("openPrice", open);
-    if (on(S::HighPrice))  results.emplace_back("highPrice", high);
-    if (on(S::LowPrice))   results.emplace_back("lowPrice", low);
-    if (on(S::Mean))       results.emplace_back("mean", mean);
-    if (on(S::Median))     results.emplace_back("median", computeMedian(hist));
+    if (on(S::LastPrice))  put(S::LastPrice, "lastPrice", last);
+    if (on(S::OpenPrice))  put(S::OpenPrice, "openPrice", open);
+    if (on(S::HighPrice))  put(S::HighPrice, "highPrice", high);
+    if (on(S::LowPrice))   put(S::LowPrice, "lowPrice", low);
+    if (on(S::Mean))       put(S::Mean, "mean", mean);
+    if (on(S::Median))     put(S::Median, "median", computeMedian(hist));
 
     if (n == 1) return results;
 
-    if (on(S::PrevClose)) results.emplace_back("prevClose", hist[n-2].price);
+    if (on(S::PrevClose)) put(S::PrevClose, "prevClose", hist[n-2].price);
 
     // VWAP
     if (on(S::Vwap)) {
       double cumPV = 0.0, cumVol = 0.0;
       for (size_t i = 0; i < n; ++i) { cumPV += hist[i].price * hist[i].volume; cumVol += hist[i].volume; }
-      results.emplace_back("vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
+      put(S::Vwap, "vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
     }
 
     // SMA helper
@@ -182,14 +179,41 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
         const int period = cfg.taSMA[j];
         if (period <= 0 || !smaOn(j)) continue;
         double val = sma(static_cast<size_t>(period));
-        results.emplace_back("sma_" + std::to_string(period), val);
+        put(S::kFixed + j, "sma_" + std::to_string(period), val);
     }
 
-    // EMA for each configured period (skip invalid entries)
-    for (std::size_t j = 0; j < cfg.taEMA.size(); ++j) {
+    // EMA for each configured period (skip invalid entries).
+    // ENC-1893: the EMAs this window has (n >= period) run as independent
+    // chains interleaved in one pass, each with exactly `ema`'s operations in
+    // `ema`'s order, so each value is bit for bit `ema(period)`'s; one pass
+    // instead of one per period, and the chains overlap. Up to kChains at
+    // once; any more use `ema` itself.
+    constexpr std::size_t kChains = 8;
+    double chainK[kChains];
+    double chainVal[kChains];
+    std::size_t chainOf[kChains];   // the taEMA entry of each chain
+    std::size_t chains = 0;
+    for (std::size_t j = 0; j < cfg.taEMA.size() && chains < kChains; ++j) {
+        const int period = cfg.taEMA[j];
+        if (period <= 0 || !emaOn(j) || n < static_cast<size_t>(period)) continue;
+        chainK[chains] = 2.0 / (static_cast<size_t>(period) + 1);
+        chainVal[chains] = hist[0].price;
+        chainOf[chains] = j;
+        ++chains;
+    }
+    if (chains > 0) {
+        for (size_t i = 1; i < n; ++i) {
+            const double p = hist[i].price;
+            for (std::size_t c = 0; c < chains; ++c)
+                chainVal[c] = chainK[c] * p + (1 - chainK[c]) * chainVal[c];
+        }
+    }
+    for (std::size_t j = 0, c = 0; j < cfg.taEMA.size(); ++j) {
         const int period = cfg.taEMA[j];
         if (period <= 0 || !emaOn(j)) continue;
-        results.emplace_back("ema_" + std::to_string(period), ema(static_cast<size_t>(period)));
+        const double v = (c < chains && chainOf[c] == j) ? chainVal[c++]
+                                                         : ema(static_cast<size_t>(period));
+        put(S::kFixed + cfg.taSMA.size() + j, "ema_" + std::to_string(period), v);
     }
 
     // RSI
@@ -213,7 +237,7 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
             double rs = avgGain / (avgLoss > EPSILON ? avgLoss : EPSILON);
             rsiVal = 100.0 - (100.0 / (1.0 + rs));
         }
-        results.emplace_back("rsi_" + std::to_string(cfg.taRSI), rsiVal);
+        put(S::Rsi, "rsi_" + std::to_string(cfg.taRSI), rsiVal);
     }
 
     // MACD
@@ -249,25 +273,25 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
 
         if (!macdSeries.empty()) {
             double macdLine = macdSeries.back();
-            if (wantLine) results.emplace_back("macd_line", macdLine);
+            if (wantLine) put(S::MacdLine, "macd_line", macdLine);
 
             if (wantSig || wantHist) {
               double signal = emaOverSeries(macdSeries, macdSig);
-              if (wantSig)  results.emplace_back("macd_signal", signal);
-              if (wantHist) results.emplace_back("macd_histogram", macdLine - signal);
+              if (wantSig)  put(S::MacdSignal, "macd_signal", signal);
+              if (wantHist) put(S::MacdHistogram, "macd_histogram", macdLine - signal);
             }
         } else {
-            if (wantLine) results.emplace_back("macd_line", 0.0);
-            if (wantSig)  results.emplace_back("macd_signal", 0.0);
-            if (wantHist) results.emplace_back("macd_histogram", 0.0);
+            if (wantLine) put(S::MacdLine, "macd_line", 0.0);
+            if (wantSig)  put(S::MacdSignal, "macd_signal", 0.0);
+            if (wantHist) put(S::MacdHistogram, "macd_histogram", 0.0);
         }
     } else {
         if (wantLine) {
           double macdLine = ema(macdFast) - ema(macdSlow);
-          results.emplace_back("macd_line", macdLine);
+          put(S::MacdLine, "macd_line", macdLine);
         }
-        if (wantSig)  results.emplace_back("macd_signal", 0.0);
-        if (wantHist) results.emplace_back("macd_histogram", 0.0);
+        if (wantSig)  put(S::MacdSignal, "macd_signal", 0.0);
+        if (wantHist) put(S::MacdHistogram, "macd_histogram", 0.0);
     }
 
     // Compute stddev(BBands_n) for Bollinger + volatility_rank (reuses smaBB)
@@ -283,8 +307,8 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
 
     // Bollinger Bands
     if (haveBB) {
-        if (on(S::BollingerUpper)) results.emplace_back("bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
-        if (on(S::BollingerLower)) results.emplace_back("bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerUpper)) put(S::BollingerUpper, "bollinger_upper", smaBB + cfg.taBBands_stdK * stddevBB);
+        if (on(S::BollingerLower)) put(S::BollingerLower, "bollinger_lower", smaBB - cfg.taBBands_stdK * stddevBB);
     }
 
     // Momentum and ROC
@@ -292,9 +316,9 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     if (n >= momP + 1) {
         double prevM = hist[n - momP - 1].price;
         if (on(S::Momentum))
-          results.emplace_back("momentum_" + std::to_string(cfg.taMomentum), last - prevM);
+          put(S::Momentum, "momentum_" + std::to_string(cfg.taMomentum), last - prevM);
         if (on(S::Roc))
-          results.emplace_back("roc_" + std::to_string(cfg.taMomentum),
+          put(S::Roc, "roc_" + std::to_string(cfg.taMomentum),
               std::abs(prevM) > EPSILON ? 100.0 * (last - prevM) / prevM
                                         : std::numeric_limits<double>::quiet_NaN());
     }
@@ -306,16 +330,16 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
         for (size_t i = n - atrP; i < n; ++i)
             trSum += std::abs(hist[i].price - hist[i-1].price);
         // Simplified ATR using |close-to-close| deltas (no high/low data available).
-        results.emplace_back("atr_" + std::to_string(cfg.taATR), trSum / static_cast<double>(atrP));
+        put(S::Atr, "atr_" + std::to_string(cfg.taATR), trSum / static_cast<double>(atrP));
     }
 
     // Volume metrics
-    if (on(S::Volume)) results.emplace_back("volume", hist[n - 1].volume);
+    if (on(S::Volume)) put(S::Volume, "volume", hist[n - 1].volume);
     const size_t volP = static_cast<size_t>(cfg.taVolAvg);
     if (on(S::VolumeAvg) && n >= volP) {
         double vol = 0.0;
         for (size_t i = n - volP; i < n; ++i) vol += hist[i].volume;
-        results.emplace_back("volume_avg_" + std::to_string(cfg.taVolAvg), vol / static_cast<double>(volP));
+        put(S::VolumeAvg, "volume_avg_" + std::to_string(cfg.taVolAvg), vol / static_cast<double>(volP));
     }
 
     // On-balance volume
@@ -324,12 +348,12 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
       for (size_t i = 1; i < n; ++i)
           obv += (hist[i].price > hist[i-1].price ? hist[i].volume :
                   (hist[i].price < hist[i-1].price ? -hist[i].volume : 0.0));
-      results.emplace_back("obv", obv);
+      put(S::Obv, "obv", obv);
     }
 
     // Volatility rank (stddev/mean capped at 1) — reuses smaBB/stddevBB
     if (on(S::VolatilityRank) && mean != 0.0 && haveBB) {
-        results.emplace_back("volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
+        put(S::VolatilityRank, "volatility_rank", std::min(stddevBB / std::abs(mean), 1.0));
     }
 
     return results;
@@ -365,6 +389,7 @@ TASlots::TASlots(const MarketConfig& cfg) {
   for (int p : cfg.taSMA) names.push_back("sma_" + std::to_string(p));
   for (int p : cfg.taEMA) names.push_back("ema_" + std::to_string(p));
   for (std::size_t i = 0; i < names.size(); ++i) bySlotName[names[i]].push_back(i);
+  sharedNames = bySlotName.size() != names.size();
 }
 
 // ENC-1905. How many of the newest ticks each output's value needs, by the
@@ -453,7 +478,7 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const std::vector<TickEntry>& hist,
     const market::MarketConfig& cfg
 ) {
-    return computeSuite(VectorWindow{hist}, cfg, nullptr);
+    return computeSuite(SpanWindow{hist.data(), hist.size()}, cfg, nullptr);
 }
 
 std::vector<std::pair<std::string, ArgType>> computeTAValues(
@@ -461,7 +486,7 @@ std::vector<std::pair<std::string, ArgType>> computeTAValues(
     const market::MarketConfig& cfg,
     const std::vector<char>& want
 ) {
-    return computeSuite(VectorWindow{hist}, cfg, &want);
+    return computeSuite(SpanWindow{hist.data(), hist.size()}, cfg, &want);
 }
 
 // ---------- MarketTickComputer ----------
@@ -503,6 +528,9 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketCo
   , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
+  _slotPushed.assign(_slots.names.size(), 1);
+  for (std::size_t i = 0; i < _slots.names.size(); ++i)
+    if (_fieldMap.taEnabled && _skipFields.count(_slots.names[i])) _slotPushed[i] = 0;
 }
 
 MarketTickComputer::MarketTickComputer(const util::Config& cfg,
@@ -516,6 +544,9 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
+  _slotPushed.assign(_slots.names.size(), 1);
+  for (std::size_t i = 0; i < _slots.names.size(); ++i)
+    if (_fieldMap.taEnabled && _skipFields.count(_slots.names[i])) _slotPushed[i] = 0;
 }
 
 // ENC-1896 (chart-fill SPEC D-y). Which outputs anything reads, for this
@@ -549,37 +580,52 @@ void MarketTickComputer::readMask(const std::string& symbol,
 // window starting at or after `droppedMaxNs` holds exactly the right ticks.
 bool MarketTickComputer::resultsAt(const SymbolState& s, std::size_t i,
                                    std::vector<std::pair<std::string, ArgType>>& out,
-                                   const std::vector<char>& want) const {
+                                   const std::vector<char>& want,
+                                   std::vector<std::size_t>* slots) const {
   out.clear();
+  if (slots) slots->clear();
   const std::size_t H = _maxHistory;
   const std::size_t lo = i + 1 >= H ? i + 1 - H : 0;
-  if (s.dropped > 0 && (i + 1 < H || s.kept[lo].timeNs < s.droppedMaxNs)) return false;
-  out = outputsOver(DequeWindow<std::deque<KeptTick>>{s.kept, lo, i + 1 - lo}, want);
+  if (s.dropped > 0 && (i + 1 < H || s.kept.timeNs(lo) < s.droppedMaxNs)) return false;
+  out = outputsOver(s.kept.entries() + lo, i + 1 - lo, want, slots);
   return true;
 }
 
 // The selected outputs over one window: the TA suite, or with it off the
 // lightweight base metrics.
-template <class W>
 std::vector<std::pair<std::string, ArgType>>
-MarketTickComputer::outputsOver(const W& window, const std::vector<char>& want) const {
-  if (_fieldMap.taEnabled) return computeSuite(window, _ta, &want);
+MarketTickComputer::outputsOver(const TickEntry* w, std::size_t n,
+                                const std::vector<char>& want,
+                                std::vector<std::size_t>* slots) const {
+  const SpanWindow window{w, n};
+  if (_fieldMap.taEnabled) return computeSuite(window, _ta, &want, slots);
   std::vector<std::pair<std::string, ArgType>> out;
   using S = market::TASlots;
-  const std::size_t n = window.size();
-  if (want[S::LastPrice]) out.emplace_back("lastPrice", window[n - 1].price);
-  if (want[S::Volume])    out.emplace_back("volume", window[n - 1].volume);
-  if (want[S::OpenPrice]) out.emplace_back("openPrice", window[0].price);
+  auto put = [&](std::size_t slot, const char* key, double v) {
+    out.emplace_back(key, v);
+    if (slots) slots->push_back(slot);
+  };
+  if (want[S::LastPrice]) put(S::LastPrice, "lastPrice", window[n - 1].price);
+  if (want[S::Volume])    put(S::Volume, "volume", window[n - 1].volume);
+  if (want[S::OpenPrice]) put(S::OpenPrice, "openPrice", window[0].price);
   if (want[S::HighPrice] || want[S::LowPrice]) {
     double high = window[0].price, low = high;
     for (std::size_t j = 0; j < n; ++j) {
       high = std::max(high, window[j].price);
       low  = std::min(low, window[j].price);
     }
-    if (want[S::HighPrice]) out.emplace_back("highPrice", high);
-    if (want[S::LowPrice])  out.emplace_back("lowPrice", low);
+    if (want[S::HighPrice]) put(S::HighPrice, "highPrice", high);
+    if (want[S::LowPrice])  put(S::LowPrice, "lowPrice", low);
   }
   return out;
+}
+
+void MarketTickComputer::markWritten(SymbolState& s, const std::string& key) const {
+  if (!s.written.insert(key).second) return;
+  if (s.writtenSlot.size() != _slots.names.size()) s.writtenSlot.assign(_slots.names.size(), 0);
+  const auto it = _slots.bySlotName.find(key);
+  if (it != _slots.bySlotName.end())
+    for (std::size_t slot : it->second) s.writtenSlot[slot] = 1;
 }
 
 // ENC-1486 — reads its inputs through an `engine::FieldSource` rather than a
@@ -681,13 +727,11 @@ void MarketTickComputer::compute(const std::string& symbol,
   auto& kept = s.kept;
   const std::int64_t t = ctx.eventTimeNs != 0
       ? ctx.eventTimeNs
-      : (kept.empty() ? 0 : kept.back().timeNs);
-  const auto pos = std::upper_bound(kept.begin(), kept.end(), t,
-      [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
-  const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
-  std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
-  if (pos != kept.end()) s.lateSeen = true;   // ENC-1921
-  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}, call});
+      : (kept.empty() ? 0 : kept.backTimeNs());
+  std::size_t idx = kept.upperBound(t);
+  const bool newTime = idx == 0 || kept.timeNs(idx - 1) != t;
+  if (idx != kept.size()) s.lateSeen = true;   // ENC-1921
+  kept.insert(idx, t, TickEntry{price, volume, bid, ask, tsNs}, call);
   if (newTime) ++s.times;
   const std::size_t H = _maxHistory;
   // Within one event time only the last H ticks can ever enter a window: a
@@ -696,12 +740,10 @@ void MarketTickComputer::compute(const std::string& symbol,
   // So the group is trimmed to its last H exactly (no tick a window needs is
   // lost, so this is not a drop).
   {
-    const auto g0 = std::lower_bound(kept.begin(), kept.end(), t,
-        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-    const auto gs = static_cast<std::size_t>(g0 - kept.begin());
+    const std::size_t gs = kept.lowerBound(t);
     if (idx + 1 - gs > H) {
       const std::size_t extra = idx + 1 - gs - H;
-      kept.erase(g0, g0 + static_cast<std::ptrdiff_t>(extra));
+      kept.erase(gs, extra);
       idx -= extra;
     }
   }
@@ -748,13 +790,11 @@ void MarketTickComputer::compute(const std::string& symbol,
   // only the newest value is read.
   std::size_t vf = n - 1;
   if (s.retention.declared()) {
-    const std::int64_t cutoff = s.retention.cutoffNs(kept.back().timeNs);
+    const std::int64_t cutoff = s.retention.cutoffNs(kept.backTimeNs());
     if (cutoff == std::numeric_limits<std::int64_t>::min()) {
       vf = 0;   // a clock that has seen no data yet: keep everything (capped)
     } else {
-      const auto c = std::lower_bound(kept.begin(), kept.end(), cutoff,
-          [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-      const auto ci = static_cast<std::size_t>(c - kept.begin());
+      const std::size_t ci = kept.lowerBound(cutoff);
       vf = ci > 0 ? ci - 1 : 0;
     }
   }
@@ -766,91 +806,130 @@ void MarketTickComputer::compute(const std::string& symbol,
   const std::size_t first = std::max(idx, vf);
   const std::size_t last  = std::min(n - 1, idx + H - 1);
   using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
-  std::vector<std::string> keyOrder;
-  std::unordered_map<std::string, Versions> byKey;
-  std::vector<std::pair<std::string, ArgType>> results;
-  std::vector<std::pair<std::string, ArgType>> ownResults;   // the arriving tick's
-  bool ownKnown = false;
   std::vector<std::int64_t> times;
   std::vector<std::vector<std::pair<std::string, ArgType>>> perTick;
+  std::vector<std::vector<std::size_t>> perTickSlots;   // each output's slot
+  std::size_t ownAt = 0;   // the arriving tick's entry in perTick, when there
+  bool ownKnown = false;
+  auto take = [&](std::size_t i) {
+    perTick.emplace_back();
+    perTickSlots.emplace_back();
+    if (!resultsAt(s, i, perTick.back(), &perTickSlots.back())) {   // window not known
+      perTick.pop_back();
+      perTickSlots.pop_back();
+      return false;
+    }
+    times.push_back(kept.timeNs(i));
+    return true;
+  };
   for (std::size_t i = first; anyWanted && i <= last && first <= last; ++i) {
-    if (i + 1 < n && kept[i + 1].timeNs == kept[i].timeNs) continue;
-    if (!resultsAt(s, i, results)) continue;   // window not known
-    times.push_back(kept[i].timeNs);
-    if (i == idx) { ownResults = results; ownKnown = true; }
-    for (const auto& kv : results)
-      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
-    perTick.push_back(std::move(results));
-    results.clear();
+    if (i + 1 < n && kept.timeNs(i + 1) == kept.timeNs(i)) continue;
+    if (!take(i)) continue;
+    if (i == idx) { ownAt = perTick.size() - 1; ownKnown = true; }
   }
   // The newest tick's version is always rewritten with the rest (its value
   // is unchanged when it lies past the late tick's reach): the store's latest
   // value (`get`) is the newest one in the versions it is handed, so a batch
   // ending at an older time would leave that older value as the latest.
-  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, results)) {
-    times.push_back(kept[n - 1].timeNs);
-    for (const auto& kv : results)
-      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
-    perTick.push_back(std::move(results));
-    results.clear();
+  if (!times.empty() && last < n - 1) take(n - 1);
+
+  // ENC-1893: one version per key (every in-order tick) is written straight
+  // from the outputs, in their order, with no per-key table. Exactly what the
+  // general path below writes for one time when no key names two slots (the
+  // last of a repeated key's values would win there) and no read key written
+  // before is missing from this tick (it gets a removal there).
+  bool single = times.size() == 1 && !_slots.sharedNames;
+  if (single) {
+    if (s.writtenSlot.size() != _slots.names.size()) s.writtenSlot.assign(_slots.names.size(), 0);
+    std::vector<char> present(_slots.names.size(), 0);
+    for (std::size_t slot : perTickSlots[0]) present[slot] = 1;
+    for (std::size_t slot = 0; single && slot < present.size(); ++slot)
+      if (s.writtenSlot[slot] && s.want[slot] && !present[slot]) single = false;
   }
-  // A key written before but absent from every recomputed tick still gets
-  // its versions at those times removed (it had no value then). Only a key
-  // that is read: an unread one was not computed, so its absence says nothing.
-  for (const auto& k : s.written)
-    if (!times.empty() && isWanted(k) && byKey.emplace(k, Versions{}).second)
-      keyOrder.push_back(k);
-  for (auto& [key, vs] : byKey) vs.reserve(times.size());
-  for (std::size_t j = 0; j < times.size(); ++j) {
-    for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
-    for (auto& [key, val] : perTick[j]) byKey[key].back().second = std::move(val);
-  }
-  for (const auto& key : keyOrder) {
-    Versions& vs = byKey[key];
-    if (!s.written.count(key)) {
-      // A key never written has nothing to remove.
-      auto firstVal = std::find_if(vs.begin(), vs.end(),
-                                   [](const auto& e) { return e.second.has_value(); });
-      vs.erase(vs.begin(), firstVal);
-      if (vs.empty()) continue;
-      s.written.insert(key);
+  if (single) {
+    Versions vs(1);
+    vs[0].first = times[0];
+    const auto& res = perTick[0];
+    for (std::size_t k = 0; k < res.size(); ++k) {
+      vs[0].second = res[k].second;
+      // One value: never empty after the general path's trim.
+      if (!s.writtenSlot[perTickSlots[0][k]]) markWritten(s, res[k].first);
+      ctx.setVersions(symbol, res[k].first, vs);
     }
-    ctx.setVersions(symbol, key, vs);
+  } else if (!times.empty()) {
+    std::vector<std::string> keyOrder;
+    std::unordered_map<std::string, Versions> byKey;
+    for (const auto& res : perTick)
+      for (const auto& kv : res)
+        if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
+    // A key written before but absent from every recomputed tick still gets
+    // its versions at those times removed (it had no value then). Only a key
+    // that is read: an unread one was not computed, so its absence says nothing.
+    for (const auto& k : s.written)
+      if (isWanted(k) && byKey.emplace(k, Versions{}).second)
+        keyOrder.push_back(k);
+    for (auto& [key, vs] : byKey) vs.reserve(times.size());
+    for (std::size_t j = 0; j < times.size(); ++j) {
+      for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
+      for (const auto& [key, val] : perTick[j]) byKey[key].back().second = val;
+    }
+    for (const auto& key : keyOrder) {
+      Versions& vs = byKey[key];
+      if (!s.written.count(key)) {
+        // A key never written has nothing to remove.
+        auto firstVal = std::find_if(vs.begin(), vs.end(),
+                                     [](const auto& e) { return e.second.has_value(); });
+        vs.erase(vs.begin(), firstVal);
+        if (vs.empty()) continue;
+        markWritten(s, key);
+      }
+      ctx.setVersions(symbol, key, vs);
+    }
   }
 
   // The arriving tick's own outputs, for the listeners below. It may not be
   // among the versions written (a later tick at its time, or older than any
   // reader asks about); its value is still the one replay emits for it.
-  if (!ownKnown && anyWanted) ownKnown = resultsAt(s, idx, ownResults);
+  std::vector<std::pair<std::string, ArgType>> ownResults;
+  std::vector<std::size_t> ownSlots;
+  if (ownKnown) {
+    ownResults = std::move(perTick[ownAt]);
+    ownSlots = std::move(perTickSlots[ownAt]);
+  } else if (anyWanted) {
+    ownKnown = resultsAt(s, idx, ownResults, &ownSlots);
+  }
 
   // A push below can build a new reader synchronously: a pool-less (fill)
   // Listener drives its tree inline, and a split child built there may
   // listen to a key later in the suite's order, which the full suite would
   // have pushed to it this same trade. So when anything is pushed, the
   // arriving tick's window is kept (copied before the drops below) to
-  // compute such a key after all.
-  auto pushed = [this](const std::string& key) {
-    return !(_fieldMap.taEnabled && _skipFields.count(key));
-  };
+  // compute such a key after all. ENC-1893: only when some output is not
+  // computed: with every one already computed no reader can widen it, and the
+  // window is never read (the copy, per trade, was a hot spot).
+  // Whether an output is pushed, by its slot (`_slotPushed`, ENC-1893: one
+  // flag per slot instead of a name lookup per output per trade).
   std::vector<TickEntry> ownWindow;
   std::vector<char> ownWant;
-  if (ownKnown && ctx.dispatcher &&
-      std::any_of(ownResults.begin(), ownResults.end(),
-                  [&](const auto& kv) { return pushed(kv.first); })) {
-    const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
-    ownWindow.reserve(idx + 1 - lo);
-    for (std::size_t j = lo; j <= idx; ++j) ownWindow.push_back(kept[j].entry);
+  const bool notifies = ownKnown && ctx.dispatcher &&
+      std::any_of(ownSlots.begin(), ownSlots.end(),
+                  [&](std::size_t slot) { return _slotPushed[slot] != 0; });
+  if (notifies) {
     ownWant = s.want;
+    if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
+      const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
+      ownWindow.assign(kept.entries() + lo, kept.entries() + idx + 1);
+    }
   }
 
   // Keep what a reader can still ask about and its windows; drop the rest.
   const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
   auto dropFront = [&s, &kept] {
-    const std::int64_t ft = kept.front().timeNs;
+    const std::int64_t ft = kept.timeNs(0);
     s.droppedMaxNs = std::max(s.droppedMaxNs, ft);
     ++s.dropped;
-    kept.pop_front();
-    if (kept.empty() || kept.front().timeNs != ft) --s.times;
+    kept.popFront();
+    if (kept.empty() || kept.timeNs(0) != ft) --s.times;
   };
   for (std::size_t k = 0; k < keepFrom; ++k) dropFront();
   // The hard cap counts event TIMES, not ticks: the store caps each key's
@@ -863,7 +942,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   while (s.times > maxTimes) dropFront();
 
   symLock.unlock();
-  if (!ownKnown || ownResults.empty() || !ctx.dispatcher || ownWindow.empty()) return;
+  if (!notifies) return;
 
   // Notify TA-indicator listeners (sma_N, rsi_N, macd_*, bollinger_*, …).
   // When TA is enabled we skip raw/FunctionMap names to avoid double-notify;
@@ -877,11 +956,13 @@ void MarketTickComputer::compute(const std::string& symbol,
   // pushed exactly as the full suite pushed it. A key before it was already
   // passed, as it was by the full suite.
   auto res = std::move(ownResults);
+  auto resSlots = std::move(ownSlots);
   std::vector<char> now;
   std::uint64_t seenGen = ownGen;
   for (std::size_t i = 0; i < res.size(); ++i) {
-    const std::string key = res[i].first;
-    if (!pushed(key)) continue;
+    if (!_slotPushed[resSlots[i]]) continue;
+    // A reference: `res` is replaced only after its last use below.
+    const std::string& key = res[i].first;
     double v = std::visit([](auto&& x) -> double {
       using T = std::decay_t<decltype(x)>;
       if constexpr (std::is_same_v<T, double>) return x;
@@ -902,11 +983,13 @@ void MarketTickComputer::compute(const std::string& symbol,
     // two entries of one key); find it in the wider, same-ordered result.
     std::size_t c = 0;
     for (std::size_t k = 0; k <= i; ++k) c += res[k].first == key;
-    auto wider = outputsOver(VectorWindow{ownWindow}, ownWant);
+    std::vector<std::size_t> widerSlots;
+    auto wider = outputsOver(ownWindow.data(), ownWindow.size(), ownWant, &widerSlots);
     std::size_t at = wider.size();
     for (std::size_t k = 0; k < wider.size(); ++k)
       if (wider[k].first == key && --c == 0) { at = k; break; }
     res = std::move(wider);
+    resSlots = std::move(widerSlots);
     i = at;   // resume after it (the loop's ++i)
   }
 }
@@ -975,9 +1058,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   const std::int64_t from = read.fromNs();
   std::size_t vf = 0;
   if (from != std::numeric_limits<std::int64_t>::min()) {
-    const auto c = std::lower_bound(kept.begin(), kept.end(), from,
-        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-    const auto ci = static_cast<std::size_t>(c - kept.begin());
+    const std::size_t ci = kept.lowerBound(from);
     vf = ci > 0 ? ci - 1 : 0;
   }
 
@@ -995,7 +1076,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   std::optional<std::int64_t> warmFrom;
   std::vector<std::pair<std::string, ArgType>> res;
   for (std::size_t i = 0; i < n; ++i) {
-    const bool lastOfTime = i + 1 == n || kept[i + 1].timeNs != kept[i].timeNs;
+    const bool lastOfTime = i + 1 == n || kept.timeNs(i + 1) != kept.timeNs(i);
     const bool version = i >= vf && lastOfTime;
     const bool scanWarm = !warmFrom && !s.lateSeen;
     if (!version && !scanWarm) {
@@ -1007,10 +1088,10 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     for (auto& kv : res)
       if (kv.first == read.field) { val = std::move(kv.second); break; }
     produced = produced || val.has_value();
-    if (scanWarm && produced && kept[i].call >= warmup) warmFrom = kept[i].timeNs;
+    if (scanWarm && produced && kept.call(i) >= warmup) warmFrom = kept.timeNs(i);
     if (version) {
       if (!firstVersion) firstVersion = i;
-      vs.emplace_back(kept[i].timeNs, std::move(val));
+      vs.emplace_back(kept.timeNs(i), std::move(val));
     }
   }
   // A tick arrived late: arrival order is not event-time order, so live's
@@ -1019,7 +1100,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   // warmer), once some PRICED call past the warm-up could have written the
   // key (a call with no price writes nothing; review finding, ENC-1921).
   if (s.lateSeen && produced && s.lastPricedCall >= warmup)
-    warmFrom = kept.back().timeNs;
+    warmFrom = kept.backTimeNs();
 
   if (!firstVersion) {
     // No window from the reader's oldest time on is known (every one needs a
@@ -1036,7 +1117,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     if (vs.empty()) return std::nullopt;   // no value: live wrote none either
   }
   ctx.setVersions(read.streamKey, read.field, vs);
-  s.written.insert(read.field);
+  markWritten(s, read.field);
   // Already read and written: versions written, warmth left as its writes
   // made it (nullopt: the engine changes nothing for the key).
   if (keepWarmth) return std::nullopt;
@@ -1053,7 +1134,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     throw std::runtime_error("market.tick: " + read.streamKey + "/" + read.field +
                              ": warm-up not met (cold)");
   }
-  return std::max(kept[*firstVersion].timeNs, *warmFrom);
+  return std::max(kept.timeNs(*firstVersion), *warmFrom);
 }
 
 } // namespace krn
