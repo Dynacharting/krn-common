@@ -1,0 +1,183 @@
+// ENC-1893: the as-of TA write path's hot spots, removed without changing a
+// value. Three changes are pinned here against the pre-change suite
+// (LegacyTASuite.hpp, verbatim from eefe3f3):
+//   * the configured EMAs run as interleaved chains in one pass (more than
+//     the chain limit fall back to one pass each);
+//   * the tick computer keeps its ticks in one contiguous array, dropped from
+//     the front by a head offset that is compacted now and then, and reads
+//     each window in place;
+//   * an in-order tick's outputs are written one version per key straight
+//     from the suite, without the per-key table.
+// The late-tick paths (stragglers) stay pinned by MarketAsOfTest and
+// MarketTAReadSelectionTest.
+
+#include "krn/AtomicStore.hpp"
+#include "krn/Dispatcher.hpp"
+#include "krn/Event.hpp"
+#include "krn/engine/IEventComputer.hpp"
+#include "LegacyTASuite.hpp"
+#include "krn/market/MarketTA.hpp"
+#include "krn/util/Config.hpp"
+
+#include <gtest/gtest.h>
+#include <rapidjson/document.h>
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <variant>
+#include <vector>
+
+using namespace krn;
+
+namespace {
+
+constexpr std::int64_t kMsNs = 1'000'000;
+constexpr std::int64_t kT0Ms = 1'789'862'400'000LL;
+const std::string kSym = "NVDA";
+
+struct Tick {
+  std::int64_t ms;
+  double       price;
+  double       volume;
+};
+
+// Prices that step up, down and stay flat; some volumes zero; every 17th
+// tick shares its predecessor's time.
+std::vector<Tick> makeTicks(std::size_t n, std::uint64_t seed = 0x9E3779B97F4A7C15ULL) {
+  std::vector<Tick> out;
+  std::uint64_t x = seed;
+  auto next = [&x] { x = x * 6364136223846793005ULL + 1442695040888963407ULL; return x >> 33; };
+  double price = 100.0;
+  std::int64_t ms = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto r = next();
+    price += static_cast<double>(static_cast<int>(r % 7) - 3) * 0.25;
+    const double vol = (r >> 4) % 11 == 0 ? 0.0 : static_cast<double>(1 + (r >> 8) % 50);
+    if (i % 17 != 5) ms += 1'000;
+    out.push_back(Tick{ms, price, vol});
+  }
+  return out;
+}
+
+market::MarketConfig shortTa() {
+  market::MarketConfig ta;
+  ta.taSMA = {3, 7};
+  ta.taEMA = {5, 9, 12};
+  ta.taRSI = 4;
+  ta.taMACD_fast = 3;
+  ta.taMACD_slow = 6;
+  ta.taMACD_signal = 4;
+  ta.taBBands_n = 5;
+  ta.taMomentum = 4;
+  ta.taATR = 4;
+  ta.taVolAvg = 5;
+  return ta;
+}
+
+bool sameBits(const ArgType& a, const ArgType& b) {
+  const double* x = std::get_if<double>(&a);
+  const double* y = std::get_if<double>(&b);
+  if (!x || !y) return false;
+  return std::memcmp(x, y, sizeof(double)) == 0;
+}
+
+void expectSuiteIsLegacy(const market::MarketConfig& ta, std::size_t maxN) {
+  const auto ticks = makeTicks(maxN);
+  for (std::size_t n = 1; n <= maxN; ++n) {
+    std::vector<TickEntry> w;
+    for (std::size_t i = 0; i < n; ++i) w.push_back(TickEntry{ticks[i].price, ticks[i].volume});
+    const auto now = computeTAValues(w, ta);
+    const auto old = legacy::computeTAValues(w, ta);
+    ASSERT_EQ(now.size(), old.size()) << "n=" << n;
+    for (std::size_t i = 0; i < now.size(); ++i) {
+      EXPECT_EQ(now[i].first, old[i].first) << "n=" << n;
+      EXPECT_TRUE(sameBits(now[i].second, old[i].second)) << now[i].first << " n=" << n;
+    }
+  }
+}
+
+// The tick computer alone, every output declared read.
+struct Rig {
+  AtomicStore store;
+  util::Config cfg;
+  std::unique_ptr<Dispatcher> dispatcher;
+  std::unique_ptr<MarketTickComputer> computer;
+
+  Rig(int historyMax, const market::MarketConfig& ta) {
+    cfg.taHistoryMax = historyMax;
+    dispatcher = std::make_unique<Dispatcher>(nullptr, &store, cfg);
+    computer = std::make_unique<MarketTickComputer>(cfg, market::MarketFieldMap{}, ta);
+    for (const auto& k : market::TASlots(ta).names) store.declareRead(kSym, k);
+  }
+
+  void feed(const Tick& t) {
+    auto payload = std::make_shared<rapidjson::Document>();
+    payload->SetObject();
+    auto& a = payload->GetAllocator();
+    payload->AddMember("price", rapidjson::Value(t.price), a);
+    payload->AddMember("volume", rapidjson::Value(t.volume), a);
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = payload;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    engine::ComputeContext ctx;
+    ctx.store = &store;
+    ctx.dispatcher = dispatcher.get();
+    ctx.eventTimeNs = ev.eventTimeNs;
+    computer->computeEvent(ev, ctx);
+  }
+};
+
+// In order, after every tick, every output the pre-change suite gives over
+// the newest `H` ticks is the store's latest value, bit for bit. Run long
+// enough that the kept array drops from its front and compacts many times.
+void expectLiveIsLegacy(const market::MarketConfig& ta, int H, std::size_t n,
+                        std::int64_t lookbackNs) {
+  Rig rig(H, ta);
+  if (lookbackNs > 0)
+    for (const auto& k : market::TASlots(ta).names) rig.store.declareLookback(kSym, k, lookbackNs);
+  const auto ticks = makeTicks(n);
+  for (std::size_t i = 0; i < ticks.size(); ++i) {
+    rig.feed(ticks[i]);
+    std::vector<TickEntry> w;
+    const std::size_t lo = i + 1 >= static_cast<std::size_t>(H) ? i + 1 - H : 0;
+    for (std::size_t j = lo; j <= i; ++j) w.push_back(TickEntry{ticks[j].price, ticks[j].volume});
+    const auto want = legacy::computeTAValues(w, ta);
+    ASSERT_FALSE(want.empty());
+    for (const auto& [key, val] : want) {
+      const auto got = rig.store.get(kSym, key);
+      ASSERT_TRUE(got.has_value()) << key << " tick " << i;
+      ASSERT_TRUE(sameBits(*got, val)) << key << " tick " << i;
+    }
+  }
+}
+
+} // namespace
+
+// More EMA periods than run as chains at once, periods longer than the
+// window, and a period listed twice: each EMA is the pre-change one's bits.
+TEST(MarketTAHotPath, ManyEmaPeriodsAreThePreChangeSuite) {
+  market::MarketConfig ta = shortTa();
+  ta.taEMA = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 3, 60, -1, 0, 1};
+  expectSuiteIsLegacy(ta, 90);
+  expectSuiteIsLegacy(market::MarketConfig{}, 120);
+}
+
+TEST(MarketTAHotPath, InOrderLiveIsThePreChangeSuiteWithoutALookback) {
+  expectLiveIsLegacy(shortTa(), 25, 700, 0);
+}
+
+TEST(MarketTAHotPath, InOrderLiveIsThePreChangeSuiteUnderALookback) {
+  // About 60 ticks kept past the windows: the cutoff drops from the front
+  // every tick once the replay is past it.
+  expectLiveIsLegacy(shortTa(), 25, 700, 60'000 * kMsNs);
+}
+
+TEST(MarketTAHotPath, InOrderLiveIsThePreChangeSuiteWithManyEmas) {
+  market::MarketConfig ta = shortTa();
+  ta.taEMA = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+  expectLiveIsLegacy(ta, 40, 300, 0);
+}
