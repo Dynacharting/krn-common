@@ -17,6 +17,7 @@
 #include "krn/TreeBuilder.hpp"
 #include "krn/atomic/AtomicProviderRegistry.hpp"
 #include "krn/book/OrderBookManager.hpp"
+#include "krn/market/BookProvider.hpp"
 #include "krn/engine/FillDeclaration.hpp"
 #include "krn/engine/NodeTypeRegistry.hpp"
 #include "krn/util/Logger.hpp"
@@ -84,12 +85,13 @@ std::optional<double> registryRead(const std::string& symbol, const std::string&
 BookDepth::BookDepth(std::string symbol, double tick, int levels,
                      std::shared_ptr<const OrderBookManager> books,
                      std::shared_ptr<INode> downstream, Reader reader,
-                     std::function<bool()> readsAsOf)
+                     std::function<bool()> readsAsOf, Pin pin)
   : symbol_(std::move(symbol)),
     tick_(tick),
     levels_(levels),
     books_(std::move(books)),
     readsAsOf_(std::move(readsAsOf)),
+    pin_(std::move(pin)),
     downstream_(std::move(downstream)) {
   // The default reader answers as of a time exactly when the `ob` provider
   // registered an as-of resolve; a given reader says so itself.
@@ -98,7 +100,36 @@ BookDepth::BookDepth(std::string symbol, double tick, int levels,
   } else {
     reader_ = registryRead;
     if (!readsAsOf_) readsAsOf_ = [] { return AtomicProviderRegistry::hasAsOf("ob"); };
+    // ENC-1909: the book behind `ob` (the connector's) keeps as-of history,
+    // so an as-of sample is pinned to it at the bind: the read at hand-out
+    // answers what the book knew then, never what arrived since.
+    if (!pin_ && books_ && books_->asOfRetentionNs() > 0) {
+      const std::size_t depth = static_cast<std::size_t>(levels_);
+      pin_ = [books = books_, depth](const std::string& sym) -> Reader {
+        auto p = std::make_shared<PinnedBookRead>(books, sym, depth);
+        return [p](const std::string&, const std::string& key,
+                   std::int64_t asOfNs) -> std::optional<double> {
+          try {
+            return p->get(key, asOfNs);
+          } catch (...) {
+            return std::nullopt;   // older than kept: no answer, as tryResolveAsOf
+          }
+        };
+      };
+    }
   }
+}
+
+BookDepth::~BookDepth() { unsubscribe(); }
+
+void BookDepth::unsubscribe() noexcept {
+  std::vector<std::uint64_t> subs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    subs.swap(subs_);
+  }
+  if (books_)
+    for (auto id : subs) books_->unsubscribeAsOfChanges(symbol_, id);
 }
 
 void BookDepth::checkDataTick(const OrderBookManager* books, const std::string& symbol,
@@ -119,7 +150,7 @@ void BookDepth::refuse(const char* what, const std::string& detail) {
                        {{"symbol", symbol_}, {"why", what}, {"detail", detail}});
 }
 
-std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs) {
+std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs, const Reader& read) {
   // The data's tick may arrive after the build (ITCH sets it on a symbol's
   // first message), so it is checked on every sample too.
   try {
@@ -132,7 +163,7 @@ std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs) {
   // Is the book known then? Unanswered (older than the provider keeps, no
   // provider) or NaN (not readable: before the replay's first Clear) is no
   // answer at all, so nothing is emitted, rather than an empty ladder.
-  const auto seq = reader_(symbol_, "ob.meta.seq", asOfNs);
+  const auto seq = read(symbol_, "ob.meta.seq", asOfNs);
   if (!seq || std::isnan(*seq)) return std::nullopt;
 
   // price index -> (bid size, ask size). A crossed book can hold one price on
@@ -142,10 +173,10 @@ std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs) {
     const std::string prefix = side == 0 ? "ob.level.bid." : "ob.level.ask.";
     for (int n = 1; n <= levels_; ++n) {
       const std::string lv = prefix + std::to_string(n);
-      const auto px = reader_(symbol_, lv + ".price", asOfNs);
+      const auto px = read(symbol_, lv + ".price", asOfNs);
       if (!px) return std::nullopt;
       if (std::isnan(*px)) break;   // no level n: the side ends here
-      const auto sz = reader_(symbol_, lv + ".size", asOfNs);
+      const auto sz = read(symbol_, lv + ".size", asOfNs);
       if (!sz) return std::nullopt;
       if (!std::isfinite(*px) || !std::isfinite(*sz)) {
         refuse("level", lv + " is not finite");
@@ -238,12 +269,31 @@ std::function<void()> BookDepth::bindAtClock(const StreamValue& clock) {
   // with no as-of resolve answers its newest state, and read at hand-out that
   // is the next bucket's book (look-ahead).
   const bool asOf = asOf_.load(std::memory_order_acquire);
-  if (asOf && readsAsOf_ && readsAsOf_()) {
-    return [self, clock]() {
-      if (auto ladder = self->sample(clock.eventTimeNs)) self->deliver(clock, *ladder);
+  // ENC-1909: PINNED. The book is read at hand-out, but as known HERE, at
+  // the bind: a change that arrives between the bucket's close and its
+  // delivery is taken back out, so the records do not depend on when the
+  // delivering thread runs. One that is at or before a time already bound
+  // re-samples through the clock's watcher (declareAsOfLookback). Taking
+  // the pin costs one journal-position read, so re-binding the open bucket
+  // on every tick stays cheap; the ladder is built once, at delivery.
+  if (asOf && pin_) {
+    std::int64_t seen = newestBoundNs_.load(std::memory_order_relaxed);
+    while (clock.eventTimeNs > seen &&
+           !newestBoundNs_.compare_exchange_weak(seen, clock.eventTimeNs,
+                                                 std::memory_order_acq_rel)) {
+    }
+    Reader pinned = pin_(symbol_);
+    return [self, clock, pinned = std::move(pinned)]() {
+      if (auto ladder = self->sample(clock.eventTimeNs, pinned)) self->deliver(clock, *ladder);
     };
   }
-  auto ladder = sample(asOf ? clock.eventTimeNs : 0);
+  if (asOf && readsAsOf_ && readsAsOf_()) {
+    return [self, clock]() {
+      if (auto ladder = self->sample(clock.eventTimeNs, self->reader_))
+        self->deliver(clock, *ladder);
+    };
+  }
+  auto ladder = sample(asOf ? clock.eventTimeNs : 0, reader_);
   if (!ladder) return {};
   return [self, clock, ladder = std::move(*ladder)]() { self->deliver(clock, ladder); };
 }
@@ -259,10 +309,35 @@ void BookDepth::declareAsOfLookback(const AsOfDemand& demand) {
     if (demand.floor) floor_ = demand.floor;
   }
   asOf_.store(true, std::memory_order_release);
+
+  // ENC-1909: a pinned sample does not see a book change that arrives after
+  // its bind. When that change is at or before a time this node has bound,
+  // the clock is told, as the store tells it of a late write (ENC-1869): it
+  // re-samples every kept bar whose last event is at or after the change
+  // (pinned again, now knowing it) and re-takes the open bar's sample, and
+  // the re-sent bars ride its next value. So a late book change reaches its
+  // bars as an event-time-ordered fill would have read them, and the
+  // in-order common case (a change newer than every bound time) costs one
+  // atomic load. The callback runs on the changing thread with no book lock
+  // held.
+  if (!pin_ || !books_ || !demand.watcher || stopping_.load(std::memory_order_acquire)) return;
+  std::weak_ptr<BookDepth> weak =
+      std::static_pointer_cast<BookDepth>(shared_from_this());
+  std::shared_ptr<AsOfWatcher> watcher = demand.watcher;
+  const auto id = books_->subscribeAsOfChanges(symbol_,
+      [weak, watcher](std::int64_t tsNs) {
+        auto self = weak.lock();
+        if (!self || self->stopping_.load(std::memory_order_acquire)) return;
+        if (tsNs <= self->newestBoundNs_.load(std::memory_order_acquire))
+          watcher->onVersionWritten(tsNs);
+      });
+  std::lock_guard<std::mutex> lk(mx_);
+  subs_.push_back(id);
 }
 
 void BookDepth::shutdown() noexcept {
   stopping_.store(true, std::memory_order_release);
+  unsubscribe();
   std::lock_guard<std::mutex> lk(mx_);
   downstream_.reset();
   emitted_.clear();

@@ -53,6 +53,13 @@ public:
   // The order book registerWith() built; null before it.
   OrderBookManager* orderBooks() const noexcept { return _obManager.get(); }
 
+  // ENC-1909: BookDepth nodes check their tick against, and pin their as-of
+  // reads to, the book of the connector that registered `ob` most recently
+  // (the one behind the provider). A test that registers ANOTHER `ob`
+  // provider over it (a fake) calls this first, so nodes built afterwards
+  // read through that provider instead of a book it does not answer from.
+  static void forgetBookDepthBooksForTest();
+
   // The flow observers every market ingress source this connector builds
   // (market.feedserver sessions, market.wsclient clients) notifies through
   // its IngressApplier (ENC-1645, SPEC 2026-11-17-order-flow-pipelines D3).

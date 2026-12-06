@@ -275,7 +275,7 @@ private:
     void erase0(std::size_t count) {
       const auto b = static_cast<std::ptrdiff_t>(count);
       _t.erase(_t.begin(), _t.begin() + b);
-      // mutated
+      _e.erase(_e.begin(), _e.begin() + b);
       _c.erase(_c.begin(), _c.begin() + b);
     }
     std::vector<std::int64_t>  _t;
