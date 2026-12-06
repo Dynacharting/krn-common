@@ -240,6 +240,36 @@ TEST(MarketTAHotPath, AnInlinePushWidensTheSameTradeOverItsWindow) {
   }
 }
 
+// A read key written earlier at an event time, and absent from a later tick
+// at that SAME time, has its version at that time removed: the in-order write
+// path falls back to the per-key one for it. Five zero prices at one time end
+// in an all-zero window (mean 0: no volatility_rank), so the version written
+// by the first of them is removed and the one before that time is in force.
+TEST(MarketTAHotPath, AKeyAbsentLaterAtTheSameTimeHasItsVersionRemoved) {
+  const market::MarketConfig ta = shortTa();   // taBBands_n = 5
+  Rig rig(5, ta);
+  for (int i = 1; i <= 8; ++i) rig.feed(Tick{i * 1'000, 100.0 + i, 10.0});
+  const auto before = rig.store.get(kSym, "volatility_rank");
+  ASSERT_TRUE(before.has_value());
+  rig.feed(Tick{9'000, 0.0, 10.0});
+  const auto mid = rig.store.get(kSym, "volatility_rank");
+  ASSERT_TRUE(mid.has_value());
+  ASSERT_FALSE(sameBits(*mid, *before));   // a version at the zero ticks' time
+  for (int i = 0; i < 4; ++i) rig.feed(Tick{9'000, 0.0, 10.0});
+  // The pre-change suite has no volatility_rank over five zero prices.
+  const std::vector<TickEntry> zeros(5, TickEntry{0.0, 10.0});
+  for (const auto& kv : legacy::computeTAValues(zeros, ta)) ASSERT_NE(kv.first, "volatility_rank");
+  const auto after = rig.store.get(kSym, "volatility_rank");
+  ASSERT_TRUE(after.has_value());
+  EXPECT_TRUE(sameBits(*after, *before));
+  // Every other output is the pre-change suite's over the zero window.
+  for (const auto& [key, val] : legacy::computeTAValues(zeros, ta)) {
+    const auto got = rig.store.get(kSym, key);
+    ASSERT_TRUE(got.has_value()) << key;
+    EXPECT_TRUE(sameBits(*got, val)) << key;
+  }
+}
+
 // More EMA periods than run as chains at once, periods longer than the
 // window, and a period listed twice: each EMA is the pre-change one's bits.
 TEST(MarketTAHotPath, ManyEmaPeriodsAreThePreChangeSuite) {
