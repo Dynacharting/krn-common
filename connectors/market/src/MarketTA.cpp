@@ -182,12 +182,38 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
         put(S::kFixed + j, "sma_" + std::to_string(period), val);
     }
 
-    // EMA for each configured period (skip invalid entries)
-    for (std::size_t j = 0; j < cfg.taEMA.size(); ++j) {
+    // EMA for each configured period (skip invalid entries).
+    // ENC-1893: the EMAs this window has (n >= period) run as independent
+    // chains interleaved in one pass, each with exactly `ema`'s operations in
+    // `ema`'s order, so each value is bit for bit `ema(period)`'s; one pass
+    // instead of one per period, and the chains overlap. Up to kChains at
+    // once; any more use `ema` itself.
+    constexpr std::size_t kChains = 8;
+    double chainK[kChains];
+    double chainVal[kChains];
+    std::size_t chainOf[kChains];   // the taEMA entry of each chain
+    std::size_t chains = 0;
+    for (std::size_t j = 0; j < cfg.taEMA.size() && chains < kChains; ++j) {
+        const int period = cfg.taEMA[j];
+        if (period <= 0 || !emaOn(j) || n < static_cast<size_t>(period)) continue;
+        chainK[chains] = 2.0 / (static_cast<size_t>(period) + 1);
+        chainVal[chains] = hist[0].price;
+        chainOf[chains] = j;
+        ++chains;
+    }
+    if (chains > 0) {
+        for (size_t i = 1; i < n; ++i) {
+            const double p = hist[i].price;
+            for (std::size_t c = 0; c < chains; ++c)
+                chainVal[c] = chainK[c] * p + (1 - chainK[c]) * chainVal[c];
+        }
+    }
+    for (std::size_t j = 0, c = 0; j < cfg.taEMA.size(); ++j) {
         const int period = cfg.taEMA[j];
         if (period <= 0 || !emaOn(j)) continue;
-        put(S::kFixed + cfg.taSMA.size() + j, "ema_" + std::to_string(period),
-            ema(static_cast<size_t>(period)));
+        const double v = (c < chains && chainOf[c] == j) ? chainVal[c++]
+                                                         : ema(static_cast<size_t>(period));
+        put(S::kFixed + cfg.taSMA.size() + j, "ema_" + std::to_string(period), v);
     }
 
     // RSI
@@ -817,10 +843,12 @@ void MarketTickComputer::compute(const std::string& symbol,
   if (single) {
     Versions vs(1);
     vs[0].first = times[0];
-    for (const auto& [key, val] : perTick[0]) {
-      vs[0].second = val;
-      markWritten(s, key);   // one value: never empty after the trim below
-      ctx.setVersions(symbol, key, vs);
+    const auto& res = perTick[0];
+    for (std::size_t k = 0; k < res.size(); ++k) {
+      vs[0].second = res[k].second;
+      // One value: never empty after the general path's trim.
+      if (!s.writtenSlot[perTickSlots[0][k]]) markWritten(s, res[k].first);
+      ctx.setVersions(symbol, res[k].first, vs);
     }
   } else if (!times.empty()) {
     std::vector<std::string> keyOrder;
