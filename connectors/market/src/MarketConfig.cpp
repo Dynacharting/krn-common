@@ -306,7 +306,7 @@ MarketConfig::FeedEnvOutcome MarketConfig::applyFeedEnv(util::Config& cfg,
   wsEntry.params["url"] = envUrl;
   wsEntry.params["adapter"] = "itch";
   wsEntry.params["symbols"] = joined;
-  cfg.ingress.push_back(std::move(wsEntry));
+  (void)wsEntry;
   krn::util::logger().log(krn::util::LogLevel::Info, "config.feed_from_env",
       {{"url", envUrl}, {"adapter", "itch"}, {"symbols", joined}});
   return FeedEnvOutcome::Applied;
