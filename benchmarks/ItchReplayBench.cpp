@@ -68,7 +68,14 @@ struct RunResult {
 constexpr const char* kFingerprintKeys[] = {
     "lastPrice", "volume", "vwap", "sma_50", "ema_21", "rsi_14", "atr_14", "obv"};
 
-RunResult runOnce(const std::vector<std::string>& lines, const std::string& confPath) {
+// ENC-1893: with `reads` = "all", a pull read of every key the tick computer
+// writes is declared for every symbol in the capture before the replay, as a
+// server whose subscriptions read every output. Since ENC-1896 the computer
+// computes only what is read, so without it the replay computes no TA at all;
+// with it, the computer does the work the pre-ENC-1896 builds always did (the
+// fingerprint matches theirs).
+RunResult runOnce(const std::vector<std::string>& lines, const std::string& confPath,
+                  const std::set<std::string>& readSymbols) {
   util::Config cfg;
   if (!cfg.loadFromFile(confPath)) {
     std::fprintf(stderr, "cannot load %s\n", confPath.c_str());
@@ -84,6 +91,12 @@ RunResult runOnce(const std::vector<std::string>& lines, const std::string& conf
   AtomicStore store;
   store.setCaps(static_cast<std::size_t>(std::max(0, cfg.maxSymbols)),
                 static_cast<std::size_t>(std::max(0, cfg.maxFieldsPerSymbol)));
+  if (!readSymbols.empty()) {
+    const auto keys = market::tickOutputWarmups(
+        marketCfg, static_cast<std::size_t>(std::max(1, cfg.taHistoryMax)));
+    for (const auto& sym : readSymbols)
+      for (const auto& kv : keys) store.declareRead(sym, kv.first);
+  }
   OrderBookManager obm;
   Dispatcher dispatcher(&pool, &store, cfg);
   dispatcher.addComputer(std::make_unique<MarketTickComputer>(
@@ -155,12 +168,26 @@ int main(int argc, char** argv) {
   }
   if (lines.empty()) { std::fprintf(stderr, "empty capture\n"); return 2; }
 
-  for (int i = 0; i < warmup; ++i) (void)runOnce(lines, confPath);
+  const std::string reads = argc > 5 ? argv[5] : "none";
+  if (reads != "none" && reads != "all") {
+    std::fprintf(stderr, "reads must be none or all, not %s\n", reads.c_str());
+    return 2;
+  }
+  std::set<std::string> readSymbols;
+  if (reads == "all") {
+    // Untimed: a separate adapter, so the timed runs start from a fresh one.
+    feed::ItchAdapter scan;
+    for (const auto& line : lines)
+      for (const auto& ev : scan.translate(line))
+        if (const auto* t = std::get_if<feed::TickEvent>(&ev)) readSymbols.insert(t->symbol);
+  }
+
+  for (int i = 0; i < warmup; ++i) (void)runOnce(lines, confPath, readSymbols);
 
   std::vector<double> tps;
   RunResult first{};
   for (int i = 0; i < runs; ++i) {
-    const RunResult r = runOnce(lines, confPath);
+    const RunResult r = runOnce(lines, confPath, readSymbols);
     if (i == 0) first = r;
     if (r.ticks != first.ticks || r.fingerprint != first.fingerprint) {
       std::fprintf(stderr, "run %d differs from run 0 (ticks %llu vs %llu)\n", i,
@@ -174,6 +201,7 @@ int main(int argc, char** argv) {
                 i, static_cast<unsigned long long>(r.frames),
                 static_cast<unsigned long long>(r.ticks), r.seconds, t, 1e9 / t);
   }
+  std::printf("reads %s symbols_declared %zu\n", reads.c_str(), readSymbols.size());
   std::printf("summary runs %d warmup %d frames %llu ticks %llu symbols %zu "
               "ticks_per_s_median %.1f p10 %.1f p90 %.1f\n",
               runs, warmup, static_cast<unsigned long long>(first.frames),
