@@ -774,91 +774,124 @@ void MarketTickComputer::compute(const std::string& symbol,
   const std::size_t first = std::max(idx, vf);
   const std::size_t last  = std::min(n - 1, idx + H - 1);
   using Versions = std::vector<std::pair<std::int64_t, std::optional<ArgType>>>;
-  std::vector<std::string> keyOrder;
-  std::unordered_map<std::string, Versions> byKey;
-  std::vector<std::pair<std::string, ArgType>> results;
-  std::vector<std::pair<std::string, ArgType>> ownResults;   // the arriving tick's
-  bool ownKnown = false;
   std::vector<std::int64_t> times;
   std::vector<std::vector<std::pair<std::string, ArgType>>> perTick;
+  std::vector<std::vector<std::size_t>> perTickSlots;   // each output's slot
+  std::size_t ownAt = 0;   // the arriving tick's entry in perTick, when there
+  bool ownKnown = false;
+  auto take = [&](std::size_t i) {
+    perTick.emplace_back();
+    perTickSlots.emplace_back();
+    if (!resultsAt(s, i, perTick.back(), &perTickSlots.back())) {   // window not known
+      perTick.pop_back();
+      perTickSlots.pop_back();
+      return false;
+    }
+    times.push_back(kept.timeNs(i));
+    return true;
+  };
   for (std::size_t i = first; anyWanted && i <= last && first <= last; ++i) {
-    if (i + 1 < n && kept[i + 1].timeNs == kept[i].timeNs) continue;
-    if (!resultsAt(s, i, results)) continue;   // window not known
-    times.push_back(kept[i].timeNs);
-    if (i == idx) { ownResults = results; ownKnown = true; }
-    for (const auto& kv : results)
-      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
-    perTick.push_back(std::move(results));
-    results.clear();
+    if (i + 1 < n && kept.timeNs(i + 1) == kept.timeNs(i)) continue;
+    if (!take(i)) continue;
+    if (i == idx) { ownAt = perTick.size() - 1; ownKnown = true; }
   }
   // The newest tick's version is always rewritten with the rest (its value
   // is unchanged when it lies past the late tick's reach): the store's latest
   // value (`get`) is the newest one in the versions it is handed, so a batch
   // ending at an older time would leave that older value as the latest.
-  if (!times.empty() && last < n - 1 && resultsAt(s, n - 1, results)) {
-    times.push_back(kept[n - 1].timeNs);
-    for (const auto& kv : results)
-      if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
-    perTick.push_back(std::move(results));
-    results.clear();
+  if (!times.empty() && last < n - 1) take(n - 1);
+
+  // ENC-1893: one version per key (every in-order tick) is written straight
+  // from the outputs, in their order, with no per-key table. Exactly what the
+  // general path below writes for one time when no key names two slots (the
+  // last of a repeated key's values would win there) and no read key written
+  // before is missing from this tick (it gets a removal there).
+  bool single = times.size() == 1 && !_slots.sharedNames;
+  if (single) {
+    if (s.writtenSlot.size() != _slots.names.size()) s.writtenSlot.assign(_slots.names.size(), 0);
+    std::vector<char> present(_slots.names.size(), 0);
+    for (std::size_t slot : perTickSlots[0]) present[slot] = 1;
+    for (std::size_t slot = 0; single && slot < present.size(); ++slot)
+      if (s.writtenSlot[slot] && s.want[slot] && !present[slot]) single = false;
   }
-  // A key written before but absent from every recomputed tick still gets
-  // its versions at those times removed (it had no value then). Only a key
-  // that is read: an unread one was not computed, so its absence says nothing.
-  for (const auto& k : s.written)
-    if (!times.empty() && isWanted(k) && byKey.emplace(k, Versions{}).second)
-      keyOrder.push_back(k);
-  for (auto& [key, vs] : byKey) vs.reserve(times.size());
-  for (std::size_t j = 0; j < times.size(); ++j) {
-    for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
-    for (auto& [key, val] : perTick[j]) byKey[key].back().second = std::move(val);
-  }
-  for (const auto& key : keyOrder) {
-    Versions& vs = byKey[key];
-    if (!s.written.count(key)) {
-      // A key never written has nothing to remove.
-      auto firstVal = std::find_if(vs.begin(), vs.end(),
-                                   [](const auto& e) { return e.second.has_value(); });
-      vs.erase(vs.begin(), firstVal);
-      if (vs.empty()) continue;
-      s.written.insert(key);
+  if (single) {
+    Versions vs(1);
+    vs[0].first = times[0];
+    for (const auto& [key, val] : perTick[0]) {
+      vs[0].second = val;
+      markWritten(s, key);   // one value: never empty after the trim below
+      ctx.setVersions(symbol, key, vs);
     }
-    ctx.setVersions(symbol, key, vs);
+  } else if (!times.empty()) {
+    std::vector<std::string> keyOrder;
+    std::unordered_map<std::string, Versions> byKey;
+    for (const auto& res : perTick)
+      for (const auto& kv : res)
+        if (byKey.emplace(kv.first, Versions{}).second) keyOrder.push_back(kv.first);
+    // A key written before but absent from every recomputed tick still gets
+    // its versions at those times removed (it had no value then). Only a key
+    // that is read: an unread one was not computed, so its absence says nothing.
+    for (const auto& k : s.written)
+      if (isWanted(k) && byKey.emplace(k, Versions{}).second)
+        keyOrder.push_back(k);
+    for (auto& [key, vs] : byKey) vs.reserve(times.size());
+    for (std::size_t j = 0; j < times.size(); ++j) {
+      for (auto& [key, vs] : byKey) vs.emplace_back(times[j], std::nullopt);
+      for (const auto& [key, val] : perTick[j]) byKey[key].back().second = val;
+    }
+    for (const auto& key : keyOrder) {
+      Versions& vs = byKey[key];
+      if (!s.written.count(key)) {
+        // A key never written has nothing to remove.
+        auto firstVal = std::find_if(vs.begin(), vs.end(),
+                                     [](const auto& e) { return e.second.has_value(); });
+        vs.erase(vs.begin(), firstVal);
+        if (vs.empty()) continue;
+        markWritten(s, key);
+      }
+      ctx.setVersions(symbol, key, vs);
+    }
   }
 
   // The arriving tick's own outputs, for the listeners below. It may not be
   // among the versions written (a later tick at its time, or older than any
   // reader asks about); its value is still the one replay emits for it.
-  if (!ownKnown && anyWanted) ownKnown = resultsAt(s, idx, ownResults);
+  std::vector<std::pair<std::string, ArgType>> ownResults;
+  if (ownKnown) ownResults = std::move(perTick[ownAt]);
+  else if (anyWanted) ownKnown = resultsAt(s, idx, ownResults);
 
   // A push below can build a new reader synchronously: a pool-less (fill)
   // Listener drives its tree inline, and a split child built there may
   // listen to a key later in the suite's order, which the full suite would
   // have pushed to it this same trade. So when anything is pushed, the
   // arriving tick's window is kept (copied before the drops below) to
-  // compute such a key after all.
+  // compute such a key after all. ENC-1893: only when some output is not
+  // computed: with every one already computed no reader can widen it, and the
+  // window is never read (the copy, per trade, was a hot spot).
   auto pushed = [this](const std::string& key) {
     return !(_fieldMap.taEnabled && _skipFields.count(key));
   };
   std::vector<TickEntry> ownWindow;
   std::vector<char> ownWant;
-  if (ownKnown && ctx.dispatcher &&
+  const bool notifies = ownKnown && ctx.dispatcher &&
       std::any_of(ownResults.begin(), ownResults.end(),
-                  [&](const auto& kv) { return pushed(kv.first); })) {
-    const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
-    ownWindow.reserve(idx + 1 - lo);
-    for (std::size_t j = lo; j <= idx; ++j) ownWindow.push_back(kept[j].entry);
+                  [&](const auto& kv) { return pushed(kv.first); });
+  if (notifies) {
     ownWant = s.want;
+    if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
+      const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
+      ownWindow.assign(kept.entries() + lo, kept.entries() + idx + 1);
+    }
   }
 
   // Keep what a reader can still ask about and its windows; drop the rest.
   const std::size_t keepFrom = vf >= H - 1 ? vf - (H - 1) : 0;
   auto dropFront = [&s, &kept] {
-    const std::int64_t ft = kept.front().timeNs;
+    const std::int64_t ft = kept.timeNs(0);
     s.droppedMaxNs = std::max(s.droppedMaxNs, ft);
     ++s.dropped;
-    kept.pop_front();
-    if (kept.empty() || kept.front().timeNs != ft) --s.times;
+    kept.popFront();
+    if (kept.empty() || kept.timeNs(0) != ft) --s.times;
   };
   for (std::size_t k = 0; k < keepFrom; ++k) dropFront();
   // The hard cap counts event TIMES, not ticks: the store caps each key's
@@ -871,7 +904,7 @@ void MarketTickComputer::compute(const std::string& symbol,
   while (s.times > maxTimes) dropFront();
 
   symLock.unlock();
-  if (!ownKnown || ownResults.empty() || !ctx.dispatcher || ownWindow.empty()) return;
+  if (!notifies) return;
 
   // Notify TA-indicator listeners (sma_N, rsi_N, macd_*, bollinger_*, …).
   // When TA is enabled we skip raw/FunctionMap names to avoid double-notify;
@@ -910,7 +943,7 @@ void MarketTickComputer::compute(const std::string& symbol,
     // two entries of one key); find it in the wider, same-ordered result.
     std::size_t c = 0;
     for (std::size_t k = 0; k <= i; ++k) c += res[k].first == key;
-    auto wider = outputsOver(VectorWindow{ownWindow}, ownWant);
+    auto wider = outputsOver(ownWindow.data(), ownWindow.size(), ownWant);
     std::size_t at = wider.size();
     for (std::size_t k = 0; k < wider.size(); ++k)
       if (wider[k].first == key && --c == 0) { at = k; break; }
@@ -983,9 +1016,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   const std::int64_t from = read.fromNs();
   std::size_t vf = 0;
   if (from != std::numeric_limits<std::int64_t>::min()) {
-    const auto c = std::lower_bound(kept.begin(), kept.end(), from,
-        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-    const auto ci = static_cast<std::size_t>(c - kept.begin());
+    const std::size_t ci = kept.lowerBound(from);
     vf = ci > 0 ? ci - 1 : 0;
   }
 
@@ -1003,7 +1034,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   std::optional<std::int64_t> warmFrom;
   std::vector<std::pair<std::string, ArgType>> res;
   for (std::size_t i = 0; i < n; ++i) {
-    const bool lastOfTime = i + 1 == n || kept[i + 1].timeNs != kept[i].timeNs;
+    const bool lastOfTime = i + 1 == n || kept.timeNs(i + 1) != kept.timeNs(i);
     const bool version = i >= vf && lastOfTime;
     const bool scanWarm = !warmFrom && !s.lateSeen;
     if (!version && !scanWarm) {
@@ -1015,10 +1046,10 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
     for (auto& kv : res)
       if (kv.first == read.field) { val = std::move(kv.second); break; }
     produced = produced || val.has_value();
-    if (scanWarm && produced && kept[i].call >= warmup) warmFrom = kept[i].timeNs;
+    if (scanWarm && produced && kept.call(i) >= warmup) warmFrom = kept.timeNs(i);
     if (version) {
       if (!firstVersion) firstVersion = i;
-      vs.emplace_back(kept[i].timeNs, std::move(val));
+      vs.emplace_back(kept.timeNs(i), std::move(val));
     }
   }
   // A tick arrived late: arrival order is not event-time order, so live's
@@ -1027,7 +1058,7 @@ std::optional<std::int64_t> MarketTickComputer::onLateRead(const engine::LateRea
   // warmer), once some PRICED call past the warm-up could have written the
   // key (a call with no price writes nothing; review finding, ENC-1921).
   if (s.lateSeen && produced && s.lastPricedCall >= warmup)
-    warmFrom = kept.back().timeNs;
+    warmFrom = kept.backTimeNs();
 
   if (!firstVersion) {
     // No window from the reader's oldest time on is known (every one needs a
