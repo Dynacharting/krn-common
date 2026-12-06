@@ -28,7 +28,9 @@ recorded feed; method and results in `benchmarks/results/`). Time only in
 Release, under the workspace's shared bench lock and load gate.
 
 `krn_server [wsPort] [conf] [feedPort]` is always built; `conf/krn.conf` is its
-default config.
+default config. That conf names no feed: `KRN_FEED_URL` / `KRN_FEED_SYMBOLS` in
+the environment supply an ITCH `market.wsclient` ingress when the conf declares
+none (the conf wins; `docs/feed-adapters.md`).
 
 Options are spelled `KRN_COMMON_*`. Never pass the engine's own `KRN_*`
 options here: in consumed mode the engine ignores them, and a configure log line

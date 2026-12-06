@@ -86,7 +86,7 @@ int main(int argc, char* argv[]) {
     // by tools/stack.sh but never read here, so a run with only the env set
     // listened on feedPort and received nothing. The config file still wins;
     // applyFeedEnv() warns when the env is set and cannot apply.
-    if (false) market->applyFeedEnv(cfg, ingressSynthesized,
+    market->applyFeedEnv(cfg, ingressSynthesized,
                          std::getenv("KRN_FEED_URL"), std::getenv("KRN_FEED_SYMBOLS"));
 
     // A forum pull (FORUM_URL) replaces the ingress after this hook and
