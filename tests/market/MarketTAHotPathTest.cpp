@@ -14,7 +14,10 @@
 #include "krn/AtomicStore.hpp"
 #include "krn/Dispatcher.hpp"
 #include "krn/Event.hpp"
+#include "krn/StreamValue.hpp"
+#include "krn/TreeBuilder.hpp"
 #include "krn/engine/IEventComputer.hpp"
+#include "krn/nodes/INode.hpp"
 #include "LegacyTASuite.hpp"
 #include "krn/market/MarketTA.hpp"
 #include "krn/util/Config.hpp"
@@ -155,7 +158,78 @@ void expectLiveIsLegacy(const market::MarketConfig& ta, int H, std::size_t n,
   }
 }
 
+struct Sink final : INode {
+  std::vector<double> out;
+  void onValue(const StreamValue& sv) override {
+    if (const double* d = std::get_if<double>(&sv.value)) out.push_back(*d);
+  }
+  void shutdown() noexcept override {}
+};
+
+// A real tree on a pool-less Dispatcher, with the tick computer driven
+// DIRECTLY (outside the Dispatcher's ingest), so its pushes are delivered
+// inline: a split child built by one push is a new reader before the
+// computer's next push. `preRead` declares every output read first (the full
+// suite); without it only what the tree reads is computed, and a key the
+// child reads is computed for that same trade over the kept copy of its
+// window.
+std::vector<double> runInline(const std::string& json, bool preRead) {
+  rapidjson::Document d;
+  d.Parse(json.c_str());
+  EXPECT_FALSE(d.HasParseError()) << json;
+  const market::MarketConfig ta = shortTa();
+  util::Config cfg;
+  cfg.taHistoryMax = 20;
+  AtomicStore store;
+  Dispatcher disp(nullptr, &store, cfg);
+  MarketTickComputer computer(cfg, market::MarketFieldMap{}, ta);
+  if (preRead)
+    for (const auto& k : market::TASlots(ta).names) store.declareRead(kSym, k);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  auto sink = std::make_shared<Sink>();
+  auto chain = tree::buildForRequest(d, deps, sink);
+  for (const Tick& t : makeTicks(80)) {
+    auto p = std::make_shared<rapidjson::Document>();
+    p->SetObject();
+    p->AddMember("price", t.price, p->GetAllocator());
+    p->AddMember("volume", t.volume, p->GetAllocator());
+    Event ev;
+    ev.type = "tick";
+    ev.symbol = kSym;
+    ev.payload = p;
+    ev.eventTimeNs = (kT0Ms + t.ms) * kMsNs;
+    engine::ComputeContext ctx;
+    ctx.store = &store;
+    ctx.dispatcher = &disp;
+    ctx.eventTimeNs = ev.eventTimeNs;
+    computer.computeEvent(ev, ctx);
+  }
+  for (auto& n : chain.keepAlive) if (n) n->shutdown();
+  if (chain.head) chain.head->shutdown();
+  return sink->out;
+}
+
 } // namespace
+
+// The inline push path: the child (on a key after its head's, in the suite's
+// order) hears from the trade that built it, with only the tree's keys read,
+// exactly as with every key read. The selection computes the child's key over
+// the arriving tick's window, so that window must have been kept.
+TEST(MarketTAHotPath, AnInlinePushWidensTheSameTradeOverItsWindow) {
+  for (const auto& [head, child] : std::vector<std::pair<std::string, std::string>>{
+           {"sma_3", "ema_9"}, {"macd_line", "macd_histogram"}, {"lastPrice", "obv"}}) {
+    const std::string json = R"({"streamKey":"NVDA","field":")" + head +
+        R"(","node":{"type":"GroupSplit","child":{"type":"Listener","field":")" + child + R"("}}})";
+    const auto sel = runInline(json, false);
+    const auto full = runInline(json, true);
+    ASSERT_GT(full.size(), 40u) << json;
+    ASSERT_EQ(sel.size(), full.size()) << json;
+    for (std::size_t i = 0; i < sel.size(); ++i)
+      EXPECT_EQ(std::memcmp(&sel[i], &full[i], sizeof(double)), 0) << json << " #" << i;
+  }
+}
 
 // More EMA periods than run as chains at once, periods longer than the
 // window, and a period listed twice: each EMA is the pre-change one's bits.
