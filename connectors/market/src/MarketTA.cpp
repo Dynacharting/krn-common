@@ -211,7 +211,7 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     for (std::size_t j = 0, c = 0; j < cfg.taEMA.size(); ++j) {
         const int period = cfg.taEMA[j];
         if (period <= 0 || !emaOn(j)) continue;
-        const double v = (c < chains && chainOf[c] == j) ? chainVal[c]
+        const double v = (c < chains && chainOf[c] == j) ? chainVal[c++]
                                                          : ema(static_cast<size_t>(period));
         put(S::kFixed + cfg.taSMA.size() + j, "ema_" + std::to_string(period), v);
     }
