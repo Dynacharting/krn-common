@@ -108,7 +108,10 @@ void OrderBookManager::onReset(const std::string& symbol, uint32_t newEpoch) {
     }
     // ENC-1894: the new epoch is ob.meta from here on, as of the last
     // stamped time (the reset is untimed). No level changes.
-    if (asOfOn_()) journalEpoch_(symbol, newEpoch);
+    if (asOfOn_()) {
+        AsOfAnnouncer announce{*this, symbol};   // ENC-1909
+        journalEpoch_(symbol, newEpoch);
+    }
 }
 
 void OrderBookManager::setRequireClearAnchor(bool on) {
@@ -129,7 +132,10 @@ void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) 
         std::lock_guard<std::mutex> lk(feedMx_);
         feed_[symbol].lastChangeTsNs = tsNs;
     }
-    if (asOfOn_()) stampAsOf_(symbol, tsNs);   // ENC-1894
+    if (asOfOn_()) {
+        AsOfAnnouncer announce{*this, symbol};   // ENC-1909
+        stampAsOf_(symbol, tsNs);                // ENC-1894
+    }
 }
 
 bool OrderBookManager::isStale(const std::string& symbol) const {
