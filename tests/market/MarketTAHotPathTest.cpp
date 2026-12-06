@@ -248,23 +248,28 @@ TEST(MarketTAHotPath, AnInlinePushWidensTheSameTradeOverItsWindow) {
 TEST(MarketTAHotPath, AKeyAbsentLaterAtTheSameTimeHasItsVersionRemoved) {
   const market::MarketConfig ta = shortTa();   // taBBands_n = 5
   Rig rig(5, ta);
+  // Versions are kept (a lookback reader), so the one in force at a time is
+  // observable with getAsOf.
+  for (const auto& k : market::TASlots(ta).names)
+    rig.store.declareLookback(kSym, k, 10'000'000 * kMsNs);
+  const std::int64_t t8 = (kT0Ms + 8'000) * kMsNs, t9 = (kT0Ms + 9'000) * kMsNs;
   for (int i = 1; i <= 8; ++i) rig.feed(Tick{i * 1'000, 100.0 + i, 10.0});
-  const auto before = rig.store.get(kSym, "volatility_rank");
+  const auto before = rig.store.getAsOf(kSym, "volatility_rank", t8);
   ASSERT_TRUE(before.has_value());
   rig.feed(Tick{9'000, 0.0, 10.0});
-  const auto mid = rig.store.get(kSym, "volatility_rank");
+  const auto mid = rig.store.getAsOf(kSym, "volatility_rank", t9);
   ASSERT_TRUE(mid.has_value());
   ASSERT_FALSE(sameBits(*mid, *before));   // a version at the zero ticks' time
   for (int i = 0; i < 4; ++i) rig.feed(Tick{9'000, 0.0, 10.0});
   // The pre-change suite has no volatility_rank over five zero prices.
   const std::vector<TickEntry> zeros(5, TickEntry{0.0, 10.0});
   for (const auto& kv : legacy::computeTAValues(zeros, ta)) ASSERT_NE(kv.first, "volatility_rank");
-  const auto after = rig.store.get(kSym, "volatility_rank");
+  const auto after = rig.store.getAsOf(kSym, "volatility_rank", t9);
   ASSERT_TRUE(after.has_value());
   EXPECT_TRUE(sameBits(*after, *before));
   // Every other output is the pre-change suite's over the zero window.
   for (const auto& [key, val] : legacy::computeTAValues(zeros, ta)) {
-    const auto got = rig.store.get(kSym, key);
+    const auto got = rig.store.getAsOf(kSym, key, t9);
     ASSERT_TRUE(got.has_value()) << key;
     EXPECT_TRUE(sameBits(*got, val)) << key;
   }
