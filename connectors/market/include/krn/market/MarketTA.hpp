@@ -39,6 +39,8 @@ struct TASlots {
   std::vector<std::string> names;   // the key each slot writes
   // key -> its slots (a period listed twice in `taSMA` is two slots, one key)
   std::unordered_map<std::string, std::vector<std::size_t>> bySlotName;
+  // ENC-1893: some key names more than one slot.
+  bool sharedNames { false };
   // ENC-1905: how many of the newest ticks slot `slot`'s value needs to be
   // emitted as live emits it (before capping at the `taHistoryMax`-tick
   // window): what its arithmetic reads (`readsTicks`), and at least two for
