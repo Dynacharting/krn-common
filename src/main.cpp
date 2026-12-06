@@ -6,6 +6,7 @@
 // feedPort fields on the boot and listening log lines.
 //
 // CLI: krn_server [wsPort] [configFile] [feedPort]
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -79,6 +80,27 @@ int main(int argc, char* argv[]) {
                    {{"feedPort", std::to_string(market->feedPort)},
                     {"reason", "config file declares explicit ingress.N.* entries"},
                     {"fix", "set ingress.N.port in the config file instead"}});
+    }
+
+    // ENC-1940: KRN_FEED_URL / KRN_FEED_SYMBOLS were documented and exported
+    // by tools/stack.sh but never read here, so a run with only the env set
+    // listened on feedPort and received nothing. The config file still wins;
+    // applyFeedEnv() warns when the env is set and cannot apply.
+    market->applyFeedEnv(cfg, ingressSynthesized,
+                         std::getenv("KRN_FEED_URL"), std::getenv("KRN_FEED_SYMBOLS"));
+
+    // A forum pull (FORUM_URL) replaces the ingress after this hook and
+    // fails fast on its own when it yields nothing; otherwise say loudly
+    // that the only ingress is the push listener.
+    const char* forumEnv = std::getenv("FORUM_URL");
+    const bool forumPull = !cfg.forumUrl.empty() || (forumEnv && *forumEnv);
+    if (!forumPull && !krn::market::MarketConfig::hasFeedSource(cfg)) {
+      logger().log(LogLevel::Warn, "config.no_feed_source",
+                   {{"feedPort", std::to_string(market->feedPort)},
+                    {"reason", "no market.wsclient (or other pulling) ingress is configured; "
+                               "data arrives only if something pushes to feedPort"},
+                    {"fix", "set KRN_FEED_URL, or add ingress.N.kind = market.wsclient "
+                            "+ ingress.N.url to the config file"}});
     }
   };
 
