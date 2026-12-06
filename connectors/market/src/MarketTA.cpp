@@ -885,8 +885,13 @@ void MarketTickComputer::compute(const std::string& symbol,
   // among the versions written (a later tick at its time, or older than any
   // reader asks about); its value is still the one replay emits for it.
   std::vector<std::pair<std::string, ArgType>> ownResults;
-  if (ownKnown) ownResults = std::move(perTick[ownAt]);
-  else if (anyWanted) ownKnown = resultsAt(s, idx, ownResults);
+  std::vector<std::size_t> ownSlots;
+  if (ownKnown) {
+    ownResults = std::move(perTick[ownAt]);
+    ownSlots = std::move(perTickSlots[ownAt]);
+  } else if (anyWanted) {
+    ownKnown = resultsAt(s, idx, ownResults, &ownSlots);
+  }
 
   // A push below can build a new reader synchronously: a pool-less (fill)
   // Listener drives its tree inline, and a split child built there may
@@ -896,14 +901,13 @@ void MarketTickComputer::compute(const std::string& symbol,
   // compute such a key after all. ENC-1893: only when some output is not
   // computed: with every one already computed no reader can widen it, and the
   // window is never read (the copy, per trade, was a hot spot).
-  auto pushed = [this](const std::string& key) {
-    return !(_fieldMap.taEnabled && _skipFields.count(key));
-  };
+  // Whether an output is pushed, by its slot (`_slotPushed`, ENC-1893: one
+  // flag per slot instead of a name lookup per output per trade).
   std::vector<TickEntry> ownWindow;
   std::vector<char> ownWant;
   const bool notifies = ownKnown && ctx.dispatcher &&
-      std::any_of(ownResults.begin(), ownResults.end(),
-                  [&](const auto& kv) { return pushed(kv.first); });
+      std::any_of(ownSlots.begin(), ownSlots.end(),
+                  [&](std::size_t slot) { return _slotPushed[slot] != 0; });
   if (notifies) {
     ownWant = s.want;
     if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
@@ -946,11 +950,13 @@ void MarketTickComputer::compute(const std::string& symbol,
   // pushed exactly as the full suite pushed it. A key before it was already
   // passed, as it was by the full suite.
   auto res = std::move(ownResults);
+  auto resSlots = std::move(ownSlots);
   std::vector<char> now;
   std::uint64_t seenGen = ownGen;
   for (std::size_t i = 0; i < res.size(); ++i) {
-    const std::string key = res[i].first;
-    if (!pushed(key)) continue;
+    if (!_slotPushed[resSlots[i]]) continue;
+    // A reference: `res` is replaced only after its last use below.
+    const std::string& key = res[i].first;
     double v = std::visit([](auto&& x) -> double {
       using T = std::decay_t<decltype(x)>;
       if constexpr (std::is_same_v<T, double>) return x;
@@ -971,11 +977,13 @@ void MarketTickComputer::compute(const std::string& symbol,
     // two entries of one key); find it in the wider, same-ordered result.
     std::size_t c = 0;
     for (std::size_t k = 0; k <= i; ++k) c += res[k].first == key;
-    auto wider = outputsOver(ownWindow.data(), ownWindow.size(), ownWant);
+    std::vector<std::size_t> widerSlots;
+    auto wider = outputsOver(ownWindow.data(), ownWindow.size(), ownWant, &widerSlots);
     std::size_t at = wider.size();
     for (std::size_t k = 0; k < wider.size(); ++k)
       if (wider[k].first == key && --c == 0) { at = k; break; }
     res = std::move(wider);
+    resSlots = std::move(widerSlots);
     i = at;   // resume after it (the loop's ++i)
   }
 }

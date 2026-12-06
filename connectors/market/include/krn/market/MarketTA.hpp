@@ -354,6 +354,9 @@ private:
   std::size_t                                        _maxSymbols;
   // ENC-1921: per `_slots` slot, its declared warm-up (`tickOutputWarmups`).
   std::vector<std::uint64_t>                         _slotWarmup;
+  // ENC-1893: per `_slots` slot, whether its output is pushed to Listeners
+  // (with TA on, raw and FunctionMap names are not: `_skipFields`).
+  std::vector<char>                                  _slotPushed;
 };
 
 } // namespace krn
