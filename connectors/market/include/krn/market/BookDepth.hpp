@@ -95,6 +95,12 @@
 //     depending on timing.
 //   * a delivery that runs later than the book's history (its retention, in
 //     event time) reads nothing: the pin can no longer be answered.
+//   * the tick is not pinned: the price conversion and the declared-tick
+//     check read the symbol's tick at delivery. ITCH sets it once, on the
+//     symbol's first message, so only a bucket bound before that message and
+//     delivered after it can differ by timing.
+//   * pinned, the node reads the connector's book directly, not through the
+//     `ob` registry entry (the same book, the connector's own provider).
 //   * the clock's lookback is not passed on to the provider: the `ob` provider
 //     keeps its own as-of history (ENC-1894), as for AtomicAccessor.
 //   * unpinned, a sample is 1 + 4 x levels provider reads, each capturing up
