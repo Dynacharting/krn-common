@@ -528,6 +528,9 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg, market::MarketCo
   , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
+  _slotPushed.assign(_slots.names.size(), 1);
+  for (std::size_t i = 0; i < _slots.names.size(); ++i)
+    if (_fieldMap.taEnabled && _skipFields.count(_slots.names[i])) _slotPushed[i] = 0;
 }
 
 MarketTickComputer::MarketTickComputer(const util::Config& cfg,
@@ -541,6 +544,9 @@ MarketTickComputer::MarketTickComputer(const util::Config& cfg,
   , _slotWarmup(slotWarmups(_slots, _ta, _maxHistory))
 {
   initSkipFields(_skipFields);
+  _slotPushed.assign(_slots.names.size(), 1);
+  for (std::size_t i = 0; i < _slots.names.size(); ++i)
+    if (_fieldMap.taEnabled && _skipFields.count(_slots.names[i])) _slotPushed[i] = 0;
 }
 
 // ENC-1896 (chart-fill SPEC D-y). Which outputs anything reads, for this
