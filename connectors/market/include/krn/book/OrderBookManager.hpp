@@ -9,6 +9,8 @@
 #include <string>
 #include <optional>
 #include <list>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -212,6 +214,36 @@ public:
     // book is readable as of T only once a Clear at a time <= T anchored it.
     bool bookReadableAsOf(const std::string& symbol, int64_t asOfNs) const;
 
+    // ---------- As of T, AS KNOWN AT A POINT (ENC-1909) ----------
+    //
+    // A read made later than it is asked for (a bucket bound on the ingress
+    // thread, read on a pool worker) sees every change that arrived in
+    // between, and a change stamped at or before T among them moves the
+    // answer: what the read includes then depends on timing. So a reader
+    // takes a MARK when it asks — the journal position of the last change
+    // the book had finished then (a pending, unstamped change is not
+    // finished) — and reads as of T as known at the mark: every change
+    // journalled after the mark is taken back out, whatever its time. The
+    // answer is a function of the input order alone.
+    //
+    // A mark whose changes the retention already dropped (the read came
+    // later than the history kept) cannot be answered, and the read throws
+    // std::out_of_range, as for a T below the floor.
+    uint64_t  asOfKnownMark(const std::string& symbol) const;
+    DepthView buildDepthViewAsOf(const std::string& symbol, size_t levels, LadderView view,
+                                 int64_t asOfNs, uint64_t knownThrough) const;
+
+    // A change a mark taken earlier did not know is announced to the
+    // symbol's subscribers with its event time, once it is finished, after
+    // the symbol's lock is released, on the thread that made it (the
+    // smallest time when one call finished several). A reader that already
+    // asked as of a time at or after it then knows its answer moved.
+    // Callbacks must not subscribe or unsubscribe. Const: subscribing does
+    // not change the book.
+    using AsOfChangeFn = std::function<void(int64_t tsNs)>;
+    uint64_t subscribeAsOfChanges(const std::string& symbol, AsOfChangeFn fn) const;
+    void     unsubscribeAsOfChanges(const std::string& symbol, uint64_t id) const;
+
     // ---- Admin / Observability (D10) ----
     MetricsSnapshot getStats() const;                            // snapshot all counters
     bool assertInvariants(const std::string& symbol, std::string* whyNot = nullptr) const;
@@ -304,6 +336,10 @@ private:
         std::deque<AsOfEntry>  entries;
         std::deque<AsOfChange> changes;
         uint64_t changesBase = 0;
+        uint64_t entriesBase = 0; // ENC-1909: entries.front()'s absolute index
+        // ENC-1909: the smallest time of a change finished since the last
+        // announcement (INT64_MAX: none).
+        int64_t  unannouncedTs = INT64_MAX;
         int64_t  newestTs = 0;    // max stamped time seen
         int64_t  lastTs = 0;      // the last stamped time (an untimed change's)
         int64_t  floorTs = 0;     // max ts dropped; 0 = nothing dropped
@@ -390,6 +426,29 @@ private:
     void stampAsOf_(const std::string& symbol, uint64_t tsNs);
     static void diffRaw_(const RawBook& before, const RawBook& after,
                          std::vector<AsOfChange>& out);
+
+    // ENC-1909: buildDepthViewAsOf, as known through `knownThrough` when set.
+    DepthView depthViewAsOf_(const std::string& symbol, size_t levels, LadderView view,
+                             int64_t asOfNs, std::optional<uint64_t> knownThrough) const;
+    // ENC-1909: an entry is finished at `ts` (caller holds slot.mu).
+    static void finished_(AsOfJournal& j, int64_t ts) {
+        if (ts < j.unannouncedTs) j.unannouncedTs = ts;
+    }
+    // ENC-1909: tell the symbol's subscribers of the changes finished since
+    // the last announcement. Takes the symbol's lock briefly, then calls them
+    // with no lock of this manager held. Never throws.
+    void announceAsOf_(const std::string& symbol) const noexcept;
+    // Declared BEFORE a public mutator's symbol lock, so it announces after
+    // that lock is released (destruction runs in reverse).
+    struct AsOfAnnouncer {
+        const OrderBookManager& m;
+        const std::string& symbol;
+        ~AsOfAnnouncer() { m.announceAsOf_(symbol); }
+    };
+    mutable std::mutex asOfSubsMx_;
+    mutable std::unordered_map<std::string, std::map<uint64_t, AsOfChangeFn>> asOfSubs_;
+    mutable uint64_t asOfSubNext_ = 1;                 // under asOfSubsMx_
+    mutable std::atomic<std::size_t> asOfSubCount_{0};
 
 public:
     void setAllowNegativePrices(bool allow) { allowNegativePrices_ = allow; }

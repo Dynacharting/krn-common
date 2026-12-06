@@ -37,4 +37,42 @@ struct BookProvider {
 
 BookProvider makeBookProvider(std::shared_ptr<OrderBookManager> books);
 
+// ENC-1909 (chart-fill D-g, M6): one symbol's book PINNED as known when this
+// is built (OrderBookManager::asOfKnownMark), read later as of any event time
+// with every change that arrived after the pin taken back out. So a read made
+// on another thread, any time later, answers what a read at the pin would
+// have: the answer depends on the input order, never on when it runs.
+//
+// `get` answers one `ob.*` key exactly as BookProvider::getAsOf would have at
+// the pin: NaN for an unknown key and for a book not readable as of T as
+// known then; throws below the history kept, with no history kept, and when
+// the changes after the pin are no longer kept. The ladder behind a time is
+// built once, at `depth` levels (more if a key needs more), and reused for
+// every key read as of that time: one ladder read per sample.
+//
+// Not thread-safe: one reader, one thread at a time.
+class PinnedBookRead {
+public:
+  PinnedBookRead(std::shared_ptr<const OrderBookManager> books, std::string symbol,
+                 std::size_t depth);
+
+  double get(const std::string& fullKey, std::int64_t asOfEventTimeNs);
+
+  std::uint64_t mark() const noexcept { return mark_; }
+
+private:
+  std::shared_ptr<const OrderBookManager> books_;
+  std::string   symbol_;
+  std::size_t   depth_;
+  std::uint64_t mark_;
+  bool          readable_;   // the book was readable at the pin (its anchor known)
+  struct Cached {
+    std::int64_t asOfNs = 0;
+    int          mode = -1;
+    std::size_t  depth = 0;
+    ob::Snapshot snap;
+  };
+  Cached cache_;
+};
+
 } // namespace krn::market

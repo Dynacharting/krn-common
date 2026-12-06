@@ -145,6 +145,11 @@ MarketConnector::MarketConnector(MarketConfig marketCfg)
     _flowObservers(std::make_shared<feed::FlowObserverRegistry>()) {}
 MarketConnector::~MarketConnector() = default;
 
+void MarketConnector::forgetBookDepthBooksForTest() {
+  std::lock_guard<std::mutex> lk(bookDepthSlot().mu);
+  bookDepthSlot().books.reset();
+}
+
 void MarketConnector::registerWith(engine::EngineRegistries& reg) {
   if (!reg.cfg || !reg.io || !reg.dispatcher || !reg.computers || !reg.configNs ||
       !reg.protocols) {

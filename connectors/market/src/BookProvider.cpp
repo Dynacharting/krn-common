@@ -1,5 +1,6 @@
 #include "krn/market/BookProvider.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -87,6 +88,43 @@ double BookProvider::getAsOf(const std::string& symbol, const std::string& fullK
     return toSnapshot(books->buildDepthViewAsOf(symbol, depth, ladderOf(mode), asOfEventTimeNs),
                       tick);
   });
+}
+
+PinnedBookRead::PinnedBookRead(std::shared_ptr<const OrderBookManager> books,
+                               std::string symbol, std::size_t depth)
+  : books_(std::move(books)),
+    symbol_(std::move(symbol)),
+    depth_(depth),
+    mark_(books_ ? books_->asOfKnownMark(symbol_) : 0),
+    // The first Clear anchors the book once and for all, so readable here
+    // plus readable as of T (the anchor's time, which never moves) is the
+    // answer at the pin, whenever it is read.
+    readable_(books_ && books_->bookReadable(symbol_)) {}
+
+double PinnedBookRead::get(const std::string& fullKey, std::int64_t asOfEventTimeNs) {
+  if (!books_) return std::numeric_limits<double>::quiet_NaN();
+  // The same evaluator BookProvider registers (its per-level default, 10).
+  static const ob::Provider evaluator(nullptr, 10, 10);
+  auto capture = [&](std::size_t depth, ob::Mode mode) -> ob::Snapshot {
+    const std::size_t want = std::max(depth, depth_);
+    if (cache_.mode != static_cast<int>(mode) || cache_.asOfNs != asOfEventTimeNs ||
+        cache_.depth < want) {
+      // Throws below the history kept, with none kept, or past the mark's.
+      cache_.snap = toSnapshot(books_->buildDepthViewAsOf(symbol_, want, ladderOf(mode),
+                                                          asOfEventTimeNs, mark_),
+                               books_->getTickSize(symbol_));
+      cache_.mode = static_cast<int>(mode);
+      cache_.asOfNs = asOfEventTimeNs;
+      cache_.depth = want;
+    }
+    return cache_.snap;
+  };
+  // Judged in getAsOf's order: an unanswerable time throws before a book
+  // not readable then reads NaN.
+  (void)capture(depth_, ob::Mode::Per);
+  if (!readable_ || !books_->bookReadableAsOf(symbol_, asOfEventTimeNs))
+    return std::numeric_limits<double>::quiet_NaN();
+  return evaluator.evalWith(fullKey, capture);
 }
 
 } // namespace krn::market
