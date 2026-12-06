@@ -624,6 +624,62 @@ TEST(RecordAdapterTest, ExecutionTakenOffOnceThroughItsRemovalRow) {
     EXPECT_EQ(rig.rec->seen[2].kind, "print");
 }
 
+// ENC-2022: at a cross, each displayed order filled is its own message, an F
+// plus its Delete and no T; the cross print is a separate lone-T message. The
+// F-only message is a book change, not a print.
+TEST(RecordAdapterTest, CrossFillWithNoTIsBookOnlyNotAPrint) {
+    Rig rig;
+    krn::data::SymbolTable symbols;
+    symbols.intern(kSym);
+    RecordAdapter adapter(rig.applier, symbols);
+    adapter.onMbo(row(RecordBookAction::Add, 7, RecordSide::Ask, 10001, 100, 1));
+    adapter.onMbo(row(RecordBookAction::Add, 8, RecordSide::Bid, 10000, 50, 2));
+    adapter.flush();
+    const std::size_t seenBefore = rig.rec->seen.size();
+
+    // Message 3: order 7 filled in the cross, F + Delete, no T (Delete first,
+    // as the store may return it).
+    MboRecord f = row(RecordBookAction::Trade, 7, RecordSide::Ask, 10001, 100, 3);
+    f.aggressor = Aggressor::Unknown;
+    adapter.onMbo(row(RecordBookAction::Delete, 7, RecordSide::Ask, 10001, 100, 3));
+    adapter.onMbo(f);
+    adapter.flush();
+
+    EXPECT_EQ(adapter.stats().trades, 0u) << "an F-only message derived a trade";
+    EXPECT_EQ(adapter.stats().bookOnlyFills, 1u);
+    EXPECT_TRUE(rig.ticks.empty()) << "an F-only message reached the engine as a tick";
+    ASSERT_EQ(rig.rec->seen.size(), seenBefore + 1);
+    EXPECT_EQ(rig.rec->seen.back().kind, "delete");
+    EXPECT_TRUE(rig.rec->seen.back().execution) << "the removal is still a fill";
+    const DepthView v = rig.mgr.buildDepthView(kSym, 10, LadderView::PerOrder);
+    EXPECT_TRUE(v.asks.empty()) << "the F-only message must still take the order off";
+    ASSERT_EQ(v.bids.size(), 1u);
+
+    // Message 4: the cross print, a lone T with no side and no order id. It
+    // is the one trade, carrying all the crossed shares.
+    MboRecord cross = row(RecordBookAction::Trade, 0, RecordSide::None, 10001, 100, 4);
+    adapter.onMbo(cross);
+    adapter.flush();
+    EXPECT_EQ(adapter.stats().trades, 1u);
+    std::vector<Observed> prints;
+    for (const auto& o : rig.rec->seen) if (o.kind == "print") prints.push_back(o);
+    ASSERT_EQ(prints.size(), 1u);
+    EXPECT_EQ(prints[0].size, 100u);
+    EXPECT_EQ(rig.ticks.size(), 2u);   // lastPrice + volume, once
+
+    // Control: an unpaired F in a message that DOES carry a T is still a print.
+    adapter.onMbo(row(RecordBookAction::Add, 9, RecordSide::Ask, 10003, 30, 5));
+    adapter.flush();
+    MboRecord t2 = row(RecordBookAction::Trade, 0, RecordSide::None, 10002, 10, 6);
+    MboRecord f2 = row(RecordBookAction::Trade, 9, RecordSide::Ask, 10003, 30, 6);
+    adapter.onMbo(t2);
+    adapter.onMbo(f2);
+    adapter.onMbo(row(RecordBookAction::Delete, 9, RecordSide::Ask, 10003, 30, 6));
+    adapter.flush();
+    EXPECT_EQ(adapter.stats().trades, 3u);
+    EXPECT_EQ(adapter.stats().bookOnlyFills, 1u);
+}
+
 // ===========================================================================
 // Framing, refusals and the one-table rule.
 // ===========================================================================
