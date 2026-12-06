@@ -477,6 +477,8 @@ void fail(const std::string& what) {
 // depth tree on a fresh Dispatcher, feeds `events` in the order given and
 // returns the merged cells. The trade clock is the raw `price` field.
 Cells runDepth(const std::vector<Ev>& events, bool asOf) {
+  // This `ob` is not the bootstrap connector's book: nodes read through it.
+  market::MarketConnector::forgetBookDepthBooksForTest();
   auto book = std::make_shared<VersionedBook>();
   AtomicProviderRegistry::ProviderFn latest =
       [book](const std::string&, const std::string& key) -> double {
