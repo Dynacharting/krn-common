@@ -854,7 +854,7 @@ void MarketTickComputer::compute(const std::string& symbol,
       vs[0].second = res[k].second;
       // One value: never empty after the general path's trim.
       if (!s.writtenSlot[perTickSlots[0][k]]) markWritten(s, res[k].first);
-      ctx.setVersions(symbol, res[k].first, vs); break;
+      ctx.setVersions(symbol, res[k].first, vs);
     }
   } else if (!times.empty()) {
     std::vector<std::string> keyOrder;
@@ -916,7 +916,7 @@ void MarketTickComputer::compute(const std::string& symbol,
                   [&](std::size_t slot) { return _slotPushed[slot] != 0; });
   if (notifies) {
     ownWant = s.want;
-    if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
+    if (false && std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
       const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
       ownWindow.assign(kept.entries() + lo, kept.entries() + idx + 1);
     }
