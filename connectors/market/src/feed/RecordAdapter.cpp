@@ -168,6 +168,13 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
             execs.push_back(Execution{r.price, r.size, r.aggressor, r.orderId, false});
         }
     }
+    // ENC-2022: a message with no T at all is a cross's book-only fills (each
+    // displayed order filled in an opening/closing cross is its own F +
+    // Delete; the cross print is a separate message, a lone T). Its F rows
+    // still mark their removal as an execution, but they are not prints: the
+    // cross print already carries those shares.
+    const bool messageHasT = std::any_of(execs.begin(), execs.end(),
+                                         [](const Execution& x) { return x.hasT; });
     auto executed = [&](std::uint64_t orderId) {
         if (orderId == 0) return false;
         for (const auto& x : execs) {
@@ -251,6 +258,10 @@ std::vector<FeedEvent> RecordAdapter::translateMessage(const std::vector<MboReco
 
     // ---- One book-neutral print and one trade tick per execution.
     for (const auto& x : execs) {
+        if (!x.hasT && !messageHasT) {
+            if (stats) ++stats->bookOnlyFills;
+            continue;
+        }
         if (x.price == kRecordNoPrice) {
             if (stats) ++stats->refusedNoPrice;
             continue;
