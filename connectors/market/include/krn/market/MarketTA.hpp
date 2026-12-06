@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <limits>
@@ -219,24 +221,80 @@ public:
                                          engine::ComputeContext& ctx) override;
 
 private:
-  struct KeptTick {
-    std::int64_t  timeNs { 0 };
-    TickEntry     entry  {};
-    // ENC-1921: how many calls for this symbol came before the one that
-    // delivered this tick (the engine's record count, ENC-1839, as far as the
-    // computer sees it).
-    std::uint64_t call   { 0 };
+  // One symbol's kept ticks, in event-time order, by index. Each tick has its
+  // event time, its entry, and (ENC-1921) how many calls for this symbol came
+  // before the one that delivered it (the engine's record count, ENC-1839, as
+  // far as the computer sees it).
+  //
+  // ENC-1893: the entries are one contiguous array, so a tick's window is a
+  // pointer and a length, read in place by the TA suite at the entries' own
+  // stride (no per-trade copy, no deque indexing). Dropping from the front
+  // only moves a head offset; the dropped prefix is erased once it is at least
+  // as long as what is kept, so a drop is O(1) amortised.
+  class KeptTicks {
+  public:
+    std::size_t size() const { return _t.size() - _h; }
+    bool empty() const { return size() == 0; }
+    std::int64_t timeNs(std::size_t i) const { return _t[_h + i]; }
+    std::uint64_t call(std::size_t i) const { return _c[_h + i]; }
+    const TickEntry& entry(std::size_t i) const { return _e[_h + i]; }
+    const TickEntry* entries() const { return _e.data() + _h; }
+    std::int64_t backTimeNs() const { return _t.back(); }
+    // The first tick after `t` / at or after `t`.
+    std::size_t upperBound(std::int64_t t) const {
+      return static_cast<std::size_t>(
+          std::upper_bound(_t.begin() + static_cast<std::ptrdiff_t>(_h), _t.end(), t) -
+          (_t.begin() + static_cast<std::ptrdiff_t>(_h)));
+    }
+    std::size_t lowerBound(std::int64_t t) const {
+      return static_cast<std::size_t>(
+          std::lower_bound(_t.begin() + static_cast<std::ptrdiff_t>(_h), _t.end(), t) -
+          (_t.begin() + static_cast<std::ptrdiff_t>(_h)));
+    }
+    void insert(std::size_t i, std::int64_t t, const TickEntry& e, std::uint64_t c) {
+      const auto at = static_cast<std::ptrdiff_t>(_h + i);
+      _t.insert(_t.begin() + at, t);
+      _e.insert(_e.begin() + at, e);
+      _c.insert(_c.begin() + at, c);
+    }
+    void erase(std::size_t i, std::size_t count) {
+      const auto a = static_cast<std::ptrdiff_t>(_h + i);
+      const auto b = a + static_cast<std::ptrdiff_t>(count);
+      _t.erase(_t.begin() + a, _t.begin() + b);
+      _e.erase(_e.begin() + a, _e.begin() + b);
+      _c.erase(_c.begin() + a, _c.begin() + b);
+    }
+    void popFront() {
+      ++_h;
+      if (_h * 2 >= _t.size()) {
+        erase0(_h);
+        _h = 0;
+      }
+    }
+  private:
+    void erase0(std::size_t count) {
+      const auto b = static_cast<std::ptrdiff_t>(count);
+      _t.erase(_t.begin(), _t.begin() + b);
+      _e.erase(_e.begin(), _e.begin() + b);
+      _c.erase(_c.begin(), _c.begin() + b);
+    }
+    std::vector<std::int64_t>  _t;
+    std::vector<TickEntry>     _e;
+    std::vector<std::uint64_t> _c;
+    std::size_t                _h { 0 };   // dropped, not yet erased
   };
+
   // One symbol's ticks in event-time order. compute() may be entered
   // concurrently (IEventComputer's contract): `mx` is held across the store
   // writes too, so one symbol's versions land in order.
   struct SymbolState {
     std::mutex                      mx;
-    std::deque<KeptTick>            kept;
+    KeptTicks                       kept;
     std::size_t                     times { 0 };     // distinct event times in `kept`
     std::size_t                     dropped { 0 };   // ticks dropped from the front
     std::int64_t                    droppedMaxNs { std::numeric_limits<std::int64_t>::min() };
     std::unordered_set<std::string> written;         // keys ever written
+    std::vector<char>               writtenSlot;     // ENC-1893: per slot, its key is in `written`
     // The merged retention of this symbol's declared lookbacks, re-read only
     // when the store's lookback generation moves (floors are read live).
     const AtomicStore*              retStore { nullptr };
@@ -262,22 +320,29 @@ private:
                 std::vector<char>& want) const;
 
   // The outputs in `want` (default `s.want`) for the tick at `i`, or false
-  // when its window needs a dropped tick (not known).
+  // when its window needs a dropped tick (not known). With `slots`, each
+  // output's `_slots` slot, in the same order (ENC-1893).
   bool resultsAt(const SymbolState& s, std::size_t i,
-                 std::vector<std::pair<std::string, ArgType>>& out) const {
-    return resultsAt(s, i, out, s.want);
+                 std::vector<std::pair<std::string, ArgType>>& out,
+                 std::vector<std::size_t>* slots = nullptr) const {
+    return resultsAt(s, i, out, s.want, slots);
   }
   bool resultsAt(const SymbolState& s, std::size_t i,
                  std::vector<std::pair<std::string, ArgType>>& out,
-                 const std::vector<char>& want) const;
+                 const std::vector<char>& want,
+                 std::vector<std::size_t>* slots = nullptr) const;
 
   // ENC-1921: the symbol's state, or null when it was never admitted.
   SymbolState* findSymbol(const std::string& symbol) const;
 
-  // The outputs selected by `want` over one window (oldest first).
-  template <class W>
+  // ENC-1893: add `key` to `s.written` (and its slots to `s.writtenSlot`).
+  void markWritten(SymbolState& s, const std::string& key) const;
+
+  // The outputs selected by `want` over one window (oldest first, `n` ticks
+  // from `window`), with each one's slot when `slots` is given.
   std::vector<std::pair<std::string, ArgType>>
-  outputsOver(const W& window, const std::vector<char>& want) const;
+  outputsOver(const TickEntry* window, std::size_t n, const std::vector<char>& want,
+              std::vector<std::size_t>* slots = nullptr) const;
 
   market::MarketConfig                               _ta;
   market::TASlots                                    _slots;
