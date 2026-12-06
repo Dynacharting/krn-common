@@ -557,3 +557,67 @@ TEST(ObAsOfBars, ControlWithoutTheAsOfLookupMinuteZeroReadsTheNewerBook) {
   ASSERT_EQ(live.size(), 2u);
   EXPECT_DOUBLE_EQ(live.at(0), 99.0);
 }
+
+namespace {
+constexpr std::int64_t kNsPerSec = 1'000'000'000;
+}
+
+// ENC-1909: as of T AS KNOWN AT A MARK. A change that arrives after the mark
+// is taken back out whatever its time (here one stamped before T), an
+// unstamped change is never known, and a finished change is announced to the
+// symbol's subscribers with its time, after the lock is released.
+TEST(ObAsOfKnown, AMarkHidesWhatArrivedAfterItAndTheChangeIsAnnounced) {
+  auto m = newBooks(60 * 60 * kNsPerSec);
+  std::vector<std::int64_t> heard;
+  const auto sub = m->subscribeAsOfChanges(kSym, [&](std::int64_t ts) {
+    // No lock of the manager is held: a read from the callback works.
+    (void)m->asOfKnownMark(kSym);
+    heard.push_back(ts);
+  });
+  ASSERT_TRUE(m->onAdd(kSym, 1, Side::Bid, 100.00, 10, 0));
+  m->noteChangeTime(kSym, kT0Ns + 1 * kNsPerSec);
+  ASSERT_EQ(heard, std::vector<std::int64_t>{kT0Ns + 1 * kNsPerSec});
+
+  // Applied, not yet stamped: not known at a mark taken now.
+  ASSERT_TRUE(m->onAdd(kSym, 2, Side::Bid, 100.00, 5, 0));
+  const auto mark = m->asOfKnownMark(kSym);
+  m->noteChangeTime(kSym, kT0Ns + 2 * kNsPerSec);
+  // Late: stamped before T, arriving after the mark.
+  ASSERT_TRUE(m->onAdd(kSym, 3, Side::Bid, 100.00, 7, 0));
+  m->noteChangeTime(kSym, kT0Ns + 3 * kNsPerSec);
+  EXPECT_EQ(heard.size(), 3u);
+  EXPECT_EQ(heard.back(), kT0Ns + 3 * kNsPerSec);
+
+  const std::int64_t t = kT0Ns + 10 * kNsPerSec;
+  const auto known = m->buildDepthViewAsOf(kSym, kDeep, LadderView::PerOrder, t, mark);
+  ASSERT_EQ(known.bids.size(), 1u);
+  EXPECT_EQ(known.bids[0].size, 10u) << "a change after the mark was read";
+  const auto now = m->buildDepthViewAsOf(kSym, kDeep, LadderView::PerOrder, t);
+  ASSERT_EQ(now.bids.size(), 1u);
+  EXPECT_EQ(now.bids[0].size, 22u);
+  // A mark taken now knows all three.
+  const auto all = m->buildDepthViewAsOf(kSym, kDeep, LadderView::PerOrder, t,
+                                         m->asOfKnownMark(kSym));
+  EXPECT_EQ(all.bids.at(0).size, 22u);
+
+  m->unsubscribeAsOfChanges(kSym, sub);
+  ASSERT_TRUE(m->onAdd(kSym, 4, Side::Ask, 100.05, 1, 0));
+  m->noteChangeTime(kSym, kT0Ns + 4 * kNsPerSec);
+  EXPECT_EQ(heard.size(), 3u) << "announced after unsubscribe";
+}
+
+// A mark whose later changes the retention dropped cannot be answered: the
+// read throws rather than answer with a book it can no longer take back.
+TEST(ObAsOfKnown, AMarkOlderThanTheHistoryKeptThrows) {
+  auto m = newBooks(10 * kNsPerSec);
+  ASSERT_TRUE(m->onAdd(kSym, 1, Side::Bid, 100.00, 10, 0));
+  m->noteChangeTime(kSym, kT0Ns + 1 * kNsPerSec);
+  const auto mark = m->asOfKnownMark(kSym);
+  for (int i = 2; i < 40; ++i) {
+    ASSERT_TRUE(m->onAdd(kSym, static_cast<std::uint64_t>(i), Side::Bid, 100.00, 1, 0));
+    m->noteChangeTime(kSym, kT0Ns + i * kNsPerSec);
+  }
+  EXPECT_THROW((void)m->buildDepthViewAsOf(kSym, kDeep, LadderView::PerOrder,
+                                           kT0Ns + 39 * kNsPerSec, mark),
+               std::out_of_range);
+}
