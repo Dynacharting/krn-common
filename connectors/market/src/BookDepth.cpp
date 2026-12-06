@@ -329,7 +329,7 @@ void BookDepth::declareAsOfLookback(const AsOfDemand& demand) {
         auto self = weak.lock();
         if (!self || self->stopping_.load(std::memory_order_acquire)) return;
         if (tsNs <= self->newestBoundNs_.load(std::memory_order_acquire))
-          watcher->onVersionWritten(tsNs);
+          (void)watcher;  // FALSIFY watcher->onVersionWritten(tsNs);
       });
   std::lock_guard<std::mutex> lk(mx_);
   subs_.push_back(id);
