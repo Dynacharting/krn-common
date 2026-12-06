@@ -695,13 +695,11 @@ void MarketTickComputer::compute(const std::string& symbol,
   auto& kept = s.kept;
   const std::int64_t t = ctx.eventTimeNs != 0
       ? ctx.eventTimeNs
-      : (kept.empty() ? 0 : kept.back().timeNs);
-  const auto pos = std::upper_bound(kept.begin(), kept.end(), t,
-      [](std::int64_t tt, const KeptTick& k) { return tt < k.timeNs; });
-  const bool newTime = pos == kept.begin() || std::prev(pos)->timeNs != t;
-  std::size_t idx = static_cast<std::size_t>(pos - kept.begin());
-  if (pos != kept.end()) s.lateSeen = true;   // ENC-1921
-  kept.insert(pos, KeptTick{t, TickEntry{price, volume, bid, ask, tsNs}, call});
+      : (kept.empty() ? 0 : kept.backTimeNs());
+  std::size_t idx = kept.upperBound(t);
+  const bool newTime = idx == 0 || kept.timeNs(idx - 1) != t;
+  if (idx != kept.size()) s.lateSeen = true;   // ENC-1921
+  kept.insert(idx, t, TickEntry{price, volume, bid, ask, tsNs}, call);
   if (newTime) ++s.times;
   const std::size_t H = _maxHistory;
   // Within one event time only the last H ticks can ever enter a window: a
@@ -710,12 +708,10 @@ void MarketTickComputer::compute(const std::string& symbol,
   // So the group is trimmed to its last H exactly (no tick a window needs is
   // lost, so this is not a drop).
   {
-    const auto g0 = std::lower_bound(kept.begin(), kept.end(), t,
-        [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-    const auto gs = static_cast<std::size_t>(g0 - kept.begin());
+    const std::size_t gs = kept.lowerBound(t);
     if (idx + 1 - gs > H) {
       const std::size_t extra = idx + 1 - gs - H;
-      kept.erase(g0, g0 + static_cast<std::ptrdiff_t>(extra));
+      kept.erase(gs, extra);
       idx -= extra;
     }
   }
@@ -762,13 +758,11 @@ void MarketTickComputer::compute(const std::string& symbol,
   // only the newest value is read.
   std::size_t vf = n - 1;
   if (s.retention.declared()) {
-    const std::int64_t cutoff = s.retention.cutoffNs(kept.back().timeNs);
+    const std::int64_t cutoff = s.retention.cutoffNs(kept.backTimeNs());
     if (cutoff == std::numeric_limits<std::int64_t>::min()) {
       vf = 0;   // a clock that has seen no data yet: keep everything (capped)
     } else {
-      const auto c = std::lower_bound(kept.begin(), kept.end(), cutoff,
-          [](const KeptTick& k, std::int64_t tt) { return k.timeNs < tt; });
-      const auto ci = static_cast<std::size_t>(c - kept.begin());
+      const std::size_t ci = kept.lowerBound(cutoff);
       vf = ci > 0 ? ci - 1 : 0;
     }
   }
