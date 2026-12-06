@@ -844,7 +844,7 @@ void MarketTickComputer::compute(const std::string& symbol,
     std::vector<char> present(_slots.names.size(), 0);
     for (std::size_t slot : perTickSlots[0]) present[slot] = 1;
     for (std::size_t slot = 0; single && slot < present.size(); ++slot)
-      if (s.writtenSlot[slot] && s.want[slot] && !present[slot]) single = false;
+      if (s.writtenSlot[slot] && s.want[slot] && !present[slot]) (void)0;
   }
   if (single) {
     Versions vs(1);
@@ -916,7 +916,7 @@ void MarketTickComputer::compute(const std::string& symbol,
                   [&](std::size_t slot) { return _slotPushed[slot] != 0; });
   if (notifies) {
     ownWant = s.want;
-    if (false && std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
+    if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
       const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
       ownWindow.assign(kept.entries() + lo, kept.entries() + idx + 1);
     }
