@@ -795,3 +795,290 @@ TEST(BookDepthFillDeathTest, FillableExactlyWhenTheObProviderIsAndTheTickIsCheck
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(runFillAndTick(), ::testing::ExitedWithCode(0), "");
 }
+
+// ---------------------------------------------------------------------------
+// ENC-1909: the read is exact whatever the delivery timing
+// ---------------------------------------------------------------------------
+//
+// The live path on the plugin's real book (a fresh MarketConnector: its
+// OrderBookManager with as-of history, its `ob` provider), a real Dispatcher
+// and a real ThreadPool, so a bucket is bound on this (the ingress) thread and
+// read on a pool worker. A book change stamped INSIDE bucket 0 arrives after
+// the trade that closes bucket 0, i.e. between the close and the delivery.
+// The worker is held so the change lands either before or after the read,
+// and the run is repeated free. Every run emits the same records in the same
+// order, and their merged view equals the event-time-ordered fill.
+
+namespace {
+
+struct Step {
+  enum Kind { Clear, Add, Trade } kind;
+  std::int64_t  ms;
+  Side          side = Side::Bid;
+  double        px = 0.0;
+  std::uint64_t size = 0;
+  std::uint64_t id = 0;
+  bool          closesBucket0 = false;   // the trade that hands bucket 0 out
+  bool          late = false;            // arrives after that trade
+};
+
+// Arrival order. Bucket 0 is [0, 60 s): its last trade is at 50 s, so it is
+// read as of 50 s. The add at 40 s (bid 100.00 +7) is late: it arrives after
+// the 61 s trade that closes bucket 0. The 70 s trade carries what it moved.
+std::vector<Step> lateBookScenario() {
+  return {
+    {Step::Clear, 0},
+    {Step::Add, 1'000, Side::Bid, 100.00, 10, 1},
+    {Step::Add, 1'000, Side::Ask, 100.02, 20, 2},
+    {Step::Trade, 2'000, Side::Bid, 100.01, 1},
+    {Step::Add, 10'000, Side::Bid, 99.99, 5, 3},
+    {Step::Trade, 50'000, Side::Bid, 100.01, 2},
+    {Step::Trade, 61'000, Side::Bid, 100.01, 3, 0, /*closesBucket0=*/true},
+    {Step::Add, 40'000, Side::Bid, 100.00, 7, 4, false, /*late=*/true},
+    {Step::Add, 62'000, Side::Ask, 100.03, 9, 5},
+    {Step::Trade, 70'000, Side::Bid, 100.02, 4},
+    {Step::Trade, 125'000, Side::Bid, 100.02, 5},
+    {Step::Trade, 130'000, Side::Bid, 100.02, 6},
+  };
+}
+
+// The same input in event-time order (stable): what a fill replays.
+std::vector<Step> eventTimeOrder(std::vector<Step> s) {
+  std::stable_sort(s.begin(), s.end(), [](const Step& a, const Step& b) { return a.ms < b.ms; });
+  return s;
+}
+
+// A record as the consumer receives it, the symbol left out (each run has
+// its own), the Responder's watermark in.
+std::string recordOf(const StreamValue& sv) {
+  std::ostringstream o;
+  o.precision(17);
+  o << sv.bucketStartMs << '|' << sv.eventTimeNs << '|' << sv.watermarkNs << '|' << sv.warm;
+  for (const auto& k : sv.keys)
+    o << '|' << k.name << '='
+      << (k.value.arm == OutputKeyScalar::Arm::Float64 ? k.value.f64
+                                                       : static_cast<double>(k.value.i64));
+  o << "|bid=" << field(sv, "bidSize") << "|ask=" << field(sv, "askSize");
+  return o.str();
+}
+
+struct Emitted {
+  std::vector<std::string> records;   // in emission order
+  Cells merged;                       // per (time, price), the newest view
+};
+
+// When the worker is released relative to the late change.
+enum class Gate { None, ReadBeforeLate, ReadAfterLate };
+
+// Feeds `steps` for `sym` through a fresh Dispatcher: on `pool` (live) or
+// inline (pool null: the fill's shape). With a gate, `pool` has one worker,
+// held from just before the closing trade until before or after the late
+// change.
+Emitted runPinned(market::MarketConnector& conn, const std::string& sym,
+                  const std::vector<Step>& steps, rt::ThreadPool* pool, Gate gate) {
+  OrderBookManager& books = *conn.orderBooks();
+  books.setTickSize(sym, 0.01);
+  AtomicStore store;
+  Dispatcher disp(pool, &store);
+  tree::Deps deps;
+  deps.store = &store;
+  deps.dispatcher = &disp;
+  deps.pool = pool;
+  std::mutex mx;
+  Emitted out;
+  std::size_t keyless = 0;
+  auto responder = std::make_shared<nodes::Responder>(
+      [&](const server::RequestKey&, const StreamValue& sv) {
+        std::lock_guard<std::mutex> lk(mx);
+        auto p = keyOf(sv, "price");
+        if (!p || sv.keys.size() != 2) { ++keyless; return; }
+        out.records.push_back(recordOf(sv));
+        const auto cell = std::make_pair(sv.bucketStartMs, *p);
+        auto it = out.merged.find(cell);
+        if (it == out.merged.end() || sv.watermarkNs > it->second.first)
+          out.merged[cell] = {sv.watermarkNs, out.records.back()};
+      },
+      server::RequestKey{1});
+  auto d = parse(depthRequest(sym, R"(,"tick":0.01,"levels":3)"));
+  auto built = tree::buildForRequest(d, deps, responder);
+
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  bool held = false;
+  auto unhold = [&] {
+    if (!held) return;
+    release.set_value();
+    held = false;
+    pool->drain();
+  };
+  for (const Step& s : steps) {
+    const std::int64_t ns = (kT0Ms + s.ms) * kMsNs;
+    if (s.late && gate == Gate::ReadBeforeLate) unhold();
+    switch (s.kind) {
+      case Step::Clear:
+        books.onClear(sym, 1, static_cast<std::uint64_t>(ns));
+        break;
+      case Step::Add:
+        if (!books.onAdd(sym, s.id, s.side, s.px, s.size, 0)) fail("add refused");
+        books.noteChangeTime(sym, static_cast<std::uint64_t>(ns));
+        break;
+      case Step::Trade: {
+        if (s.closesBucket0 && gate != Gate::None) {
+          pool->post([released] { released.wait(); });
+          held = true;
+        }
+        auto payload = std::make_shared<rapidjson::Document>();
+        payload->SetObject();
+        auto& a = payload->GetAllocator();
+        payload->AddMember("price", rapidjson::Value(s.px), a);
+        payload->AddMember("volume", rapidjson::Value(static_cast<double>(s.size)), a);
+        Event ev;
+        ev.type = "tick";
+        ev.symbol = sym;
+        ev.payload = payload;
+        ev.eventTimeNs = ns;
+        disp.onTick(ev);
+        break;
+      }
+    }
+    if (s.late && gate == Gate::ReadAfterLate) unhold();
+  }
+  unhold();
+  if (pool) pool->drain();
+  for (auto& n : built.keepAlive) if (n) n->shutdown();
+  if (built.head) built.head->shutdown();
+  if (pool) pool->drain();
+  if (keyless) fail(sym + ": " + std::to_string(keyless) + " values without (time, price)");
+  return out;
+}
+
+// The merged view with zero cells dropped (a zero cell is an empty one).
+std::map<std::pair<std::int64_t, double>, std::string> viewOf(const Cells& c) {
+  std::map<std::pair<std::int64_t, double>, std::string> v;
+  for (const auto& [cell, rec] : c) {
+    if (rec.second.find("|bid=0|ask=0") != std::string::npos) continue;
+    // The content only: the watermark is a function of the delivery order,
+    // which a fill (no stragglers to re-send) does not share.
+    const auto& r = rec.second;
+    const auto p1 = r.find('|');
+    const auto p2 = r.find('|', p1 + 1);
+    const auto p3 = r.find('|', p2 + 1);
+    v[cell] = r.substr(0, p2) + r.substr(p3);
+  }
+  return v;
+}
+
+std::string join(const std::vector<std::string>& v) {
+  std::string s;
+  for (const auto& r : v) s += "\n    " + r;
+  return s;
+}
+
+[[noreturn]] void runLateBookEventIsExact() {
+  util::Config cfg;
+  AtomicStore regStore;
+  rt::ThreadPool regPool(1);
+  Dispatcher regDisp(&regPool, &regStore);
+  boost::asio::io_context ioc;
+  rt::ShutdownCoordinator shutdown;
+  engine::EngineRegistries regs{
+    &cfg, &regPool, &regStore, &regDisp, &shutdown, &ioc,
+    &engine::EventTypeRegistry::singleton(),
+    &engine::EventComputerRegistry::singleton(),
+    &engine::NodeTypeRegistry::singleton(),
+    &engine::IngressRegistry::singleton(),
+    &engine::ConfigNamespaceRegistry::singleton(),
+    &AtomicProviderRegistry::singleton(),
+    &FunctionMap::instance(),
+    &util::logger(),
+    &engine::ProtocolIngressRegistry::singleton(),
+  };
+  engine::EventComputerRegistry::clear();
+  registerBuiltinNodeTypes();
+  market::MarketConfig marketCfg;
+  market::MarketConnector conn(marketCfg);
+  conn.registerWith(regs);
+  if (!AtomicProviderRegistry::hasAsOf("ob")) fail("the plugin's ob has no as-of read");
+
+  const auto arrival = lateBookScenario();
+  int run = 0;
+  auto sym = [&run] { return "LATE" + std::to_string(run++); };
+
+  // The event-time fill: inline, in event-time order.
+  const Emitted fill = runPinned(conn, sym(), eventTimeOrder(arrival), nullptr, Gate::None);
+
+  // Live, the worker held across the late change: the read runs before it,
+  // then after it. Then free, on four workers, repeatedly.
+  std::vector<std::pair<std::string, Emitted>> lives;
+  {
+    rt::ThreadPool p(1);
+    lives.emplace_back("read before the late change",
+                       runPinned(conn, sym(), arrival, &p, Gate::ReadBeforeLate));
+    p.shutdown();
+  }
+  {
+    rt::ThreadPool p(1);
+    lives.emplace_back("read after the late change",
+                       runPinned(conn, sym(), arrival, &p, Gate::ReadAfterLate));
+    p.shutdown();
+  }
+  for (int i = 0; i < 20; ++i) {
+    rt::ThreadPool p(4);
+    lives.emplace_back("free run " + std::to_string(i),
+                       runPinned(conn, sym(), arrival, &p, Gate::None));
+    p.shutdown();
+  }
+
+  // 1. The same records, in the same order, in every run.
+  const auto& ref = lives.front().second.records;
+  if (ref.empty()) fail("the live run emitted nothing");
+  for (const auto& [name, e] : lives)
+    if (e.records != ref)
+      fail(name + " emitted different records:" + join(e.records) +
+           "\n  than " + lives.front().first + ":" + join(ref));
+
+  // 2. The merged view equals the event-time fill.
+  const auto fillView = viewOf(fill.merged);
+  if (fillView.empty()) fail("the fill emitted nothing");
+  for (const auto& [name, e] : lives) {
+    const auto liveView = viewOf(e.merged);
+    if (liveView != fillView) {
+      std::vector<std::string> l, f;
+      for (const auto& [c, r] : liveView) l.push_back(r);
+      for (const auto& [c, r] : fillView) f.push_back(r);
+      fail(name + ": merged view differs from the fill\n  live:" + join(l) + "\n  fill:" + join(f));
+    }
+  }
+
+  // 3. The scenario bites: bucket 0's best bid (100.00) is first delivered
+  // without the late +7 (read as known at its bind), then re-sent with it, and
+  // the fill holds it.
+  const std::int64_t b0 = kT0Ms / 60'000 * 60'000;
+  std::vector<std::string> bid100;
+  for (const auto& r : ref)
+    if (r.rfind(std::to_string(b0) + "|", 0) == 0 && r.find("|price=100|") != std::string::npos)
+      bid100.push_back(r);
+  if (bid100.size() != 2 || bid100[0].find("|bid=10|") == std::string::npos ||
+      bid100[1].find("|bid=17|") == std::string::npos)
+    fail("bucket 0's 100.00 level should be sent as 10, then re-sent as 17:" + join(bid100));
+  bool fillHas17 = false;
+  for (const auto& [cell, r] : fillView)
+    if (cell.first == b0 && r.find("|price=100|") != std::string::npos &&
+        r.find("|bid=17|") != std::string::npos)
+      fillHas17 = true;
+  if (!fillHas17) fail("the fill's bucket 0 lacks the late +7 at 100.00");
+
+  regPool.shutdown();
+  std::fflush(stderr);
+  std::_Exit(bad == 0 ? 0 : 1);
+}
+
+} // namespace
+
+// ACCEPTANCE (ENC-1909): with a real thread pool and a late book change
+// between a bucket's close and its delivery, every run emits the same
+// records, and their merged view equals the event-time fill.
+TEST(BookDepthExactReadDeathTest, ALateBookChangeGivesTheSameRecordsWhateverTheTiming) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(runLateBookEventIsExact(), ::testing::ExitedWithCode(0), "");
+}
