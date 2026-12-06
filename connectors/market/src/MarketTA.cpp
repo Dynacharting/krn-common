@@ -23,27 +23,18 @@ static constexpr double EPSILON = 1e-6;
 
 namespace {
 
-// A window, oldest first, read in place. `computeTAValues` hands the suite a
-// vector; the tick computer hands it the kept ticks [lo, lo+n) of its deque,
-// so no tick is copied out per trade (ENC-1896: the copy alone was ~12% of a
-// replay, ENC-1778's profile).
-struct VectorWindow {
-  const std::vector<TickEntry>& v;
-  std::size_t size() const { return v.size(); }
-  const TickEntry& operator[](std::size_t i) const { return v[i]; }
-};
-
-template <class Kept>
-struct DequeWindow {
-  const Kept& d;
-  std::size_t lo;
+// A window, oldest first, read in place: `n` contiguous entries. The tick
+// computer's kept entries are one array (ENC-1893), so its window is the
+// ticks [lo, lo+n) of it with no copy and no deque indexing; `computeTAValues`
+// hands the suite its vector's data.
+struct SpanWindow {
+  const TickEntry* p;
   std::size_t n;
   std::size_t size() const { return n; }
-  const TickEntry& operator[](std::size_t i) const { return d[lo + i].entry; }
+  const TickEntry& operator[](std::size_t i) const { return p[i]; }
 };
 
-template <class W>
-double computeMedian(const W& prices) {
+double computeMedian(const SpanWindow& prices) {
     if (prices.size() == 0) return std::numeric_limits<double>::quiet_NaN();
     std::vector<double> vals;
     vals.reserve(prices.size());
@@ -75,12 +66,14 @@ using S = market::TASlots;
 // compute (ENC-1896); null computes every one. SELECTION NEVER CHANGES A
 // VALUE: each output's arithmetic, operand order and emission condition is
 // the full suite's, an unwanted output is only not computed and not emitted,
-// and the emitted ones keep the full suite's order.
-template <class W>
+// and the emitted ones keep the full suite's order. With `slotsOut`, each
+// emitted output's TASlots slot is appended to it, in the same order
+// (ENC-1893).
 std::vector<std::pair<std::string, ArgType>> computeSuite(
-    const W& hist,
+    const SpanWindow& hist,
     const market::MarketConfig& cfg,
-    const std::vector<char>* want
+    const std::vector<char>* want,
+    std::vector<std::size_t>* slotsOut = nullptr
 ) {
     const size_t n = hist.size();
     if (n == 0) return {};
@@ -105,6 +98,10 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     // Accumulate all results locally, then write via a single setBatch call.
     std::vector<std::pair<std::string, ArgType>> results;
     results.reserve(24); // typical max fields
+    auto put = [&](std::size_t slot, std::string key, double v) {
+      results.emplace_back(std::move(key), v);
+      if (slotsOut) slotsOut->push_back(slot);
+    };
 
     // Basic prices
     double open = hist[0].price;
@@ -123,22 +120,22 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
     }
     double mean = sum / static_cast<double>(n);
 
-    if (on(S::LastPrice))  results.emplace_back("lastPrice", last);
-    if (on(S::OpenPrice))  results.emplace_back("openPrice", open);
-    if (on(S::HighPrice))  results.emplace_back("highPrice", high);
-    if (on(S::LowPrice))   results.emplace_back("lowPrice", low);
-    if (on(S::Mean))       results.emplace_back("mean", mean);
-    if (on(S::Median))     results.emplace_back("median", computeMedian(hist));
+    if (on(S::LastPrice))  put(S::LastPrice, "lastPrice", last);
+    if (on(S::OpenPrice))  put(S::OpenPrice, "openPrice", open);
+    if (on(S::HighPrice))  put(S::HighPrice, "highPrice", high);
+    if (on(S::LowPrice))   put(S::LowPrice, "lowPrice", low);
+    if (on(S::Mean))       put(S::Mean, "mean", mean);
+    if (on(S::Median))     put(S::Median, "median", computeMedian(hist));
 
     if (n == 1) return results;
 
-    if (on(S::PrevClose)) results.emplace_back("prevClose", hist[n-2].price);
+    if (on(S::PrevClose)) put(S::PrevClose, "prevClose", hist[n-2].price);
 
     // VWAP
     if (on(S::Vwap)) {
       double cumPV = 0.0, cumVol = 0.0;
       for (size_t i = 0; i < n; ++i) { cumPV += hist[i].price * hist[i].volume; cumVol += hist[i].volume; }
-      results.emplace_back("vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
+      put(S::Vwap, "vwap", cumVol > 0.0 ? (cumPV / cumVol) : std::numeric_limits<double>::quiet_NaN());
     }
 
     // SMA helper
@@ -182,14 +179,15 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
         const int period = cfg.taSMA[j];
         if (period <= 0 || !smaOn(j)) continue;
         double val = sma(static_cast<size_t>(period));
-        results.emplace_back("sma_" + std::to_string(period), val);
+        put(S::kFixed + j, "sma_" + std::to_string(period), val);
     }
 
     // EMA for each configured period (skip invalid entries)
     for (std::size_t j = 0; j < cfg.taEMA.size(); ++j) {
         const int period = cfg.taEMA[j];
         if (period <= 0 || !emaOn(j)) continue;
-        results.emplace_back("ema_" + std::to_string(period), ema(static_cast<size_t>(period)));
+        put(S::kFixed + cfg.taSMA.size() + j, "ema_" + std::to_string(period),
+            ema(static_cast<size_t>(period)));
     }
 
     // RSI
@@ -213,7 +211,7 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
             double rs = avgGain / (avgLoss > EPSILON ? avgLoss : EPSILON);
             rsiVal = 100.0 - (100.0 / (1.0 + rs));
         }
-        results.emplace_back("rsi_" + std::to_string(cfg.taRSI), rsiVal);
+        put(S::Rsi, "rsi_" + std::to_string(cfg.taRSI), rsiVal);
     }
 
     // MACD
@@ -249,25 +247,25 @@ std::vector<std::pair<std::string, ArgType>> computeSuite(
 
         if (!macdSeries.empty()) {
             double macdLine = macdSeries.back();
-            if (wantLine) results.emplace_back("macd_line", macdLine);
+            if (wantLine) put(S::MacdLine, "macd_line", macdLine);
 
             if (wantSig || wantHist) {
               double signal = emaOverSeries(macdSeries, macdSig);
-              if (wantSig)  results.emplace_back("macd_signal", signal);
-              if (wantHist) results.emplace_back("macd_histogram", macdLine - signal);
+              if (wantSig)  put(S::MacdSignal, "macd_signal", signal);
+              if (wantHist) put(S::MacdHistogram, "macd_histogram", macdLine - signal);
             }
         } else {
-            if (wantLine) results.emplace_back("macd_line", 0.0);
-            if (wantSig)  results.emplace_back("macd_signal", 0.0);
-            if (wantHist) results.emplace_back("macd_histogram", 0.0);
+            if (wantLine) put(S::MacdLine, "macd_line", 0.0);
+            if (wantSig)  put(S::MacdSignal, "macd_signal", 0.0);
+            if (wantHist) put(S::MacdHistogram, "macd_histogram", 0.0);
         }
     } else {
         if (wantLine) {
           double macdLine = ema(macdFast) - ema(macdSlow);
-          results.emplace_back("macd_line", macdLine);
+          put(S::MacdLine, "macd_line", macdLine);
         }
-        if (wantSig)  results.emplace_back("macd_signal", 0.0);
-        if (wantHist) results.emplace_back("macd_histogram", 0.0);
+        if (wantSig)  put(S::MacdSignal, "macd_signal", 0.0);
+        if (wantHist) put(S::MacdHistogram, "macd_histogram", 0.0);
     }
 
     // Compute stddev(BBands_n) for Bollinger + volatility_rank (reuses smaBB)
