@@ -854,7 +854,7 @@ void MarketTickComputer::compute(const std::string& symbol,
       vs[0].second = res[k].second;
       // One value: never empty after the general path's trim.
       if (!s.writtenSlot[perTickSlots[0][k]]) markWritten(s, res[k].first);
-      ctx.setVersions(symbol, res[k].first, vs);
+      ctx.setVersions(symbol, res[k].first, vs); break;
     }
   } else if (!times.empty()) {
     std::vector<std::string> keyOrder;

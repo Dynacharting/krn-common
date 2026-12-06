@@ -267,7 +267,7 @@ private:
     void popFront() {
       ++_h;
       if (_h * 2 >= _t.size()) {
-        erase0(_h - 1);
+        erase0(_h);
         _h = 0;
       }
     }
