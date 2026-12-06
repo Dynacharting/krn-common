@@ -158,25 +158,37 @@ void expectLiveIsLegacy(const market::MarketConfig& ta, int H, std::size_t n,
   }
 }
 
-struct Sink final : INode {
-  std::vector<double> out;
+struct Recorder final : INode {
+  std::vector<double> seen;
   void onValue(const StreamValue& sv) override {
-    if (const double* d = std::get_if<double>(&sv.value)) out.push_back(*d);
+    if (const double* d = std::get_if<double>(&sv.value)) seen.push_back(*d);
   }
   void shutdown() noexcept override {}
 };
 
-// A real tree on a pool-less Dispatcher, with the tick computer driven
-// DIRECTLY (outside the Dispatcher's ingest), so its pushes are delivered
-// inline: a split child built by one push is a new reader before the
-// computer's next push. `preRead` declares every output read first (the full
-// suite); without it only what the tree reads is computed, and a key the
-// child reads is computed for that same trade over the kept copy of its
-// window.
-std::vector<double> runInline(const std::string& json, bool preRead) {
-  rapidjson::Document d;
-  d.Parse(json.c_str());
-  EXPECT_FALSE(d.HasParseError()) << json;
+// A split's shape, by hand: on its head key's first value it registers a
+// Listener on the child key (a new reader, built by the push itself).
+struct Splitter final : INode {
+  Dispatcher* disp { nullptr };
+  std::string child;
+  std::shared_ptr<Recorder> rec { std::make_shared<Recorder>() };
+  bool built { false };
+  void onValue(const StreamValue&) override {
+    if (built) return;
+    built = true;
+    disp->registerListener(kSym, child, rec);
+  }
+  void shutdown() noexcept override {}
+};
+
+// The tick computer driven DIRECTLY (outside a Dispatcher's ingest), so its
+// pushes are delivered inline: the child Listener the head's push registers
+// is a new reader before the computer's next push. `preRead` declares every
+// output read first (the full suite); without it only the head is read until
+// the child appears, and the child's key is then computed for that same
+// trade, over the kept copy of the trade's window.
+std::vector<double> runInline(const std::string& head, const std::string& child,
+                              bool preRead) {
   const market::MarketConfig ta = shortTa();
   util::Config cfg;
   cfg.taHistoryMax = 20;
@@ -185,11 +197,10 @@ std::vector<double> runInline(const std::string& json, bool preRead) {
   MarketTickComputer computer(cfg, market::MarketFieldMap{}, ta);
   if (preRead)
     for (const auto& k : market::TASlots(ta).names) store.declareRead(kSym, k);
-  tree::Deps deps;
-  deps.store = &store;
-  deps.dispatcher = &disp;
-  auto sink = std::make_shared<Sink>();
-  auto chain = tree::buildForRequest(d, deps, sink);
+  auto split = std::make_shared<Splitter>();
+  split->disp = &disp;
+  split->child = child;
+  disp.registerListener(kSym, head, split);
   for (const Tick& t : makeTicks(80)) {
     auto p = std::make_shared<rapidjson::Document>();
     p->SetObject();
