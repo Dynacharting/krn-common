@@ -162,6 +162,97 @@ TEST(ConfigTest, SynthesizeWithoutAnyFileUsesCompiledFeedPort) {
     EXPECT_EQ(cfg.ingress[0].params.at("port"), "9001");
 }
 
+// ENC-1940: KRN_FEED_URL / KRN_FEED_SYMBOLS, as krn_server passes them.
+TEST(ConfigTest, FeedEnvBecomesWsClientWhenConfigNamesNoFeed) {
+    Config cfg;
+    MarketConfig market;
+    const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+    ASSERT_TRUE(synthesized);
+    EXPECT_FALSE(MarketConfig::hasFeedSource(cfg));
+    EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, "ws://h:1/feed", " NEXO , ,VALT "),
+              MarketConfig::FeedEnvOutcome::Applied);
+    ASSERT_EQ(cfg.ingress.size(), 2u);
+    EXPECT_EQ(cfg.ingress[0].kind, "market.feedserver");
+    EXPECT_EQ(cfg.ingress[1].kind, "market.wsclient");
+    EXPECT_EQ(cfg.ingress[1].params.at("url"), "ws://h:1/feed");
+    EXPECT_EQ(cfg.ingress[1].params.at("adapter"), "itch");
+    EXPECT_EQ(cfg.ingress[1].params.at("symbols"), "NEXO,VALT");
+    EXPECT_TRUE(MarketConfig::hasFeedSource(cfg));
+}
+
+TEST(ConfigTest, FeedEnvWithoutSymbolsSubscribesAll) {
+    Config cfg;
+    MarketConfig market;
+    const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+    EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, "ws://h:1/feed", nullptr),
+              MarketConfig::FeedEnvOutcome::Applied);
+    ASSERT_EQ(cfg.ingress.size(), 2u);
+    EXPECT_EQ(cfg.ingress[1].params.at("symbols"), "*");
+}
+
+TEST(ConfigTest, FeedEnvUnsetOrEmptyChangesNothing) {
+    for (const char* url : {static_cast<const char*>(nullptr), "", "   "}) {
+        Config cfg;
+        MarketConfig market;
+        const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+        EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, url, "NEXO"),
+                  MarketConfig::FeedEnvOutcome::Unset);
+        EXPECT_EQ(cfg.ingress.size(), 1u);
+    }
+}
+
+TEST(ConfigTest, FeedEnvWithoutAWsSchemeIsRefused) {
+    for (const char* url : {"localhost:8100/feed", "http://h:1/feed", "wsx://h"}) {
+        Config cfg;
+        MarketConfig market;
+        const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+        EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, url, nullptr),
+                  MarketConfig::FeedEnvOutcome::IgnoredBadUrl) << url;
+        EXPECT_EQ(cfg.ingress.size(), 1u) << url;
+    }
+}
+
+TEST(ConfigTest, FeedEnvLosesToExplicitIngress) {
+    Config cfg;
+    MarketConfig market;
+    Config::Ingress fs;
+    fs.kind = "market.feedserver";
+    fs.params["port"] = "9300";
+    cfg.ingress.push_back(fs);
+    const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+    ASSERT_FALSE(synthesized);
+    EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, "ws://h:1/feed", nullptr),
+              MarketConfig::FeedEnvOutcome::IgnoredExplicitIngress);
+    EXPECT_EQ(cfg.ingress.size(), 1u);
+}
+
+TEST(ConfigTest, FeedEnvMatchingAnExplicitWsClientIsNotReported) {
+    // tools/stack.sh writes ingress.1 = market.wsclient at KRN_FEED_URL and
+    // may also export the variable: that is agreement, not a conflict.
+    Config cfg;
+    MarketConfig market;
+    Config::Ingress ws;
+    ws.kind = "market.wsclient";
+    ws.params["url"] = "ws://h:1/feed";
+    cfg.ingress.push_back(ws);
+    const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+    EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, "ws://h:1/feed", nullptr),
+              MarketConfig::FeedEnvOutcome::AlreadyPresent);
+    EXPECT_EQ(cfg.ingress.size(), 1u);
+}
+
+TEST(ConfigTest, FeedEnvLosesToLegacyFeedUrl) {
+    Config cfg;
+    MarketConfig market;
+    market.feedUrl = "ws://conf:2/feed";
+    const bool synthesized = market.synthesizeIngressFromLegacy(cfg);
+    ASSERT_TRUE(synthesized);
+    EXPECT_EQ(market.applyFeedEnv(cfg, synthesized, "ws://env:1/feed", nullptr),
+              MarketConfig::FeedEnvOutcome::IgnoredConfigFeed);
+    ASSERT_EQ(cfg.ingress.size(), 2u);
+    EXPECT_EQ(cfg.ingress[1].params.at("url"), "ws://conf:2/feed");
+}
+
 // ENC-1593: allowNegativePrices, read as krn_server reads its config file
 // (the engine's Config and the MarketConfig from the same file), reaches the
 // book the market connector builds. registerWith() writes process-wide

@@ -260,4 +260,71 @@ bool MarketConfig::synthesizeIngressFromLegacy(util::Config& cfg) const {
   return true;
 }
 
+MarketConfig::FeedEnvOutcome MarketConfig::applyFeedEnv(util::Config& cfg,
+                                                        bool ingressSynthesized,
+                                                        const char* url,
+                                                        const char* symbols) const {
+  const std::string envUrl = url ? trim(url) : std::string{};
+  if (envUrl.empty()) return FeedEnvOutcome::Unset;
+
+  if (envUrl.rfind("ws://", 0) != 0 && envUrl.rfind("wss://", 0) != 0) {
+    krn::util::logger().log(krn::util::LogLevel::Error, "config.env_ignored",
+        {{"env", "KRN_FEED_URL"}, {"value", envUrl},
+         {"reason", "not a ws:// or wss:// URL"},
+         {"fix", "e.g. KRN_FEED_URL=ws://localhost:8100/feed"}});
+    return FeedEnvOutcome::IgnoredBadUrl;
+  }
+
+  for (const auto& entry : cfg.ingress) {
+    if (entry.kind != "market.wsclient") continue;
+    auto it = entry.params.find("url");
+    if (it != entry.params.end() && it->second == envUrl) return FeedEnvOutcome::AlreadyPresent;
+  }
+
+  if (!ingressSynthesized) {
+    krn::util::logger().log(krn::util::LogLevel::Warn, "config.env_ignored",
+        {{"env", "KRN_FEED_URL"}, {"value", envUrl},
+         {"reason", "config file declares explicit ingress.N.* entries"},
+         {"fix", "add an ingress.N.kind = market.wsclient entry for it, or drop the ingress.N.* lines"}});
+    return FeedEnvOutcome::IgnoredExplicitIngress;
+  }
+  if (hasFeedSource(cfg)) {
+    krn::util::logger().log(krn::util::LogLevel::Warn, "config.env_ignored",
+        {{"env", "KRN_FEED_URL"}, {"value", envUrl},
+         {"reason", "config file names a feed (feedUrl / feed.N.url)"},
+         {"fix", "remove the feed from the config file to use the environment's"}});
+    return FeedEnvOutcome::IgnoredConfigFeed;
+  }
+
+  std::string joined;
+  if (symbols) {
+    std::istringstream ss(symbols);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      auto t = trim(tok);
+      if (t.empty()) continue;
+      if (!joined.empty()) joined += ",";
+      joined += t;
+    }
+  }
+  if (joined.empty()) joined = "*";
+
+  util::Config::Ingress wsEntry;
+  wsEntry.kind = "market.wsclient";
+  wsEntry.params["url"] = envUrl;
+  wsEntry.params["adapter"] = "itch";
+  wsEntry.params["symbols"] = joined;
+  cfg.ingress.push_back(std::move(wsEntry));
+  krn::util::logger().log(krn::util::LogLevel::Info, "config.feed_from_env",
+      {{"url", envUrl}, {"adapter", "itch"}, {"symbols", joined}});
+  return FeedEnvOutcome::Applied;
+}
+
+bool MarketConfig::hasFeedSource(const util::Config& cfg) {
+  for (const auto& entry : cfg.ingress) {
+    if (entry.kind != "market.feedserver") return true;
+  }
+  return false;
+}
+
 } // namespace krn::market

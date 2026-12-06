@@ -68,6 +68,7 @@ list(TRANSFORM KRN_COMMON_TEST_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 set(KRN_COMMON_TEST_SCRIPTS
   tests/scripts/check_market_no_wall_clock.py
   tests/scripts/feed_port_override_test.py
+  tests/scripts/feed_url_env_test.py
   tests/scripts/port_conflict_test.py
 )
 list(TRANSFORM KRN_COMMON_TEST_SCRIPTS PREPEND "${PROJECT_SOURCE_DIR}/")
@@ -150,6 +151,13 @@ add_test(NAME krn_feed_port_override
           "${PROJECT_SOURCE_DIR}/tests/scripts/feed_port_override_test.py"
           "$<TARGET_FILE:krn_server>")
 set_tests_properties(krn_feed_port_override PROPERTIES TIMEOUT 120)
+# ENC-1940: KRN_FEED_URL / KRN_FEED_SYMBOLS reach a market.wsclient ingress,
+# lose to explicit config ingress, and a run with no feed source says so.
+add_test(NAME krn_feed_url_env
+  COMMAND "${Python3_EXECUTABLE}"
+          "${PROJECT_SOURCE_DIR}/tests/scripts/feed_url_env_test.py"
+          "$<TARGET_FILE:krn_server>")
+set_tests_properties(krn_feed_url_env PROPERTIES TIMEOUT 120)
 
 # ENC-1767 (chart fill SPEC D-f): connectors/market/src reads no wall clock,
 # but for the per-site allowlist inside the script (the feed server's idle

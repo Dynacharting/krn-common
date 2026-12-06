@@ -93,6 +93,30 @@ struct MarketConfig {
   // each feed.N with a url. Returns false (and changes nothing) when cfg
   // already has ingress entries.
   bool synthesizeIngressFromLegacy(util::Config& cfg) const;
+
+  // ENC-1940: what applyFeedEnv() did with KRN_FEED_URL.
+  enum class FeedEnvOutcome {
+    Unset,                   // no (or an empty) URL: nothing to do
+    Applied,                 // appended a market.wsclient ingress for it
+    AlreadyPresent,          // a market.wsclient with that URL is configured
+    IgnoredExplicitIngress,  // the config declares ingress.N.*; warned
+    IgnoredConfigFeed,       // feedUrl / feed.N.url names a feed; warned
+    IgnoredBadUrl,           // not ws:// or wss://; logged as an error
+  };
+
+  // The feed source from the environment (KRN_FEED_URL, KRN_FEED_SYMBOLS;
+  // krn_server passes std::getenv of each). Call it right after
+  // synthesizeIngressFromLegacy(), with that call's result. The config file
+  // wins: the URL becomes a market.wsclient ingress (adapter itch, symbols
+  // from `symbols`, comma-separated, else "*") only when the ingress was
+  // synthesized and names no feed. Otherwise a URL the config does not
+  // already dial is reported as config.env_ignored, never dropped silently.
+  FeedEnvOutcome applyFeedEnv(util::Config& cfg, bool ingressSynthesized,
+                              const char* url, const char* symbols) const;
+
+  // True when some ingress entry pulls data from somewhere (any kind other
+  // than market.feedserver, which only listens for a pusher).
+  static bool hasFeedSource(const util::Config& cfg);
 };
 
 } // namespace krn::market
