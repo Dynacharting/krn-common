@@ -440,6 +440,74 @@ bool OrderBookManager::bookReadableAsOf(const std::string& symbol, int64_t asOfN
 
 DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t levels,
                                                LadderView view, int64_t asOfNs) const {
+    return depthViewAsOf_(symbol, levels, view, asOfNs, std::nullopt);
+}
+
+DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t levels,
+                                               LadderView view, int64_t asOfNs,
+                                               uint64_t knownThrough) const {
+    return depthViewAsOf_(symbol, levels, view, asOfNs, knownThrough);
+}
+
+// ---------- As known at a mark (ENC-1909) ----------
+uint64_t OrderBookManager::asOfKnownMark(const std::string& symbol) const {
+    SymbolSlot& slot = symbolSlot_(symbol);
+    std::unique_lock<std::mutex> lk(slot.mu, std::defer_lock);
+    if (!heldByThisThread(&slot.mu)) lk.lock();
+    const AsOfJournal& j = slot.asOf;
+    // Only the newest entry can be pending; it is not finished, so not known.
+    const bool newestPending = !j.entries.empty() && j.entries.back().pending;
+    return j.entriesBase + j.entries.size() - (newestPending ? 1 : 0);
+}
+
+uint64_t OrderBookManager::subscribeAsOfChanges(const std::string& symbol,
+                                                AsOfChangeFn fn) const {
+    std::lock_guard<std::mutex> lk(asOfSubsMx_);
+    const uint64_t id = asOfSubNext_++;
+    asOfSubs_[symbol].emplace(id, std::move(fn));
+    asOfSubCount_.fetch_add(1, std::memory_order_release);
+    return id;
+}
+
+void OrderBookManager::unsubscribeAsOfChanges(const std::string& symbol, uint64_t id) const {
+    std::lock_guard<std::mutex> lk(asOfSubsMx_);
+    auto it = asOfSubs_.find(symbol);
+    if (it == asOfSubs_.end() || it->second.erase(id) == 0) return;
+    if (it->second.empty()) asOfSubs_.erase(it);
+    asOfSubCount_.fetch_sub(1, std::memory_order_release);
+}
+
+void OrderBookManager::announceAsOf_(const std::string& symbol) const noexcept {
+    // The common case: nobody listens, and nothing is locked.
+    if (asOfSubCount_.load(std::memory_order_acquire) == 0) return;
+    try {
+        SymbolSlot& slot = symbolSlot_(symbol);
+        // Re-entered from a handler holding the lock: the outer call announces.
+        if (heldByThisThread(&slot.mu)) return;
+        int64_t ts = INT64_MAX;
+        {
+            std::scoped_lock lk(slot.mu);
+            ts = slot.asOf.unannouncedTs;
+            slot.asOf.unannouncedTs = INT64_MAX;
+        }
+        if (ts == INT64_MAX) return;
+        std::vector<AsOfChangeFn> fns;
+        {
+            std::lock_guard<std::mutex> lk(asOfSubsMx_);
+            auto it = asOfSubs_.find(symbol);
+            if (it == asOfSubs_.end()) return;
+            for (const auto& [id, fn] : it->second) fns.push_back(fn);
+        }
+        for (const auto& fn : fns) {
+            try { fn(ts); } catch (...) {}
+        }
+    } catch (...) {
+    }
+}
+
+DepthView OrderBookManager::depthViewAsOf_(const std::string& symbol, size_t levels,
+                                           LadderView view, int64_t asOfNs,
+                                           std::optional<uint64_t> knownThrough) const {
     if (!asOfOn_())
         throw std::logic_error("OrderBookManager: no as-of history is kept (setAsOfHistory)");
 
@@ -452,6 +520,12 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         throw std::out_of_range("OrderBookManager: as-of time " + std::to_string(asOfNs) +
                                 " is older than the history kept for '" + symbol +
                                 "' (floor " + std::to_string(j.floorTs) + ")");
+    // ENC-1909: a change after the mark that the retention dropped can no
+    // longer be taken back out.
+    if (knownThrough && *knownThrough < j.entriesBase)
+        throw std::out_of_range("OrderBookManager: the mark " + std::to_string(*knownThrough) +
+                                " for '" + symbol + "' is older than the history kept (" +
+                                std::to_string(j.entriesBase) + ")");
 
     // Undo every entry stamped later than T. prefixMax is non-decreasing, so
     // once it is <= T nothing earlier is later than T. The newest entry at or
@@ -478,6 +552,10 @@ DepthView OrderBookManager::buildDepthViewAsOf(const std::string& symbol, size_t
         // A change applied but not yet stamped (IngressApplier stamps it just
         // after the mutation) has no event time yet: never read ahead of it.
         if (e.pending) { takeBack(); --i; continue; }
+        // ENC-1909: a change the mark did not know, whatever its time.
+        if (knownThrough && j.entriesBase + (i - 1) >= *knownThrough) {
+            takeBack(); --i; continue;
+        }
         if (e.prefixMax <= asOfNs) { if (!haveMeta) takeMeta(e); break; }
         if (e.ts > asOfNs) {
             takeBack();
