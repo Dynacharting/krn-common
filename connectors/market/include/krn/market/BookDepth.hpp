@@ -67,27 +67,44 @@
 // Otherwise it reads at the clock, like AtomicAccessor: a newest-state read
 // deferred to hand-out would be the next bucket's book (look-ahead).
 //
+// EXACT WHATEVER THE DELIVERY TIMING (ENC-1909). When the book behind `ob`
+// keeps as-of history (the connector's always does), the read at hand-out is
+// PINNED at the bind: the bind, on the clock's thread, takes the book's
+// journal position (`OrderBookManager::asOfKnownMark`, one locked read), and
+// the delivery reads as of the bucket's last event AS KNOWN THERE
+// (`PinnedBookRead`), with every change that arrived since taken back out. So
+// a book change landing between a bucket's close and its delivery on a pool
+// worker never decides what the bucket shows. The ladder is built once per
+// delivered sample, at `levels` deep, and every key is read off it.
+// A change at or before a time already bound is announced by the book
+// (`subscribeAsOfChanges`) and passed to the clock's watcher, as the store
+// passes a late write (krn ENC-1869): the clock re-samples every kept bar
+// whose last event is at or after it, pinned again (now knowing it), and
+// re-takes the open bar's sample; the re-sent bars ride its next value. So
+// a late book change reaches its bars as the event-time-ordered fill reads
+// them, and the records are a function of the input order alone.
+//
 // KNOWN LIMITS:
-//   * krn's provider limit (AtomicProviderRegistry.hpp): a book change at a
-//     past time re-fires no bucket by itself; a bucket re-reads the book only
-//     when it is re-fired for another reason (its clock's straggler). Book
-//     events and trades share one MBO stream, so a late book event is as rare
-//     as a late trade.
+//   * a re-sent bar rides the clock's NEXT value: a late book change after
+//     the clock's last value reaches its bars only when another arrives.
+//   * a book that keeps no as-of history (or an `ob` provider other than the
+//     connector's, e.g. a test's) is read through `ob` at hand-out, unpinned:
+//     krn's provider limit (AtomicProviderRegistry.hpp) applies there — a
+//     book change at a past time re-fires no bucket by itself, and one that
+//     lands between a bucket's close and its delivery is included or not
+//     depending on timing.
+//   * a delivery that runs later than the book's history (its retention, in
+//     event time) reads nothing: the pin can no longer be answered.
 //   * the clock's lookback is not passed on to the provider: the `ob` provider
 //     keeps its own as-of history (ENC-1894), as for AtomicAccessor.
-//   * a sample is 1 + 4 x levels provider reads, each capturing up to that
-//     level of the book: quadratic in `levels`, once per handed-out bucket.
+//   * unpinned, a sample is 1 + 4 x levels provider reads, each capturing up
+//     to that level of the book: quadratic in `levels`, once per handed-out
+//     bucket (pinned, one ladder build).
 //   * NaN from the provider ends a side; a provider that throws mid-ladder
 //     (caught as NaN by ob::Provider) therefore truncates it.
 //   * a re-fire whose as-of read is not answered (older than the provider
 //     keeps) emits nothing, so the bucket's earlier records stand. The
 //     provider must keep at least the clock's lateness (ENC-1894).
-//   * read at hand-out on a pool worker, a late book event that arrives
-//     between a bucket's close and its delivery is included or not depending
-//     on timing (the bind-time read never saw it): no worse than the first
-//     limit above, but not deterministic run to run in live (a replay is).
-//     Accepted for the demo (manager, 2026-12-02); the exact read at the
-//     bucket's last event is ENC-1909.
 //   * withdrawals rely on reaching the consumer: a `Filter` after the depth
 //     that drops zero sizes brings stale cells back.
 //   * one node read by two clocks (a `Let` binding behind two `Ref`s with
