@@ -916,7 +916,7 @@ void MarketTickComputer::compute(const std::string& symbol,
                   [&](std::size_t slot) { return _slotPushed[slot] != 0; });
   if (notifies) {
     ownWant = s.want;
-    if (false && std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
+    if (std::find(ownWant.begin(), ownWant.end(), 0) != ownWant.end()) {
       const std::size_t lo = idx + 1 >= H ? idx + 1 - H : 0;
       ownWindow.assign(kept.entries() + lo, kept.entries() + idx + 1);
     }
