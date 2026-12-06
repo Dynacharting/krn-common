@@ -47,8 +47,10 @@ BookProvider makeBookProvider(std::shared_ptr<OrderBookManager> books);
 // the pin: NaN for an unknown key and for a book not readable as of T as
 // known then; throws below the history kept, with no history kept, and when
 // the changes after the pin are no longer kept. The ladder behind a time is
-// built once, at `depth` levels (more if a key needs more), and reused for
-// every key read as of that time: one ladder read per sample.
+// built once, at max(`depth`, 10) levels, and EVERY key is answered from it
+// (one ladder read per sample): a key that would look deeper — a level past
+// it, a price band, `ob.meta.levels.*` — sees only those levels. BookDepth
+// reads `ob.meta.seq` and levels 1..depth, which it answers exactly.
 //
 // Not thread-safe: one reader, one thread at a time.
 class PinnedBookRead {

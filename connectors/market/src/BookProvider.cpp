@@ -94,7 +94,9 @@ PinnedBookRead::PinnedBookRead(std::shared_ptr<const OrderBookManager> books,
                                std::string symbol, std::size_t depth)
   : books_(std::move(books)),
     symbol_(std::move(symbol)),
-    depth_(depth),
+    // At least the evaluator's per-level default (10), which every key asks
+    // for: so one ladder serves them all.
+    depth_(std::max<std::size_t>(depth, 10)),
     mark_(books_ ? books_->asOfKnownMark(symbol_) : 0),
     // The first Clear anchors the book once and for all, so readable here
     // plus readable as of T (the anchor's time, which never moves) is the
@@ -105,8 +107,10 @@ double PinnedBookRead::get(const std::string& fullKey, std::int64_t asOfEventTim
   if (!books_) return std::numeric_limits<double>::quiet_NaN();
   // The same evaluator BookProvider registers (its per-level default, 10).
   static const ob::Provider evaluator(nullptr, 10, 10);
-  auto capture = [&](std::size_t depth, ob::Mode mode) -> ob::Snapshot {
-    const std::size_t want = std::max(depth, depth_);
+  // Every key is answered from `depth_` levels (the class comment): a key's
+  // own depth hint (256 for ob.meta.*) never forces a second build.
+  auto capture = [&](std::size_t /*depth*/, ob::Mode mode) -> ob::Snapshot {
+    const std::size_t want = depth_;
     if (cache_.mode != static_cast<int>(mode) || cache_.asOfNs != asOfEventTimeNs ||
         cache_.depth < want) {
       // Throws below the history kept, with none kept, or past the mark's.

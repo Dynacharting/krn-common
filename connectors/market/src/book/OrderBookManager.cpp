@@ -462,26 +462,42 @@ uint64_t OrderBookManager::asOfKnownMark(const std::string& symbol) const {
 
 uint64_t OrderBookManager::subscribeAsOfChanges(const std::string& symbol,
                                                 AsOfChangeFn fn) const {
-    std::lock_guard<std::mutex> lk(asOfSubsMx_);
-    const uint64_t id = asOfSubNext_++;
-    asOfSubs_[symbol].emplace(id, std::move(fn));
-    asOfSubCount_.fetch_add(1, std::memory_order_release);
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(asOfSubsMx_);
+        id = asOfSubNext_++;
+        asOfSubs_[symbol].emplace(id, std::move(fn));
+        asOfSubCount_.fetch_add(1, std::memory_order_release);
+    }
+    // Recording starts now, from nothing: a change finished before this
+    // subscription is never announced to it.
+    SymbolSlot& slot = symbolSlot_(symbol);
+    std::unique_lock<std::mutex> lk(slot.mu, std::defer_lock);
+    if (!heldByThisThread(&slot.mu)) lk.lock();
+    if (slot.asOfSubs.fetch_add(1, std::memory_order_acq_rel) == 0)
+        slot.asOf.unannouncedTs = INT64_MAX;
     return id;
 }
 
 void OrderBookManager::unsubscribeAsOfChanges(const std::string& symbol, uint64_t id) const {
-    std::lock_guard<std::mutex> lk(asOfSubsMx_);
-    auto it = asOfSubs_.find(symbol);
-    if (it == asOfSubs_.end() || it->second.erase(id) == 0) return;
-    if (it->second.empty()) asOfSubs_.erase(it);
-    asOfSubCount_.fetch_sub(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(asOfSubsMx_);
+        auto it = asOfSubs_.find(symbol);
+        if (it == asOfSubs_.end() || it->second.erase(id) == 0) return;
+        if (it->second.empty()) asOfSubs_.erase(it);
+        asOfSubCount_.fetch_sub(1, std::memory_order_release);
+    }
+    symbolSlot_(symbol).asOfSubs.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-void OrderBookManager::announceAsOf_(const std::string& symbol) const noexcept {
+void OrderBookManager::announceAsOf_(const std::string& symbol,
+                                     SymbolSlot* slotIn) const noexcept {
     // The common case: nobody listens, and nothing is locked.
     if (asOfSubCount_.load(std::memory_order_acquire) == 0) return;
     try {
-        SymbolSlot& slot = symbolSlot_(symbol);
+        SymbolSlot& slot = slotIn ? *slotIn : symbolSlot_(symbol);
+        // Nobody listens to THIS symbol: no lock either.
+        if (slot.asOfSubs.load(std::memory_order_acquire) == 0) return;
         // Re-entered from a handler holding the lock: the outer call announces.
         if (heldByThisThread(&slot.mu)) return;
         int64_t ts = INT64_MAX;
@@ -656,7 +672,7 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
                                "' re-entered a mutation of the same symbol (its lock is held "
                                "across the delta publish)");
     }
-    AsOfAnnouncer announce{*this, symbol};   // ENC-1909: after the lock below
+    AsOfAnnouncer announce{*this, symbol, &slot};   // ENC-1909: after the lock below
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
 
