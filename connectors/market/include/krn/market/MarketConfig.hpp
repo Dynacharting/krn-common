@@ -101,6 +101,7 @@ struct MarketConfig {
     AlreadyPresent,          // a market.wsclient with that URL is configured
     IgnoredExplicitIngress,  // the config declares ingress.N.*; warned
     IgnoredConfigFeed,       // feedUrl / feed.N.url names a feed; warned
+    IgnoredBadUrl,           // not ws:// or wss://; logged as an error
   };
 
   // The feed source from the environment (KRN_FEED_URL, KRN_FEED_SYMBOLS;
