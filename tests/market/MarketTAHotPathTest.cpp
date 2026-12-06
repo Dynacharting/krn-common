@@ -275,6 +275,57 @@ TEST(MarketTAHotPath, AKeyAbsentLaterAtTheSameTimeHasItsVersionRemoved) {
   }
 }
 
+// Stragglers under a narrow lookback, over a run long enough that the kept
+// array drops from its front and compacts many times: at every 25th arrival,
+// every version a reader can still ask about (each arrived tick's time at or
+// after the retention cutoff) is the pre-change suite over the `H` arrived
+// ticks ending at that time in event-time order — the replay's value.
+TEST(MarketTAHotPath, StragglersAcrossCompactionsEqualTheReplay) {
+  const market::MarketConfig ta = shortTa();
+  constexpr int H = 12;
+  constexpr std::int64_t kLookbackMs = 30'000;
+  Rig rig(H, ta);
+  for (const auto& k : market::TASlots(ta).names)
+    rig.store.declareLookback(kSym, k, kLookbackMs * kMsNs);
+  // Unique times, one a second; every 7th tick arrives 1-4 ticks late (well
+  // inside the lookback, so every window a reader can ask about is kept).
+  auto ordered = makeTicks(600, 0xC2B2AE3D27D4EB4FULL);
+  for (std::size_t i = 0; i < ordered.size(); ++i) ordered[i].ms = static_cast<std::int64_t>(i + 1) * 1'000;
+  std::vector<std::pair<double, Tick>> keyed;
+  for (std::size_t i = 0; i < ordered.size(); ++i)
+    keyed.emplace_back(static_cast<double>(i) + (i % 7 == 3 ? 1.5 + static_cast<double>(i % 4) : 0.0),
+                       ordered[i]);
+  std::stable_sort(keyed.begin(), keyed.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+
+  std::vector<Tick> arrived;
+  std::size_t checked = 0;
+  for (std::size_t a = 0; a < keyed.size(); ++a) {
+    const Tick& t = keyed[a].second;
+    rig.feed(t);
+    arrived.push_back(t);
+    if (a % 25 != 24 && a + 1 != keyed.size()) continue;
+    std::vector<Tick> byTime = arrived;
+    std::stable_sort(byTime.begin(), byTime.end(),
+                     [](const Tick& x, const Tick& y) { return x.ms < y.ms; });
+    const std::int64_t cutoffMs = byTime.back().ms - kLookbackMs;
+    for (std::size_t i = 0; i < byTime.size(); ++i) {
+      if (byTime[i].ms < cutoffMs) continue;
+      std::vector<TickEntry> w;
+      const std::size_t lo = i + 1 >= static_cast<std::size_t>(H) ? i + 1 - H : 0;
+      for (std::size_t j = lo; j <= i; ++j) w.push_back(TickEntry{byTime[j].price, byTime[j].volume});
+      const std::int64_t ns = (kT0Ms + byTime[i].ms) * kMsNs;
+      for (const auto& [key, val] : legacy::computeTAValues(w, ta)) {
+        const auto got = rig.store.getAsOf(kSym, key, ns);
+        ASSERT_TRUE(got.has_value()) << key << " at " << byTime[i].ms << " arrival " << a;
+        ASSERT_TRUE(sameBits(*got, val)) << key << " at " << byTime[i].ms << " arrival " << a;
+        ++checked;
+      }
+    }
+  }
+  EXPECT_GT(checked, 10'000u);
+}
+
 // More EMA periods than run as chains at once, periods longer than the
 // window, and a period listed twice: each EMA is the pre-change one's bits.
 TEST(MarketTAHotPath, ManyEmaPeriodsAreThePreChangeSuite) {
