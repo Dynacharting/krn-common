@@ -248,6 +248,7 @@ void OrderBookManager::onClear(const std::string& symbol, uint32_t newEpoch, uin
         throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
                                "' re-entered a clear of the same symbol");
     }
+    AsOfAnnouncer announce{*this, symbol};   // ENC-1909: after the lock below
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
     // ENC-1894: the Clear is journalled as every level it removes, so a read
@@ -321,7 +322,10 @@ void OrderBookManager::journal_(SymbolSlot& slot, std::vector<AsOfChange>&& chan
     AsOfJournal& j = slot.asOf;
     // An entry no stamp came for before this one keeps the time it was given:
     // only the newest entry is ever stamped.
-    if (!j.entries.empty()) j.entries.back().pending = false;
+    if (!j.entries.empty() && j.entries.back().pending) {
+        j.entries.back().pending = false;
+        finished_(j, j.entries.back().ts);   // ENC-1909: finished, unstamped
+    }
     AsOfEntry e;
     if (pending || tsNs == 0) {
         e.ts = j.lastTs;
@@ -341,6 +345,7 @@ void OrderBookManager::journal_(SymbolSlot& slot, std::vector<AsOfChange>&& chan
     e.seq = j.curSeq;
     e.epoch = j.curEpoch;
     e.lastChangeTsNs = j.curLastChangeTsNs;
+    if (!e.pending) finished_(j, e.ts);   // ENC-1909
     j.entries.push_back(e);
     trimAsOf_(j);
 }
@@ -382,6 +387,7 @@ void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
         for (uint32_t i = 0; i < f.nChanges; ++i) j.changes.pop_front();
         j.changesBase += f.nChanges;
         j.entries.pop_front();
+        ++j.entriesBase;   // ENC-1909
     }
 }
 
@@ -401,6 +407,7 @@ void OrderBookManager::stampAsOf_(const std::string& symbol, uint64_t tsNs) {
             j.curLastChangeTsNs = tsNs;
             const std::size_t n = j.entries.size();
             e.prefixMax = (n > 1) ? std::max(j.entries[n - 2].prefixMax, t) : t;
+            finished_(j, t);   // ENC-1909
         }
         trimAsOf_(j);
     };
@@ -571,6 +578,7 @@ bool OrderBookManager::mutateWithDelta_(const std::string& symbol,
                                "' re-entered a mutation of the same symbol (its lock is held "
                                "across the delta publish)");
     }
+    AsOfAnnouncer announce{*this, symbol};   // ENC-1909: after the lock below
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
 
@@ -816,6 +824,7 @@ void OrderBookManager::onSnapshotPerOrder(const std::string& symbol, const std::
     if (heldByThisThread(&symMx))
         throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
                                "' re-entered a snapshot of the same symbol");
+    AsOfAnnouncer announce{*this, symbol};   // ENC-1909: after the lock below
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
     RawBook before;
@@ -845,6 +854,7 @@ void OrderBookManager::onSnapshotAggregated(const std::string& symbol, const std
     if (heldByThisThread(&symMx))
         throw std::logic_error("OrderBookManager: a subscribeDeltas handler for '" + symbol +
                                "' re-entered a snapshot of the same symbol");
+    AsOfAnnouncer announce{*this, symbol};   // ENC-1909: after the lock below
     std::scoped_lock symLk(symMx);
     HeldSymbolLock held(&symMx);
     RawBook before;
