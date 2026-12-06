@@ -203,6 +203,26 @@ The composition root reads `cfg.ingress[]`, looks the `kind` up in
 `IngressRegistry`, and drives the ingress source's lifecycle centrally. There is
 no hand-wired `WsFeedClient` construction in `main.cpp`.
 
+### Naming the feed from the environment (ENC-1940)
+
+`krn_server` also reads two environment variables, for an ITCH feed only:
+
+| Variable | Meaning |
+|---|---|
+| `KRN_FEED_URL` | a `ws://` or `wss://` feed URL; becomes a `market.wsclient` ingress with `adapter = itch` |
+| `KRN_FEED_SYMBOLS` | comma-separated symbols to subscribe; unset or empty means `*` (all) |
+
+The config file wins. The environment applies only when the file declares no
+`ingress.N.*` entries and no legacy `feedUrl` / `feed.N.url`, and the boot log
+then says `config.feed_from_env`. When `KRN_FEED_URL` is set but cannot apply,
+the log says `config.env_ignored` with the reason, unless the file already
+dials that same URL (as `tools/stack.sh`'s generated conf does). A forum pull
+(`FORUM_URL`) still replaces the whole ingress list afterwards.
+
+A server with no pulling ingress at all, only the `market.feedserver`
+listener, logs `config.no_feed_source` at boot: it receives data only if
+something pushes ticks to `feedPort`.
+
 ## Existing Adapters
 
 ### ItchAdapter
