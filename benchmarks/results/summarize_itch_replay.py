@@ -28,6 +28,8 @@ def main():
     order = sys.argv[2:] or ORDER
     runs = {}
     for f in sorted(raw.glob("*-r*.log")):
+        if f.name.endswith(".full.log"):   # ENC-1893's unfiltered logs
+            continue
         commit = f.name.split("-r")[0]
         for line in f.read_text().splitlines():
             m = re.match(r"run \d+ frames (\d+) ticks (\d+) seconds ([\d.]+) ticks_per_s ([\d.]+)", line)
