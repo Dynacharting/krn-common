@@ -52,6 +52,7 @@ set(KRN_COMMON_TEST_SOURCES
   tests/market/LegacyTASuite.hpp
   tests/market/MarketAsOfTest.cpp
   tests/market/MarketTAReadSelectionTest.cpp
+  tests/market/MarketTAHotPathTest.cpp
   tests/market/MarketOutputWarmupTest.cpp
   tests/market/MarketConfigTest.cpp
   tests/market/MarketFieldMapTest.cpp
