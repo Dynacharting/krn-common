@@ -268,7 +268,7 @@ private:
       ++_h;
       if (_h * 2 >= _t.size()) {
         erase0(_h);
-        _h = 1;
+        _h = 0;
       }
     }
   private:
