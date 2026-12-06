@@ -105,6 +105,7 @@
 #include <set>
 #include <utility>
 #include <string>
+#include <vector>
 
 #include "krn/nodes/INode.hpp"
 
@@ -131,12 +132,23 @@ public:
   using Reader = std::function<std::optional<double>(
       const std::string& symbol, const std::string& key, std::int64_t asOfNs)>;
 
+  // ENC-1909: takes the book's state as known NOW (on the clock's thread, at
+  // the bind) and returns a reader that answers as of a time as known then,
+  // whenever and wherever it runs. Called once per bind; the reader is used
+  // by one delivery, on one thread.
+  using Pin = std::function<Reader(const std::string& symbol)>;
+
   // The reader defaults to `AtomicProviderRegistry` (tryResolve /
   // tryResolveAsOf). `books` may be null: then only the grid is checked.
+  // With no reader given and `books` keeping as-of history, an as-of clock's
+  // reads are PINNED to `books` (ENC-1909: PinnedBookRead), and a book change
+  // at or before a time already bound re-samples through the clock's
+  // watcher. `pin`, when given, replaces that pin (tests).
   BookDepth(std::string symbol, double tick, int levels,
             std::shared_ptr<const OrderBookManager> books,
             std::shared_ptr<INode> downstream, Reader reader = {},
-            std::function<bool()> readsAsOf = {});
+            std::function<bool()> readsAsOf = {}, Pin pin = {});
+  ~BookDepth() override;
 
   void onValue(const StreamValue& sv) override;
   void shutdown() noexcept override;
@@ -161,9 +173,11 @@ private:
   void refuse(const char* what, const std::string& detail);
   // The book's best levels as of `asOfNs` (0: latest), or nullopt when the
   // book then is unknown or the sample is refused.
-  std::optional<Ladder> sample(std::int64_t asOfNs);
+  std::optional<Ladder> sample(std::int64_t asOfNs, const Reader& read);
   // Emits `ladder` for the clock's bucket, withdrawing what it no longer has.
   void deliver(const StreamValue& clock, const Ladder& ladder);
+  // ENC-1909: drop every book-change subscription (idempotent).
+  void unsubscribe() noexcept;
 
   std::string symbol_;
   double      tick_;
@@ -171,6 +185,11 @@ private:
   std::shared_ptr<const OrderBookManager> books_;
   Reader      reader_;
   std::function<bool()> readsAsOf_;   // the reader answers as of a time
+  Pin         pin_;                   // ENC-1909; empty: reads at hand-out
+  // ENC-1909: the newest event time a pinned sample was bound as of. A book
+  // change at or before it may move a bound sample.
+  std::atomic<std::int64_t> newestBoundNs_{0};
+  std::vector<std::uint64_t> subs_;   // book-change subscriptions; under mx_
   std::atomic<bool> stopping_{false};
   std::atomic<bool> asOf_{false};
   std::atomic<bool> warned_{false};

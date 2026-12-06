@@ -84,12 +84,13 @@ std::optional<double> registryRead(const std::string& symbol, const std::string&
 BookDepth::BookDepth(std::string symbol, double tick, int levels,
                      std::shared_ptr<const OrderBookManager> books,
                      std::shared_ptr<INode> downstream, Reader reader,
-                     std::function<bool()> readsAsOf)
+                     std::function<bool()> readsAsOf, Pin pin)
   : symbol_(std::move(symbol)),
     tick_(tick),
     levels_(levels),
     books_(std::move(books)),
     readsAsOf_(std::move(readsAsOf)),
+    pin_(std::move(pin)),
     downstream_(std::move(downstream)) {
   // The default reader answers as of a time exactly when the `ob` provider
   // registered an as-of resolve; a given reader says so itself.
@@ -98,7 +99,36 @@ BookDepth::BookDepth(std::string symbol, double tick, int levels,
   } else {
     reader_ = registryRead;
     if (!readsAsOf_) readsAsOf_ = [] { return AtomicProviderRegistry::hasAsOf("ob"); };
+    // ENC-1909: the book behind `ob` (the connector's) keeps as-of history,
+    // so an as-of sample is pinned to it at the bind: the read at hand-out
+    // answers what the book knew then, never what arrived since.
+    if (!pin_ && books_ && books_->asOfRetentionNs() > 0) {
+      const std::size_t depth = static_cast<std::size_t>(levels_);
+      pin_ = [books = books_, depth](const std::string& sym) -> Reader {
+        auto p = std::make_shared<PinnedBookRead>(books, sym, depth);
+        return [p](const std::string&, const std::string& key,
+                   std::int64_t asOfNs) -> std::optional<double> {
+          try {
+            return p->get(key, asOfNs);
+          } catch (...) {
+            return std::nullopt;   // older than kept: no answer, as tryResolveAsOf
+          }
+        };
+      };
+    }
   }
+}
+
+BookDepth::~BookDepth() { unsubscribe(); }
+
+void BookDepth::unsubscribe() noexcept {
+  std::vector<std::uint64_t> subs;
+  {
+    std::lock_guard<std::mutex> lk(mx_);
+    subs.swap(subs_);
+  }
+  if (books_)
+    for (auto id : subs) books_->unsubscribeAsOfChanges(symbol_, id);
 }
 
 void BookDepth::checkDataTick(const OrderBookManager* books, const std::string& symbol,
@@ -119,7 +149,7 @@ void BookDepth::refuse(const char* what, const std::string& detail) {
                        {{"symbol", symbol_}, {"why", what}, {"detail", detail}});
 }
 
-std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs) {
+std::optional<BookDepth::Ladder> BookDepth::sample(std::int64_t asOfNs, const Reader& reader_) {
   // The data's tick may arrive after the build (ITCH sets it on a symbol's
   // first message), so it is checked on every sample too.
   try {
