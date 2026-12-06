@@ -18,7 +18,7 @@
 //
 // The capture is read once before any run, so no file I/O is timed.
 //
-// Usage: bench_itch_replay <capture.ndjson> <krn.conf> [runs=30] [warmup=3]
+// Usage: bench_itch_replay <capture.ndjson> <krn.conf> [runs=30] [warmup=3] [reads=none|all]
 // Prints one line per timed run, a summary, and a fingerprint of the final
 // store (a few keys per symbol) so two builds can be shown to have computed
 // the same thing.
@@ -150,7 +150,7 @@ double percentile(std::vector<double> v, double p) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <capture.ndjson> <krn.conf> [runs] [warmup]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <capture.ndjson> <krn.conf> [runs] [warmup] [none|all]\n", argv[0]);
     return 2;
   }
   const std::string capturePath = argv[1];
