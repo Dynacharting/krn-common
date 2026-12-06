@@ -133,8 +133,9 @@ void OrderBookManager::noteChangeTime(const std::string& symbol, uint64_t tsNs) 
         feed_[symbol].lastChangeTsNs = tsNs;
     }
     if (asOfOn_()) {
-        AsOfAnnouncer announce{*this, symbol};   // ENC-1909
-        stampAsOf_(symbol, tsNs);                // ENC-1894
+        SymbolSlot& slot = symbolSlot_(symbol);
+        AsOfAnnouncer announce{*this, symbol, &slot};   // ENC-1909
+        stampAsOf_(slot, tsNs);                         // ENC-1894
     }
 }
 
@@ -324,7 +325,7 @@ void OrderBookManager::journal_(SymbolSlot& slot, std::vector<AsOfChange>&& chan
     // only the newest entry is ever stamped.
     if (!j.entries.empty() && j.entries.back().pending) {
         j.entries.back().pending = false;
-        finished_(j, j.entries.back().ts);   // ENC-1909: finished, unstamped
+        finished_(slot, j.entries.back().ts);   // ENC-1909: finished, unstamped
     }
     AsOfEntry e;
     if (pending || tsNs == 0) {
@@ -345,7 +346,7 @@ void OrderBookManager::journal_(SymbolSlot& slot, std::vector<AsOfChange>&& chan
     e.seq = j.curSeq;
     e.epoch = j.curEpoch;
     e.lastChangeTsNs = j.curLastChangeTsNs;
-    if (!e.pending) finished_(j, e.ts);   // ENC-1909
+    if (!e.pending) finished_(slot, e.ts);   // ENC-1909
     j.entries.push_back(e);
     trimAsOf_(j);
 }
@@ -391,8 +392,7 @@ void OrderBookManager::trimAsOf_(AsOfJournal& j) const {
     }
 }
 
-void OrderBookManager::stampAsOf_(const std::string& symbol, uint64_t tsNs) {
-    SymbolSlot& slot = symbolSlot_(symbol);
+void OrderBookManager::stampAsOf_(SymbolSlot& slot, uint64_t tsNs) {
     auto stamp = [&] {
         AsOfJournal& j = slot.asOf;
         const int64_t t = static_cast<int64_t>(tsNs);
@@ -407,7 +407,7 @@ void OrderBookManager::stampAsOf_(const std::string& symbol, uint64_t tsNs) {
             j.curLastChangeTsNs = tsNs;
             const std::size_t n = j.entries.size();
             e.prefixMax = (n > 1) ? std::max(j.entries[n - 2].prefixMax, t) : t;
-            finished_(j, t);   // ENC-1909
+            finished_(slot, t);   // ENC-1909
         }
         trimAsOf_(j);
     };
